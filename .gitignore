@@ -1,0 +1,6 @@
+/target/
+**/*.rs.bk
+*.pdb
+
+# Ajustes personales de Claude Code
+.claude/settings.local.json
