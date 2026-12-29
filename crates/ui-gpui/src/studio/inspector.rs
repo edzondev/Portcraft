@@ -1,21 +1,53 @@
 use super::*;
-use crate::traffic::{Extent, UiExchangeDetail, UiMessage};
+use crate::traffic::{Extent, UiBody, UiExchangeDetail, UiExchangeSummary, UiMessage};
 use gpui::{ClipboardItem, relative};
 use gpui_component::{
-    input::{Editor, EditorState, TextDecoration},
-    resizable::h_resizable,
+    input::{Editor, EditorState, GutterStyle, TextDecoration},
+    resizable::{ResizableState, h_resizable},
 };
+#[path = "diff.rs"]
+mod diff;
+use diff::Comparison;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Tab {
+    Overview,
+    Headers,
+    Body,
+    Diff,
+}
 
 pub(super) struct Inspector {
+    row: UiExchangeSummary,
     url: Entity<InputState>,
     panes: [Pane; 2],
+    pub tabs: [Tab; 2],
+    compare: Option<Comparison>,
+    unified: bool,
+    split: Entity<ResizableState>,
 }
 
 struct Pane {
     headers: Entity<EditorState>,
     body: Entity<EditorState>,
-    bytes: usize,
-    extent: Extent,
+    count: usize,
+    /// Tamaño y tipo del cuerpo.
+    info: String,
+}
+
+fn body_info(body: &UiBody, in_progress: bool) -> String {
+    let size = body.size;
+    match body.extent {
+        // El cuerpo solo se captura al terminar de pasar.
+        Extent::Full if in_progress && size == 0 => "In progress".to_owned(),
+        Extent::Full if size == 0 => "Empty".to_owned(),
+        Extent::Full if body.text.trim_start().starts_with(['{', '[']) => {
+            format!("JSON · {size} B")
+        }
+        Extent::Full => format!("{size} B"),
+        Extent::Preview => format!("Truncated · {size} B"),
+        Extent::Incomplete => format!("Incomplete capture · {size} B"),
+    }
 }
 
 // Colorea los pares clave/valor de la vista previa, sin modificar el texto copiable.
@@ -56,180 +88,349 @@ fn decorations(text: &str, body: bool) -> Vec<TextDecoration> {
     spans
 }
 
-impl Inspector {
-    pub(super) fn new(
-        url: String,
-        detail: UiExchangeDetail,
-        window: &mut Window,
-        cx: &mut Context<Studio>,
-    ) -> Self {
-        let url = cx.new(|cx| InputState::new(window, cx).default_value(url));
-        let panes = [detail.request, detail.response].map(|message: UiMessage| {
-            let mut editor = |text: String, body: bool| {
-                cx.new(|cx| {
-                    let spans = decorations(&text, body);
-                    let mut state = EditorState::new(window, cx)
-                        .line_number(body)
-                        .folding(false)
-                        .soft_wrap(false)
-                        .searchable(false)
-                        .placeholder("No content")
-                        .default_value(text);
-                    state.create_decorations_collection(spans, cx);
-                    state
-                })
-            };
-            Pane {
-                headers: editor(message.headers, false),
-                body: editor(message.body.text, true),
-                bytes: message.body.size,
-                extent: message.body.extent,
-            }
-        });
-        Self { url, panes }
-    }
+fn editor(
+    text: String,
+    body: bool,
+    window: &mut Window,
+    cx: &mut Context<Inspector>,
+) -> Entity<EditorState> {
+    cx.new(|cx| {
+        let spans = decorations(&text, body);
+        let mut state = EditorState::new(window, cx)
+            .line_number(body)
+            .folding(false)
+            .soft_wrap(false)
+            .searchable(false)
+            .scroll_beyond_last_line(Some(0))
+            .placeholder("No content")
+            .default_value(text);
+        state.create_decorations_collection(spans, cx);
+        state
+    })
 }
 
-impl Studio {
-    fn pane(&self, pane: &Pane, side: usize, in_progress: bool, cx: &Context<Self>) -> Div {
-        let body = self.show_body[side];
+fn code(state: &Entity<EditorState>, name: &'static str) -> Div {
+    div()
+        .flex_1()
+        .min_h_0()
+        .overflow_hidden()
+        .pt(px(5.))
+        .px(px(6.))
+        .child(
+            Editor::new(state)
+                .readonly(true)
+                .appearance(false)
+                .bordered(false)
+                .font_family(MONO)
+                .font_weight(gpui::FontWeight(350.))
+                .text_color(rgb(TEXT))
+                .text_size(px(13.))
+                .h(relative(1.))
+                .gutter_style(
+                    GutterStyle::default()
+                        .with_line_number_color(rgb(0x747985).into())
+                        .with_active_line_number_color(rgb(DIM).into())
+                        .with_gap(px(11.))
+                        .with_line_number_font_size(px(12.)),
+                )
+                .aria_label(name),
+        )
+}
+
+impl Inspector {
+    pub fn new(
+        row: UiExchangeSummary,
+        detail: UiExchangeDetail,
+        pair: Option<(UiExchangeSummary, UiBody)>,
+        tabs: [Tab; 2],
+        split: Entity<ResizableState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let url = cx.new(|cx| InputState::new(window, cx).default_value(row.url()));
+        let response = &detail.response.body;
+        let compare = pair
+            .filter(|(_, body)| response.is_whole_text() && body.is_whole_text())
+            .and_then(|(other, body)| {
+                Comparison::new(&response.text, other, body.text, window, cx)
+            });
+        let panes = [detail.request, detail.response].map(|message: UiMessage| Pane {
+            count: message.headers.lines().count(),
+            info: body_info(&message.body, row.in_progress()),
+            headers: editor(message.headers, false, window, cx),
+            body: editor(message.body.text, true, window, cx),
+        });
+        Self {
+            row,
+            url,
+            panes,
+            compare,
+            tabs,
+            split,
+            unified: false,
+        }
+    }
+
+    fn pane(&self, side: usize, cx: &Context<Self>) -> Div {
+        let pane = &self.panes[side];
+        let active = match self.tabs[side] {
+            Tab::Diff if self.compare.is_none() => Tab::Body,
+            other => other,
+        };
+        let compact = self
+            .split
+            .read(cx)
+            .sizes()
+            .get(side)
+            .is_some_and(|w| *w < px(465.));
         let title = if side == 0 { "Request" } else { "Response" };
-        let tab = |label: &'static str, value: bool| {
+        let tab = |label: &'static str, value: Tab| {
+            let on = active == value;
             line()
                 .id((label, side))
                 .cursor_pointer()
                 .h_full()
-                .border_b_2()
-                .border_color(rgb(if body == value { BLUE } else { PANEL }))
-                .text_color(rgb(if body == value { TEXT } else { MUTED }))
+                .relative()
+                .text_color(rgb(if on { TEXT } else { MUTED }))
+                .when(on, |s| s.font_weight(gpui::FontWeight::MEDIUM))
                 .hover(|s| s.text_color(rgb(TEXT)))
                 .child(label)
+                .when(value == Tab::Diff && !compact, |s| {
+                    s.when_some(self.compare.as_ref(), |s, d| {
+                        s.child(
+                            div()
+                                .ml(px(6.))
+                                .font_family(MONO)
+                                .text_size(px(12.))
+                                .text_color(rgb(GREEN))
+                                .child(format!("+{}", d.added)),
+                        )
+                        .child(
+                            div()
+                                .ml(px(6.))
+                                .font_family(MONO)
+                                .text_size(px(12.))
+                                .text_color(rgb(CORAL))
+                                .child(format!("-{}", d.removed)),
+                        )
+                    })
+                })
+                .when(on, |s| {
+                    s.child(
+                        div()
+                            .absolute()
+                            .bottom_0()
+                            .left_0()
+                            .h(px(2.))
+                            .bg(rgb(BLUE))
+                            .with_animation("underline", fade(150), |s, t| s.w(relative(t))),
+                    )
+                })
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.show_body[side] = value;
+                    this.tabs[side] = value;
                     cx.notify();
                 }))
         };
-        let state = if body { &pane.body } else { &pane.headers };
-        column()
-            .size_full()
-            .child(
-                line()
-                    .h(px(37.))
-                    .gap(px(17.))
-                    .px(px(15.))
-                    .border_b_1()
-                    .border_color(rgb(BORDER))
-                    .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(title))
-                    .child(div().h(px(14.)).w(px(1.)).bg(rgb(BORDER)))
-                    .child(tab("Headers", false))
-                    .child(tab("Body", true))
-                    .when(body, |s| {
-                        s.child(
-                            div()
-                                .flex_1()
-                                .truncate()
-                                .text_right()
-                                .font_family(MONO)
-                                .text_size(px(11.))
-                                .text_color(rgb(MUTED))
-                                .child(match pane.extent {
-                                    // El cuerpo solo se captura al terminar de pasar.
-                                    Extent::Full if in_progress && pane.bytes == 0 => {
-                                        "In progress".to_owned()
-                                    }
-                                    Extent::Full => format!("{} B", pane.bytes),
-                                    Extent::Preview => format!("Truncated · {} B", pane.bytes),
-                                    Extent::Incomplete => {
-                                        format!("Incomplete capture · {} B", pane.bytes)
-                                    }
-                                }),
-                        )
-                    }),
-            )
-            .child(
-                div().flex_1().min_h_0().overflow_hidden().p(px(8.)).child(
-                    Editor::new(state)
-                        .readonly(true)
-                        .appearance(false)
-                        .bordered(false)
-                        .font_family(MONO)
-                        .text_size(px(13.))
-                        .h(relative(1.))
-                        .aria_label(title),
-                ),
-            )
-    }
-
-    pub(super) fn inspector(&self, cx: &Context<Self>) -> Div {
-        let base = column().size_full().border_t_1().border_color(rgb(BORDER));
-        let notice = |text: &'static str| {
-            column()
-                .size_full()
-                .border_t_1()
-                .border_color(rgb(BORDER))
-                .justify_center()
-                .items_center()
+        let toggle = |name: &'static str, mode: bool| {
+            line()
+                .id(name)
+                .cursor_pointer()
+                .rounded(px(4.))
+                .h(px(21.))
+                .px(px(8.))
+                .text_size(px(12.5))
                 .text_color(rgb(MUTED))
-                .child(text)
+                .when(self.unified == mode, |s| {
+                    s.bg(rgb(0x292c31)).text_color(rgb(TEXT))
+                })
+                .child(name)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.unified = mode;
+                    cx.notify();
+                }))
         };
-        let (row, detail) = match (self.traffic.selected(), &self.panel) {
-            (None, _) => return notice("Select a request to inspect"),
-            (_, Panel::Loading) => return notice("Loading…"),
-            (_, Panel::Gone) => return notice("This request is no longer in the capture"),
-            (Some(row), Panel::Ready(detail)) => (row, detail),
+        let toolbar =
+            line()
+                .h(px(36.))
+                .gap(px(if compact { 10. } else { 15. }))
+                .px(px(if compact { 10. } else { 14. }))
+                .border_b_1()
+                .border_color(rgb(BORDER))
+                .overflow_hidden()
+                .child(tab(title, Tab::Overview))
+                .child(div().h(px(14.)).w(px(1.)).bg(rgb(BORDER)))
+                .child(tab("Headers", Tab::Headers))
+                .child(tab("Body", Tab::Body))
+                .when(side == 1 && self.compare.is_some(), |s| {
+                    s.child(tab("Diff", Tab::Diff))
+                })
+                .child(div().flex_1())
+                .when(active == Tab::Diff && compact, |s| {
+                    s.child(tool("layout", "panel", "Switch split / unified").on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.unified = !this.unified;
+                            cx.notify();
+                        }),
+                    ))
+                })
+                .when(active == Tab::Diff && !compact, |s| {
+                    s.child(
+                        line()
+                            .bg(rgb(0x202125))
+                            .rounded(px(6.))
+                            .p(px(2.))
+                            .child(toggle("Split", false))
+                            .child(toggle("Unified", true)),
+                    )
+                });
+        let label = |name: &'static str, info: String| {
+            line()
+                .h(px(25.))
+                .px(px(14.))
+                .gap(px(9.))
+                .text_size(px(13.))
+                .text_color(rgb(MUTED))
+                .child(name)
+                .child(div().text_color(rgb(DIM)).child(info))
+        };
+        let info = pane.info.clone();
+        let content = match active {
+            Tab::Diff => self
+                .compare
+                .as_ref()
+                .map_or_else(div, |d| d.view(&self.row, self.unified)),
+            Tab::Overview => column()
+                .size_full()
+                .child(
+                    column()
+                        .h(px(105.))
+                        .max_h(relative(0.47))
+                        .flex_shrink_0()
+                        .pt(px(4.))
+                        .border_b_1()
+                        .border_color(rgb(BORDER))
+                        .child(label("Headers", pane.count.to_string()))
+                        .child(code(&pane.headers, "Headers")),
+                )
+                .child(label("Body", info).mt(px(5.)))
+                .child(code(&pane.body, "Body")),
+            Tab::Headers => column().size_full().child(code(&pane.headers, "Headers")),
+            _ => column()
+                .size_full()
+                .child(label("Body", info))
+                .child(code(&pane.body, "Body")),
+        };
+        column().size_full().child(toolbar).child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .overflow_hidden()
+                .child(content)
+                .with_animation(("pane", side * 4 + active as usize), fade(140), |s, t| {
+                    s.opacity(0.55 + 0.45 * t)
+                }),
+        )
+    }
+}
+
+impl Render for Inspector {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let row = &self.row;
+        let wide = window.viewport_size().width > px(1140.);
+        let action = |id: &'static str, icon: &'static str| {
+            line()
+                .id(id)
+                .cursor_pointer()
+                .gap(px(7.))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(rgb(0x393b42))
+                .px(px(11.))
+                .h(px(26.))
+                .font_family(SANS)
+                .text_size(px(13.5))
+                .hover(|s| s.bg(rgb(RAISED)))
+                .child(glyph(icon))
+                .child(id)
         };
         let summary = line()
             .bg(rgb(BASE))
             .h(px(41.))
-            .px(px(15.))
-            .gap(px(12.))
+            .px(px(14.))
+            .gap(px(10.))
             .border_b_1()
             .border_color(rgb(BORDER))
             .font_family(MONO)
+            .text_size(px(12.))
             .child(row.method.clone())
             .child(
-                div().flex_1().min_w_0().child(
-                    Input::new(&detail.url)
-                        .readonly(true)
-                        .appearance(false)
-                        .bordered(false)
-                        .focus_bordered(false)
-                        .font_family(MONO)
-                        .text_size(px(13.))
-                        .aria_label("URL"),
-                ),
+                div()
+                    .w(px((self.url.read(cx).value().chars().count() as f32 * 8.2
+                        + 18.)
+                        .min(650.)))
+                    .min_w_0()
+                    .child(
+                        Input::new(&self.url)
+                            .readonly(true)
+                            .appearance(false)
+                            .bordered(false)
+                            .focus_bordered(false)
+                            .font_family(MONO)
+                            .font_weight(gpui::FontWeight(350.))
+                            .text_size(px(13.))
+                            .aria_label("URL"),
+                    ),
             )
+            .child(div().text_color(rgb(DIM)).child("·"))
             .child(
                 div()
-                    .text_color(rgb(status_color(row)))
-                    .child(row.status_label()),
+                    .text_color(rgb(MUTED))
+                    .font_family(SANS)
+                    .text_size(px(13.))
+                    .child(row.time_label()),
             )
-            .child(div().text_color(rgb(MUTED)).child(row.time_label()))
-            .child(
-                line()
-                    .id("copy-url")
-                    .cursor_pointer()
-                    .gap(px(7.))
-                    .rounded(px(5.))
-                    .border_1()
-                    .border_color(rgb(BORDER))
-                    .px(px(10.))
-                    .h(px(26.))
-                    .font_family("Segoe UI")
-                    .hover(|s| s.bg(rgb(RAISED)))
-                    .child(glyph("\u{e8c8}"))
-                    .child("Copy URL")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(row) = this.traffic.selected() {
-                            cx.write_to_clipboard(ClipboardItem::new_string(row.url()));
-                        }
+            .child(div().flex_1())
+            .when(self.compare.is_some(), |s| {
+                s.child(
+                    action("Compare", "compare").on_click(cx.listener(|this, _, _, cx| {
+                        this.tabs[1] = if this.tabs[1] == Tab::Diff {
+                            Tab::Body
+                        } else {
+                            Tab::Diff
+                        };
+                        cx.notify();
                     })),
+                )
+            })
+            .child(
+                action("Copy URL", "copy").on_click(cx.listener(|this, _, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(this.row.url()))
+                })),
+            );
+        let panels = h_resizable("request-response")
+            .with_state(&self.split)
+            .child(
+                resizable_panel()
+                    .size(px(if wide { 380. } else { 300. }))
+                    .size_range(px(252.)..px(10000.))
+                    .child(self.pane(0, cx)),
+            )
+            .child(
+                resizable_panel()
+                    .size(px(if wide { 800. } else { 425. }))
+                    .size_range(px(320.)..px(10000.))
+                    .child(self.pane(1, cx)),
             );
         let failure = match &row.state {
             ExchangeState::Failed(reason) => Some(reason.clone()),
             _ => None,
         };
-        base.child(summary)
+        column()
+            .size_full()
+            .text_color(rgb(TEXT))
+            .border_t_1()
+            .border_color(rgb(BORDER))
+            .child(summary)
             .children(failure.map(|reason| {
                 div()
                     .flex_shrink_0()
@@ -240,17 +441,6 @@ impl Studio {
                     .text_color(rgb(CORAL))
                     .child(reason)
             }))
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .child(h_resizable("request-response").children(
-                        detail.panes.iter().enumerate().map(|(i, pane)| {
-                            resizable_panel()
-                                .size_range(px(245.)..px(10000.))
-                                .child(self.pane(pane, i, row.in_progress(), cx))
-                        }),
-                    )),
-            )
+            .child(div().flex_1().min_h_0().child(panels))
     }
 }

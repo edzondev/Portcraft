@@ -1,4 +1,10 @@
+mod icons;
 mod inspector;
+mod motion;
+mod sidebar;
+use gpui::{Animation, AnimationExt, StyleRefinement};
+use icons::glyph;
+use motion::{Glide, Tween};
 mod table;
 
 use gpui::{
@@ -17,24 +23,30 @@ use crate::{
     capture::Capture,
     fixture::{self, Fixture},
     proxy::{self, Startup},
-    traffic::{ExchangeState, Traffic, TrafficSource, UiExchangeSummary},
+    traffic::{BODY_LIMIT, ExchangeState, Traffic, TrafficSource, UiExchangeSummary},
 };
-use inspector::Inspector;
+use inspector::{Inspector, Tab};
 
 /// Agrupa los cambios del tráfico: como mucho se redibuja una vez por intervalo.
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
-const BASE: u32 = 0x141518;
-const PANEL: u32 = 0x1a1b1f;
+const BASE: u32 = 0x101114;
+const PANEL: u32 = 0x16171a;
 const RAISED: u32 = 0x222429;
 const BORDER: u32 = 0x2b2d34;
 const TEXT: u32 = 0xeaecef;
-const MUTED: u32 = 0x9da3ae;
+const MUTED: u32 = 0xa9adb6;
 const BLUE: u32 = 0x8ea8ff;
 const GREEN: u32 = 0x7dd6a0;
 const AMBER: u32 = 0xf1bb68;
 const CORAL: u32 = 0xff8985;
-const MONO: &str = "Consolas";
+const DIM: u32 = 0x868b95;
+const MONO: &str = "Cascadia Mono";
+const SANS: &str = "Segoe UI";
+
+fn fade(ms: u64) -> Animation {
+    Animation::new(Duration::from_millis(ms)).with_easing(|t| 1. - (1. - t).powi(3))
+}
 
 fn status_color(row: &UiExchangeSummary) -> u32 {
     match (&row.state, row.status) {
@@ -68,13 +80,6 @@ fn column() -> Div {
         .overflow_hidden()
 }
 
-fn glyph(icon: &'static str) -> Div {
-    div()
-        .font_family("Segoe MDL2 Assets")
-        .text_size(px(13.))
-        .child(icon)
-}
-
 fn tool(id: &'static str, icon: &'static str, hint: &'static str) -> Stateful<Div> {
     line()
         .id(id)
@@ -100,10 +105,20 @@ enum Feed {
     },
 }
 
+impl Feed {
+    /// Falta con los datos simulados. Sin proxy en marcha es la que se intenta usar.
+    fn address(&self) -> Option<SocketAddr> {
+        match self {
+            Feed::Live { address, .. } => *address,
+            Feed::Starting | Feed::Failed(_) => Some(proxy::ADDRESS),
+        }
+    }
+}
+
 /// Detalle de la fila seleccionada.
 enum Panel {
     Loading,
-    Ready(Inspector),
+    Ready(Entity<Inspector>),
     /// El intercambio ya no está en la captura.
     Gone,
 }
@@ -114,11 +129,16 @@ pub struct Studio {
     search: Entity<InputState>,
     focus: FocusHandle,
     scroll: UniformListScrollHandle,
+    split: Entity<gpui_component::resizable::ResizableState>,
     sidebar_open: bool,
+    sidebar_width: Tween,
+    viewport: Entity<table::Viewport>,
+    quick: Entity<InputState>,
     panel: Panel,
+    /// Pestañas abiertas en el último detalle, para mantenerlas en el siguiente.
+    tabs: [Tab; 2],
     /// Al sustituirla se cancela la carga anterior.
     loading: Task<()>,
-    show_body: [bool; 2],
 }
 
 impl Studio {
@@ -130,6 +150,16 @@ impl Studio {
         cx.subscribe_in(&search, window, |this, input, event: &InputEvent, _, cx| {
             if matches!(event, InputEvent::Change) {
                 this.traffic.search(&input.read(cx).value());
+                this.filtered(cx);
+            }
+        })
+        .detach();
+
+        let quick = cx.new(|cx| InputState::new(window, cx).placeholder("Filter"));
+        cx.subscribe_in(&quick, window, |this, input, event: &InputEvent, _, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.traffic.quick = input.read(cx).value().to_ascii_lowercase();
+                this.traffic.refilter();
                 this.filtered(cx);
             }
         })
@@ -157,16 +187,22 @@ impl Studio {
         })
         .detach();
 
+        let scroll = UniformListScrollHandle::new();
+        let viewport = table::Viewport::new(&scroll, cx);
         let mut studio = Self {
             feed: Feed::Starting,
             traffic: Traffic::new(0),
             search,
             focus,
-            scroll: UniformListScrollHandle::new(),
+            scroll,
+            split: cx.new(|_| Default::default()),
             sidebar_open: true,
+            sidebar_width: Tween::at(sidebar::WIDTH),
+            viewport,
+            quick,
             panel: Panel::Loading,
+            tabs: [Tab::Overview, Tab::Diff],
             loading: Task::ready(()),
-            show_body: [false, true],
         };
         if simulated {
             studio.traffic.limit = fixture::ROWS;
@@ -209,23 +245,23 @@ impl Studio {
         if rows.is_empty() {
             return;
         }
-        // `is_scrolled_to_end` no sirve: GPUI redondea el máximo y no la posición, así que con una
-        // escala fraccionaria puede dar `false` estando al final.
+        // is_scrolled_to_end no sirve: GPUI redondea el máximo y no la posición, así que con una
+        // escala fraccionaria puede dar false estando al final.
         let follow = {
             let handle = &self.scroll.0.borrow().base_handle;
             handle.max_offset().y + handle.offset().y < table::ROW_HEIGHT
         };
         let selected = self.traffic.selected().cloned();
         let evicted = self.traffic.ingest(rows);
-        if follow {
-            self.scroll.scroll_to_bottom();
-        } else if evicted > 0 {
-            // Mantiene a la vista las mismas filas aunque desaparezcan las de arriba.
-            let handle = &self.scroll.0.borrow().base_handle;
-            let mut offset = handle.offset();
-            offset.y = (offset.y + table::ROW_HEIGHT * evicted as f32).min(px(0.));
-            handle.set_offset(offset);
-        }
+        self.viewport.update(cx, |view, cx| {
+            if follow && !view.moving() {
+                self.scroll.scroll_to_bottom();
+            } else if evicted > 0 {
+                // Mantiene a la vista las mismas filas aunque desaparezcan las de arriba.
+                view.shift(table::ROW_HEIGHT * evicted as f32);
+            }
+            cx.notify();
+        });
         if self.traffic.selected() != selected.as_ref() {
             self.load_detail(window, cx);
         }
@@ -233,6 +269,7 @@ impl Studio {
     }
 
     fn filtered(&mut self, cx: &mut Context<Self>) {
+        self.viewport.update(cx, table::Viewport::reset);
         if self.traffic.selected().is_none() {
             self.loading = Task::ready(());
         }
@@ -248,9 +285,17 @@ impl Studio {
         self.filtered(cx);
     }
 
+    fn set_panel(&mut self, panel: Panel, cx: &Context<Self>) {
+        if let Panel::Ready(view) = &self.panel {
+            self.tabs = view.read(cx).tabs;
+        }
+        self.panel = panel;
+    }
+
     fn inspect(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        self.viewport.update(cx, table::Viewport::reset);
         self.traffic.select(id);
-        self.panel = Panel::Loading;
+        self.set_panel(Panel::Loading, cx);
         self.load_detail(window, cx);
         window.focus(&self.focus, cx);
         cx.notify();
@@ -262,15 +307,33 @@ impl Studio {
             self.loading = Task::ready(());
             return;
         };
-        let url = row.url();
-        let detail = cx.background_spawn(source.detail(row));
+        let row = row.clone();
+        let detail = source.detail(&row);
+        let pair = self
+            .traffic
+            .comparison()
+            .filter(|other| row.bytes <= BODY_LIMIT && other.bytes <= BODY_LIMIT)
+            .map(|other| (other.clone(), source.detail(other)));
+        let detail = cx.background_spawn(async move {
+            let detail = detail.await?;
+            let pair = match pair {
+                Some((other, detail)) => detail.await.map(|detail| (other, detail.response.body)),
+                None => None,
+            };
+            Some((detail, pair))
+        });
         self.loading = cx.spawn_in(window, async move |view, cx| {
             let detail = detail.await;
             // Solo falla si la ventana se cerró.
             let _ = view.update_in(cx, |this, window, cx| {
-                this.panel = detail.map_or(Panel::Gone, |detail| {
-                    Panel::Ready(Inspector::new(url, detail, window, cx))
-                });
+                // Guarda las pestañas antes de crear el detalle que las hereda.
+                this.set_panel(Panel::Gone, cx);
+                if let Some((detail, pair)) = detail {
+                    let (tabs, split) = (this.tabs, this.split.clone());
+                    this.panel = Panel::Ready(
+                        cx.new(|cx| Inspector::new(row, detail, pair, tabs, split, window, cx)),
+                    );
+                }
                 cx.notify();
             });
         });
@@ -285,24 +348,19 @@ impl Studio {
             Feed::Live { .. } if paused => ("Paused", AMBER),
             Feed::Live { .. } => ("Capturing", CORAL),
         };
-        let address = match self.feed {
-            Feed::Live { address, .. } => address,
-            Feed::Starting | Feed::Failed(_) => Some(proxy::ADDRESS),
-        };
         let actions = line()
             .gap(px(4.))
             .child(
-                tool("sidebar", "\u{e700}", "Toggle hosts").on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.sidebar_open = !this.sidebar_open;
-                        cx.notify();
-                    },
-                )),
+                line()
+                    .w(px(28.))
+                    .justify_center()
+                    .window_control_area(WindowControlArea::Drag)
+                    .child(glyph("routes").size(px(18.))),
             )
             .child(
                 line()
                     .gap(px(8.))
-                    .w(px(202.))
+                    .w(px(205.))
                     .px(px(7.))
                     .window_control_area(WindowControlArea::Drag)
                     .child(div().size(px(7.)).rounded_full().bg(rgb(color)))
@@ -310,15 +368,16 @@ impl Studio {
                     .child(
                         div()
                             .font_family(MONO)
+                            .text_size(px(12.5))
                             .text_color(rgb(MUTED))
-                            .children(address.map(|address| address.to_string())),
+                            .children(self.feed.address().map(|address| address.to_string())),
                     ),
             )
             .when(active, |bar| {
                 bar.child(
                     tool(
                         "pause",
-                        if paused { "\u{e768}" } else { "\u{e769}" },
+                        if paused { "play" } else { "pause" },
                         if paused { "Resume" } else { "Pause" },
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -327,7 +386,7 @@ impl Studio {
                     })),
                 )
                 .child(
-                    tool("clear", "\u{e74d}", "Clear traffic")
+                    tool("clear", "trash", "Clear traffic")
                         .on_click(cx.listener(|this, _, _, cx| this.clear(cx))),
                 )
             });
@@ -340,7 +399,7 @@ impl Studio {
         };
         line()
             .w_full()
-            .h(px(41.))
+            .h(px(40.))
             .pl(px(9.))
             .bg(rgb(BASE))
             .border_b_1()
@@ -359,7 +418,7 @@ impl Studio {
                     .px(px(9.))
                     .gap(px(8.))
                     .text_color(rgb(MUTED))
-                    .child(glyph("\u{e721}"))
+                    .child(glyph("search"))
                     .child(
                         div().flex_1().min_w_0().child(
                             Input::new(&self.search)
@@ -367,7 +426,7 @@ impl Studio {
                                 .bordered(false)
                                 .focus_bordered(false)
                                 .h(px(26.))
-                                .text_size(px(13.))
+                                .text_size(px(14.))
                                 .aria_label("Search traffic"),
                         ),
                     )
@@ -379,16 +438,33 @@ impl Studio {
                     .id("shell")
                     .gap(px(7.))
                     .rounded(px(6.))
-                    .mr(px(14.))
-                    .px(px(12.))
-                    .h(px(27.))
-                    .bg(rgb(0xd2d5dc))
+                    .mr(px(7.))
+                    .px(px(13.))
+                    .h(px(28.))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .bg(rgb(0xe5e7eb))
                     .text_color(rgb(BASE))
-                    .child(glyph("\u{e756}"))
+                    .child(glyph("shell"))
                     .child("Proxy Shell")
                     .tooltip(|window, cx| {
                         Tooltip::new("Coming with terminal support").build(window, cx)
                     }),
+            )
+            .child(
+                tool("sidebar", "panel", "Toggle sidebar")
+                    .mr(px(13.))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.sidebar_open = !this.sidebar_open;
+                        this.sidebar_width.retarget(
+                            if this.sidebar_open {
+                                sidebar::WIDTH
+                            } else {
+                                0.
+                            },
+                            200,
+                        );
+                        cx.notify();
+                    })),
             )
             .when(cfg!(windows), |bar| {
                 bar.children(
@@ -423,109 +499,54 @@ impl Studio {
                 )
             })
     }
-
-    fn sidebar(&self, cx: &Context<Self>) -> impl IntoElement {
-        let host_item = |host: Option<&str>, count: usize| {
-            let selected = host == self.traffic.host.as_deref();
-            let local = host.is_some_and(|h| h.starts_with("localhost:"));
-            let key = host.map(str::to_owned);
-            let title = host.unwrap_or("All hosts");
-            line()
-                .id(gpui::SharedString::from(format!("host-{title}")))
-                .px(px(9.))
-                .gap(px(9.))
-                .h(px(29.))
-                .rounded(px(5.))
-                .cursor_pointer()
-                .text_color(rgb(MUTED))
-                .hover(|s| s.bg(rgb(RAISED)).text_color(rgb(TEXT)))
-                .when(selected, |s| s.bg(rgb(RAISED)).text_color(rgb(TEXT)))
-                .child(if local {
-                    div().size(px(7.)).mx(px(3.)).rounded_full().bg(rgb(GREEN))
-                } else {
-                    glyph("\u{e774}").text_color(rgb(MUTED))
-                })
-                .child(
-                    div()
-                        .flex_1()
-                        .truncate()
-                        .when(local, |s| s.font_family(MONO))
-                        .child(title.to_owned()),
-                )
-                .child(
-                    div()
-                        .text_color(rgb(MUTED))
-                        .text_size(px(12.))
-                        .child(count.to_string()),
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.traffic.set_host(key.clone());
-                    this.filtered(cx);
-                }))
-        };
-        let heading = |title| {
-            div()
-                .mt(px(16.))
-                .mb(px(6.))
-                .px(px(9.))
-                .text_size(px(12.))
-                .text_color(rgb(MUTED))
-                .child(title)
-        };
-        let mut list = column()
-            .id("hosts")
-            .overflow_y_scroll()
-            .flex_1()
-            .px(px(8.))
-            .pt(px(12.))
-            .child(host_item(None, self.traffic.len()));
-        for (local, label) in [(true, "Local ports"), (false, "Domains")] {
-            let mut items = self
-                .traffic
-                .hosts
-                .iter()
-                .filter(|(h, _)| h.starts_with("localhost:") == local)
-                .peekable();
-            if items.peek().is_some() {
-                list = list
-                    .child(heading(label))
-                    .children(items.map(|(host, count)| host_item(Some(host), *count)));
-            }
-        }
-        column()
-            .w(px(211.))
-            .flex_shrink_0()
-            .h_full()
-            .bg(rgb(BASE))
-            .border_r_1()
-            .border_color(rgb(BORDER))
-            .child(list)
-    }
 }
 
 impl Render for Studio {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let width = self.sidebar_width.frame(window, cx.reduce_motion());
+
+        let inspector = match (self.traffic.selected(), &self.panel) {
+            (None, _) => "Select a request to inspect".into_any_element(),
+            (_, Panel::Loading) => "Loading…".into_any_element(),
+            (_, Panel::Gone) => "This request is no longer in the capture".into_any_element(),
+            (_, Panel::Ready(view)) => view
+                .clone()
+                .cached(StyleRefinement::default().size_full())
+                .into_any_element(),
+        };
         let panels = v_resizable("traffic-inspector")
             .child(
                 resizable_panel()
+                    .size(px(370.))
                     .size_range(px(160.)..px(10000.))
                     .child(self.table(cx)),
             )
             .child(
                 resizable_panel()
+                    .size(px(490.))
                     .size_range(px(155.)..px(10000.))
-                    .child(self.inspector(cx)),
+                    .child(
+                        column()
+                            .size_full()
+                            .justify_center()
+                            .items_center()
+                            .text_color(rgb(MUTED))
+                            .child(inspector),
+                    ),
             );
         column()
             .size_full()
-            .font_family("Segoe UI")
-            .text_size(px(13.))
+            .font_family(SANS)
+            .text_size(px(14.))
             .bg(rgb(PANEL))
             .text_color(rgb(TEXT))
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let key = &event.keystroke;
-                if key.modifiers.control && key.key == "k" {
+                if key.key == "/" && this.focus.is_focused(window) {
+                    this.quick.update(cx, |input, cx| input.focus(window, cx));
+                    cx.stop_propagation();
+                } else if key.modifiers.control && key.key == "k" {
                     this.search.update(cx, |input, cx| {
                         input.focus(window, cx);
                         input.select_all(window, cx);
@@ -558,7 +579,18 @@ impl Render for Studio {
                     .flex()
                     .flex_1()
                     .min_h_0()
-                    .when(self.sidebar_open, |this| this.child(self.sidebar(cx)))
+                    .when(width > 0., |this| {
+                        this.child(
+                            div()
+                                .flex()
+                                .flex_shrink_0()
+                                .w(px(width))
+                                .h_full()
+                                .overflow_hidden()
+                                .justify_end()
+                                .child(self.sidebar(cx)),
+                        )
+                    })
                     .child(div().flex_1().min_w_0().child(panels)),
             )
     }

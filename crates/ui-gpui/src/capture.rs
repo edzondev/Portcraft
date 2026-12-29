@@ -95,6 +95,9 @@ fn row(summary: ExchangeSummary) -> UiExchangeSummary {
         id: summary.id.0,
         // El proxy todavía no admite HTTPS.
         scheme: "http".to_owned(),
+        // El proxy no averigua qué programa hizo la petición ni distingue los streams.
+        app: None,
+        stream: None,
         method: summary.method,
         host: summary.host,
         path: summary.path,

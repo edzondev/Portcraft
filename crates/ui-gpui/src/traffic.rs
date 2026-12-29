@@ -1,7 +1,7 @@
 //! Modelo de presentación. Las filas se identifican por el id del intercambio: las posiciones
 //! cambian al expulsar las más antiguas.
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     pin::Pin,
 };
 
@@ -9,6 +9,16 @@ pub use proxy_core::ExchangeState;
 
 /// `None` si el intercambio ya no se conserva.
 pub type DetailFuture = Pin<Box<dyn Future<Output = Option<UiExchangeDetail>> + Send>>;
+
+#[derive(Default, Clone, PartialEq, Eq)]
+pub enum Scope {
+    #[default]
+    All,
+    Host(String),
+    App(String),
+    Domain(String),
+    Hook(String),
+}
 
 pub trait TrafficSource {
     /// Filas nuevas o que han cambiado desde la última llamada, sin bloquear el hilo de UI.
@@ -24,6 +34,9 @@ pub trait TrafficSource {
 pub struct UiExchangeSummary {
     pub id: u64,
     pub scheme: String,
+    /// Falta cuando no se sabe qué programa hizo la petición.
+    pub app: Option<String>,
+    pub stream: Option<&'static str>,
     pub method: String,
     /// Autoridad de la URL, incluido el puerto cuando sea explícito.
     pub host: String,
@@ -38,6 +51,28 @@ pub struct UiExchangeSummary {
 }
 
 impl UiExchangeSummary {
+    pub fn protocol(&self) -> &'static str {
+        self.stream.unwrap_or(match self.scheme.as_str() {
+            "https" => "HTTPS",
+            _ => "HTTP",
+        })
+    }
+
+    pub fn webhook(&self) -> Option<&str> {
+        self.path
+            .strip_prefix("/api/webhooks/")
+            .or_else(|| self.path.strip_prefix("/hooks/"))
+            .and_then(|s| s.split(['/', '?']).next())
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn domain(&self) -> &str {
+        self.host
+            .rsplit_once(':')
+            .filter(|(_, port)| port.parse::<u16>().is_ok())
+            .map_or(&self.host, |(name, _)| name)
+    }
+
     pub fn url(&self) -> String {
         format!("{}://{}{}", self.scheme, self.host, self.path)
     }
@@ -79,6 +114,8 @@ pub struct UiBody {
     /// Bytes del cuerpo entero.
     pub size: usize,
     pub extent: Extent,
+    /// `text` es solo una etiqueta: el contenido no se puede mostrar.
+    pub binary: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,7 +132,9 @@ impl UiBody {
     /// tiene entero.
     pub fn new(start: &[u8], size: usize, incomplete: bool) -> Self {
         let cut = start.len() < size;
-        let text = match decode(start, cut) {
+        let decoded = decode(start, cut);
+        let binary = decoded.is_none();
+        let text = match decoded {
             None => format!("Binary content · {size} B"),
             Some(text) if cut => {
                 format!("{text}\n… truncated · {} of {size} bytes", start.len())
@@ -112,7 +151,13 @@ impl UiBody {
             } else {
                 Extent::Full
             },
+            binary,
         }
+    }
+
+    /// Si `text` es el cuerpo entero.
+    pub fn is_whole_text(&self) -> bool {
+        self.extent == Extent::Full && !self.binary
     }
 }
 
@@ -130,13 +175,30 @@ fn decode(bytes: &[u8], cut: bool) -> Option<String> {
     Some(String::from_utf8_lossy(&bytes[..end]).into_owned())
 }
 
+fn decrement(counts: &mut BTreeMap<String, usize>, key: &str) {
+    if let Some(count) = counts.get_mut(key) {
+        *count -= 1;
+        if *count == 0 {
+            counts.remove(key);
+        }
+    }
+}
+
 pub struct Traffic {
     /// Ordenadas por id.
     rows: VecDeque<UiExchangeSummary>,
     /// Ids de las filas que pasan los filtros, también en orden.
     pub visible: VecDeque<u64>,
     pub hosts: BTreeMap<String, usize>,
-    pub host: Option<String>,
+    pub scope: Scope,
+    pub apps: BTreeMap<String, usize>,
+    pub domains: BTreeMap<String, usize>,
+    pub hooks: BTreeMap<String, usize>,
+    pub disabled: BTreeSet<String>,
+    pub protocol: Option<&'static str>,
+    pub only_hooks: bool,
+    pub visible_bytes: usize,
+    pub quick: String,
     pub errors: bool,
     pub paused: bool,
     /// Filas que se conservan, las mismas que en el origen de los datos.
@@ -153,7 +215,15 @@ impl Traffic {
             rows: VecDeque::new(),
             visible: VecDeque::new(),
             hosts: BTreeMap::new(),
-            host: None,
+            scope: Scope::All,
+            apps: BTreeMap::new(),
+            domains: BTreeMap::new(),
+            hooks: BTreeMap::new(),
+            disabled: BTreeSet::new(),
+            protocol: None,
+            only_hooks: false,
+            visible_bytes: 0,
+            quick: String::new(),
             errors: false,
             paused: false,
             limit,
@@ -191,7 +261,12 @@ impl Traffic {
     pub fn clear(&mut self) {
         self.rows.clear();
         self.hosts.clear();
-        self.host = None;
+        self.scope = Scope::All;
+        self.apps.clear();
+        self.domains.clear();
+        self.hooks.clear();
+        self.disabled.clear();
+        self.visible_bytes = 0;
         self.selected = None;
         self.visible.clear();
     }
@@ -210,7 +285,15 @@ impl Traffic {
                 continue;
             }
             *self.hosts.entry(row.host.clone()).or_default() += 1;
+            if let Some(app) = &row.app {
+                *self.apps.entry(app.clone()).or_default() += 1;
+            }
+            *self.domains.entry(row.domain().into()).or_default() += 1;
+            if let Some(hook) = row.webhook() {
+                *self.hooks.entry(hook.into()).or_default() += 1;
+            }
             if self.matches(&row) {
+                self.visible_bytes += row.bytes;
                 self.visible.push_back(row.id);
             }
             self.rows.push_back(row);
@@ -226,12 +309,19 @@ impl Traffic {
             return;
         };
         match (self.visible.binary_search(&row.id), self.matches(&row)) {
-            (Err(position), true) => self.visible.insert(position, row.id),
+            (Ok(_), true) => {
+                self.visible_bytes = self.visible_bytes - self.rows[index].bytes + row.bytes;
+            }
+            (Err(position), true) => {
+                self.visible.insert(position, row.id);
+                self.visible_bytes += row.bytes;
+            }
             (Ok(position), false) => {
                 self.visible.remove(position);
+                self.visible_bytes -= self.rows[index].bytes;
                 self.selected = self.selected.filter(|&id| id != row.id);
             }
-            _ => {}
+            (Err(_), false) => {}
         }
         self.rows[index] = row;
     }
@@ -239,16 +329,22 @@ impl Traffic {
     /// Descarta las mismas filas que el store: las que quedan a más de `limit` ids de la última.
     fn evict(&mut self) -> usize {
         let oldest = self.next_id.saturating_sub(self.limit as u64);
+        let mut evicted = 0;
         while let Some(row) = self.rows.pop_front_if(|row| row.id < oldest) {
-            if let Some(count) = self.hosts.get_mut(&row.host) {
-                *count -= 1;
-                if *count == 0 {
-                    self.hosts.remove(&row.host);
-                }
+            decrement(&mut self.hosts, &row.host);
+            decrement(&mut self.domains, row.domain());
+            if let Some(app) = &row.app {
+                decrement(&mut self.apps, app);
+            }
+            if let Some(hook) = row.webhook() {
+                decrement(&mut self.hooks, hook);
+            }
+            if self.visible.front() == Some(&row.id) {
+                self.visible.pop_front();
+                self.visible_bytes -= row.bytes;
+                evicted += 1;
             }
         }
-        let evicted = self.visible.partition_point(|&id| id < oldest);
-        self.visible.drain(..evicted);
         self.selected = self.selected.filter(|&id| id >= oldest);
         evicted
     }
@@ -266,8 +362,8 @@ impl Traffic {
         self.refilter();
     }
 
-    pub fn set_host(&mut self, host: Option<String>) {
-        self.host = host;
+    pub fn set_scope(&mut self, scope: Scope) {
+        self.scope = scope;
         self.refilter();
     }
 
@@ -276,13 +372,50 @@ impl Traffic {
         self.refilter();
     }
 
-    fn refilter(&mut self) {
+    pub fn toggle_port(&mut self, port: &str) {
+        if !self.disabled.remove(port) {
+            self.disabled.insert(port.to_owned());
+            if matches!(&self.scope, Scope::Host(host) if host == port) {
+                self.scope = Scope::All;
+            }
+        }
+        self.refilter();
+    }
+
+    /// Otra respuesta completa a la misma petición, con distinto estado. Solo mira los
+    /// intercambios próximos para no barrer el historial al seleccionar.
+    pub fn comparison(&self) -> Option<&UiExchangeSummary> {
+        let i = self.index(self.selected?)?;
+        let row = self.rows.get(i)?;
+        if row.state != ExchangeState::Completed {
+            return None;
+        }
+        self.rows
+            .range(i + 1..)
+            .take(64)
+            .chain(self.rows.range(..i).rev().take(64))
+            .find(|other| {
+                other.state == ExchangeState::Completed
+                    && other.status != row.status
+                    && other.method == row.method
+                    && other.path == row.path
+                    && other.host == row.host
+                    && other.scheme == row.scheme
+            })
+    }
+
+    pub fn refilter(&mut self) {
+        let mut bytes = 0;
         self.visible = self
             .rows
             .iter()
             .filter(|row| self.matches(row))
-            .map(|row| row.id)
+            .map(|row| {
+                bytes += row.bytes;
+                row.id
+            })
             .collect();
+        self.visible_bytes = bytes;
         if self
             .selected
             .is_some_and(|id| self.visible.binary_search(&id).is_err())
@@ -293,7 +426,17 @@ impl Traffic {
 
     fn matches(&self, row: &UiExchangeSummary) -> bool {
         let has_status = |text: &str| row.status.is_some_and(|status| text.parse() == Ok(status));
-        if self.host.as_ref().is_some_and(|host| host != &row.host)
+        let in_scope = match &self.scope {
+            Scope::All => true,
+            Scope::Host(host) => host == &row.host,
+            Scope::Domain(domain) => domain == row.domain(),
+            Scope::App(app) => row.app.as_ref() == Some(app),
+            Scope::Hook(name) => row.webhook() == Some(name.as_str()),
+        };
+        if !in_scope
+            || self.disabled.contains(&row.host)
+            || self.protocol.is_some_and(|p| p != row.protocol())
+            || self.only_hooks && row.webhook().is_none()
             || (self.errors
                 && !row
                     .status
@@ -301,29 +444,32 @@ impl Traffic {
         {
             return false;
         }
-        self.query.split_ascii_whitespace().all(|term| {
-            if let Some(method) = term.strip_prefix("method:") {
-                return row.method.eq_ignore_ascii_case(method);
-            }
-            let status = term.strip_prefix("status:").unwrap_or(term);
-            if let Some(class) = status
-                .strip_suffix("xx")
-                .filter(|s| s.len() == 1 && s.as_bytes()[0].is_ascii_digit())
-            {
-                return row
-                    .status
-                    .is_some_and(|status| class.parse() == Ok(status / 100));
-            }
-            if term.contains("://") {
-                return row.url().to_ascii_lowercase().contains(term);
-            }
-            if term.starts_with("status:") {
-                return has_status(status);
-            }
-            row.method.eq_ignore_ascii_case(term)
-                || has_status(term)
-                || row.host.to_ascii_lowercase().contains(term)
-                || row.path.to_ascii_lowercase().contains(term)
-        })
+        self.query
+            .split_ascii_whitespace()
+            .chain(self.quick.split_ascii_whitespace())
+            .all(|term| {
+                if let Some(method) = term.strip_prefix("method:") {
+                    return row.method.eq_ignore_ascii_case(method);
+                }
+                let status = term.strip_prefix("status:").unwrap_or(term);
+                if let Some(class) = status
+                    .strip_suffix("xx")
+                    .filter(|s| s.len() == 1 && s.as_bytes()[0].is_ascii_digit())
+                {
+                    return row
+                        .status
+                        .is_some_and(|status| class.parse() == Ok(status / 100));
+                }
+                if term.contains("://") {
+                    return row.url().to_ascii_lowercase().contains(term);
+                }
+                if term.starts_with("status:") {
+                    return has_status(status);
+                }
+                row.method.eq_ignore_ascii_case(term)
+                    || has_status(term)
+                    || row.host.to_ascii_lowercase().contains(term)
+                    || row.path.to_ascii_lowercase().contains(term)
+            })
     }
 }
