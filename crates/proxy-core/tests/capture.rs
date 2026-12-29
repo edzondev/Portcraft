@@ -478,6 +478,8 @@ async fn interrupted_exchanges_are_reported_as_failed() {
         panic!("una respuesta cortada no es un intercambio completo");
     };
     assert_eq!((summary.status, summary.response_size), (Some(200), 5));
+    let body = store.get_detail(summary.id).unwrap().response_body;
+    assert!(body.is_truncated(), "un cuerpo cortado no está completo");
 
     // El cliente se va antes de que el origen responda.
     let silent = TcpListener::bind(LOOPBACK).await.unwrap();
@@ -544,8 +546,10 @@ async fn temporary_databases_do_not_accumulate() {
     fs::create_dir_all(&directory).unwrap();
     // Lo que deja un proceso que murió sin cerrar, y un archivo que no es nuestro.
     let abandoned = directory.join("portcraft-capture-0-0.db");
-    let foreign = directory.join("otro.db");
+    let orphan = directory.join("portcraft-capture-0-1.db-wal");
+    let foreign = directory.join("portcraft-capture-copia.db");
     fs::write(&abandoned, "restos").unwrap();
+    fs::write(&orphan, "restos").unwrap();
     fs::write(&foreign, "ajeno").unwrap();
     let open = || {
         CaptureStore::open(CaptureConfig {
@@ -555,7 +559,7 @@ async fn temporary_databases_do_not_accumulate() {
     };
 
     let first = open().await.unwrap();
-    assert!(!abandoned.exists());
+    assert!(!abandoned.exists() && !orphan.exists());
     // Una segunda instancia no puede borrar la base de datos que usa la primera.
     let second = open().await.unwrap();
     assert_eq!(databases(&directory).len(), 3);
@@ -568,4 +572,102 @@ async fn temporary_databases_do_not_accumulate() {
     })
     .await
     .expect("quedaron bases de datos temporales");
+}
+
+/// Arranca un proxy de una sola plaza y le envía una subida que no cabe en los búferes de red.
+async fn start_upload(test: &str, origin: SocketAddr) -> (Proxy, CaptureStore, TcpStream) {
+    let store = CaptureStore::open(CaptureConfig {
+        directory: directory(test),
+        ..CaptureConfig::default()
+    })
+    .await
+    .unwrap();
+    let config = ProxyConfig {
+        max_connections: 1,
+        response_timeout: Duration::from_millis(500),
+        ..ProxyConfig::default()
+    };
+    let proxy = Proxy::start_with(LOOPBACK.parse().unwrap(), config, store.clone())
+        .await
+        .unwrap();
+    let mut client = TcpStream::connect(proxy.local_addr()).await.unwrap();
+    let head = format!(
+        "POST http://{origin}/ HTTP/1.1\r\nHost: {origin}\r\nContent-Length: 50000000\r\n\r\n"
+    );
+    client.write_all(head.as_bytes()).await.unwrap();
+    (proxy, store, client)
+}
+
+/// Envía cuerpo sin parar mientras lee las cabeceras de la respuesta.
+async fn upload_until_response(client: TcpStream) -> String {
+    let (mut read, mut write) = client.into_split();
+    let upload =
+        tokio::spawn(async move { while write.write_all(&[b'x'; 64 * KB]).await.is_ok() {} });
+    let mut head = Vec::new();
+    timeout(LIMIT, async {
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(read.read_u8().await.unwrap());
+        }
+    })
+    .await
+    .expect("no llegó la respuesta");
+    upload.abort();
+    String::from_utf8(head).unwrap()
+}
+
+/// Con datos pendientes de escribir, abandonar la petición no basta para cerrar la conexión.
+#[tokio::test]
+async fn origin_that_stops_reading_an_upload_does_not_keep_the_exchange_open() {
+    let listener = TcpListener::bind(LOOPBACK).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (_proxy, store, client) = start_upload("stalled_upload", addr).await;
+    let mut events = store.subscribe();
+    let accepted = tokio::spawn(async move { listener.accept().await.unwrap() });
+
+    let head = upload_until_response(client).await;
+    assert!(head.starts_with("HTTP/1.1 504 "), "{head}");
+    let summary = loop {
+        match next(&mut events).await {
+            CaptureEvent::Started(_) => {}
+            CaptureEvent::Failed(summary) => break summary,
+            CaptureEvent::Completed(summary) => panic!("{summary:?}"),
+        }
+    };
+    assert_eq!(summary.status, Some(504));
+    let body = store.get_detail(summary.id).unwrap().request_body;
+    assert!(body.size() > 0 && body.is_truncated());
+    // El origen conserva su socket: el intercambio no acabó porque se fuera él.
+    drop(accepted.await.unwrap());
+}
+
+/// El origen contesta sin leer la subida y el cliente se va: su plaza tiene que quedar libre.
+#[tokio::test]
+async fn early_response_does_not_hold_a_connection_slot() {
+    let listener = TcpListener::bind(LOOPBACK).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (proxy, store, client) = start_upload("early_response", addr).await;
+    let mut events = store.subscribe();
+    let origin = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        read_head(&mut stream).await;
+        stream
+            .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\n\r\nno")
+            .await
+            .unwrap();
+        stream
+    });
+
+    let head = upload_until_response(client).await;
+    assert!(head.starts_with("HTTP/1.1 401 "), "{head}");
+    let summary = loop {
+        match next(&mut events).await {
+            CaptureEvent::Started(_) => {}
+            CaptureEvent::Completed(summary) | CaptureEvent::Failed(summary) => break summary,
+        }
+    };
+    let body = store.get_detail(summary.id).unwrap().request_body;
+    assert!(body.is_truncated(), "la subida se quedó a medias");
+    let next_client = exchange(&proxy, "GET /sin-origen HTTP/1.1\r\nHost: x\r\n", b"").await;
+    assert!(next_client.starts_with(b"HTTP/1.1 400 "));
+    drop(origin.await.unwrap());
 }

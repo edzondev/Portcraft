@@ -22,6 +22,8 @@ const PREVIEW_SIZE: usize = 4 * 1024;
 #[derive(Clone, Debug, Default)]
 pub struct CapturedBody {
     size: u64,
+    /// La transferencia se cortó antes del final.
+    interrupted: bool,
     content: Content,
 }
 
@@ -43,14 +45,15 @@ impl Default for Content {
 }
 
 impl CapturedBody {
-    /// Bytes que cruzaron el proxy, se guardaran o no.
+    /// Bytes que leyó el proxy, se guardaran o no.
     pub fn size(&self) -> u64 {
         self.size
     }
 
-    /// Falta el final: el cuerpo superó el límite de captura o SQLite no daba abasto.
+    /// Falta el final: la transferencia se cortó, el cuerpo superó el límite de captura o SQLite no
+    /// daba abasto.
     pub fn is_truncated(&self) -> bool {
-        self.captured_len() < self.size
+        self.interrupted || self.captured_len() < self.size
     }
 
     /// Principio del cuerpo, sin esperar al disco. Está entero si no pasa de 64 KB.
@@ -131,6 +134,7 @@ impl Tap {
                 buffer: Vec::new(),
                 blocks: 0,
                 preview: Bytes::new(),
+                ended: false,
             },
             side,
             exchange,
@@ -138,7 +142,8 @@ impl Tap {
     }
 
     /// El intercambio acaba con la respuesta. Si falla la petición, ya lo dirá quien la reenvía.
-    fn ended(&self, outcome: Result<(), String>) {
+    fn ended(&mut self, outcome: Result<(), String>) {
+        self.recorder.ended |= outcome.is_ok();
         if matches!(self.side, Side::Response) {
             self.exchange.finish(outcome);
         }
@@ -196,6 +201,8 @@ struct Recorder {
     buffer: Vec<u8>,
     blocks: u64,
     preview: Bytes,
+    /// Se recibió el cuerpo entero.
+    ended: bool,
 }
 
 impl Recorder {
@@ -251,6 +258,7 @@ impl Recorder {
         };
         CapturedBody {
             size: self.size,
+            interrupted: !self.ended,
             content,
         }
     }

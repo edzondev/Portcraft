@@ -4251,6 +4251,7 @@ dependencies = [
  "hyper-util",
  "rusqlite",
  "tokio",
+ "tower-service",
 ]
 
 [[package]]

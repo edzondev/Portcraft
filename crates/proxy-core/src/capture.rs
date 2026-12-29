@@ -112,7 +112,7 @@ pub struct ExchangeSummary {
     pub status: Option<u16>,
     /// Duración hasta el último byte. Falta mientras está en curso.
     pub duration_ms: Option<u64>,
-    /// Bytes de cuerpo enviados por el cliente. Es 0 hasta que termina el envío.
+    /// Bytes de cuerpo leídos del cliente. Es 0 hasta que termina el envío.
     pub request_size: u64,
     /// Bytes de cuerpo recibidos del origen. Es 0 hasta que termina la respuesta.
     pub response_size: u64,
@@ -129,7 +129,7 @@ pub struct Header {
 /// Copia de un intercambio en el momento de pedirla.
 ///
 /// Las cabeceras son las que llegaron al proxy, antes de quitar las que son de cada conexión.
-/// Los cuerpos están vacíos hasta que terminan de pasar.
+/// Los cuerpos están vacíos hasta que terminan de pasar. Los trailers se reenvían sin capturarse.
 #[derive(Clone, Debug)]
 pub struct ExchangeDetail {
     pub summary: ExchangeSummary,

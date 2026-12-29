@@ -21,7 +21,7 @@ use hyper::{
     http::uri::Scheme,
 };
 use hyper_util::{
-    client::legacy::{Client, connect::HttpConnector},
+    client::legacy::Client,
     rt::{TokioExecutor, TokioTimer},
 };
 use tokio::{
@@ -33,6 +33,7 @@ use crate::{
     ProxyConfig,
     capture::{CaptureStore, Side, Tap},
     error_chain,
+    origin::OriginConnector,
 };
 
 type ResponseBody = Either<Tap, Full<Bytes>>;
@@ -52,21 +53,21 @@ const HOP_BY_HOP: [HeaderName; 7] = [
 /// Lo que comparten todas las conexiones. Clonarlo reutiliza las conexiones con los orígenes.
 #[derive(Clone)]
 pub(crate) struct Forwarder {
-    client: Client<HttpConnector, Upload>,
+    client: Client<OriginConnector, Upload>,
     captures: CaptureStore,
     response_timeout: Duration,
 }
 
 impl Forwarder {
     pub(crate) fn new(config: &ProxyConfig, captures: CaptureStore) -> Self {
-        let mut connector = HttpConnector::new();
-        connector.set_nodelay(true);
-        connector.set_connect_timeout(Some(config.connect_timeout));
         Self {
             client: Client::builder(TokioExecutor::new())
                 .pool_timer(TokioTimer::new())
                 .http1_preserve_header_case(true)
-                .build(connector),
+                .build(OriginConnector::new(
+                    config.connect_timeout,
+                    config.response_timeout,
+                )),
             captures,
             response_timeout: config.response_timeout,
         }

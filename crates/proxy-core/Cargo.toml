@@ -12,6 +12,8 @@ hyper.workspace = true
 hyper-util.workspace = true
 rusqlite.workspace = true
 tokio.workspace = true
+# Solo el trait que hyper-util exige a un conector propio; hyper-util ya lo trae.
+tower-service = "0.3"
 
 [lints]
 workspace = true

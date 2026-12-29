@@ -144,20 +144,37 @@ fn create(directory: &Path, path: &Path) -> io::Result<Connection> {
 
 /// Borra lo que dejaron procesos que murieron sin cerrar: contiene tráfico del usuario.
 fn remove_abandoned(directory: &Path) -> io::Result<()> {
-    for entry in fs::read_dir(directory)?.filter_map(Result::ok) {
-        let path = entry.path();
-        let ours = entry
-            .file_name()
-            .to_str()
-            .is_some_and(|name| name.starts_with(FILE_PREFIX) && name.ends_with(".db"));
-        // Windows no deja borrar una base de datos que otro Portcraft tiene abierta.
-        if ours && fs::remove_file(&path).is_ok() {
-            for extension in ["db-wal", "db-shm"] {
-                let _ = fs::remove_file(path.with_extension(extension));
-            }
+    let ours: Vec<PathBuf> = fs::read_dir(directory)?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| is_ours(path))
+        .collect();
+    // Primero las bases de datos. Windows no deja borrar la que otro Portcraft tiene abierta.
+    for path in &ours {
+        if path.extension().is_some_and(|extension| extension == "db") {
+            let _ = fs::remove_file(path);
+        }
+    }
+    // Un `-wal` sin su base de datos no lo usa nadie, y también contiene cuerpos.
+    for path in &ours {
+        if !path.with_extension("db").exists() {
+            let _ = fs::remove_file(path);
         }
     }
     Ok(())
+}
+
+/// Reconoce solo los nombres que genera [`Storage::open`]: `<prefijo><pid>-<número>.db[-wal|-shm]`.
+fn is_ours(path: &Path) -> bool {
+    let is_number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    path.file_name()
+        .and_then(|name| name.to_str()?.strip_prefix(FILE_PREFIX)?.split_once('.'))
+        .is_some_and(|(id, extension)| {
+            matches!(extension, "db" | "db-wal" | "db-shm")
+                && id
+                    .split_once('-')
+                    .is_some_and(|(pid, number)| is_number(pid) && is_number(number))
+        })
 }
 
 fn run(db: &Connection, mut queue: mpsc::Receiver<Command>, oldest: &AtomicU64) {

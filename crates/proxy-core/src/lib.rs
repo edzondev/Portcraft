@@ -19,12 +19,16 @@
 
 mod capture;
 mod forward;
+mod origin;
 
-use std::{error::Error, io, iter, net::SocketAddr, pin::pin, sync::Arc, time::Duration};
+use std::{
+    error::Error, future::poll_fn, io, iter, net::SocketAddr, pin::Pin, sync::Arc, time::Duration,
+};
 
 use hyper::{server::conn::http1, service::service_fn};
 use hyper_util::rt::TokioIo;
 use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     select,
     sync::{OwnedSemaphorePermit, Semaphore, watch},
@@ -40,6 +44,8 @@ use forward::Forwarder;
 
 /// Tiempo que tienen las respuestas en curso para terminar al cerrar. Un stream SSE no acaba nunca.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+/// Margen para que el cliente lea una respuesta que llega antes de que termine su subida.
+const CLOSE_GRACE: Duration = Duration::from_secs(2);
 /// Evita consumir una CPU entera si `accept` falla de forma continuada.
 const ACCEPT_RETRY: Duration = Duration::from_millis(50);
 
@@ -51,7 +57,8 @@ pub struct ProxyConfig {
     /// Plazo para conectar con el origen. Al agotarse, el cliente recibe un 504.
     pub connect_timeout: Duration,
     /// Tiempo que puede pasar el origen sin leer la petición ni enviar las cabeceras de la
-    /// respuesta. Al agotarse, el cliente recibe un 504. No limita la duración de los cuerpos.
+    /// respuesta. Al agotarse, el cliente recibe un 504. No limita la duración de los cuerpos, pero
+    /// también corta la conexión si el origen ya respondió y deja de leer una subida pendiente.
     pub response_timeout: Duration,
 }
 
@@ -186,24 +193,43 @@ async fn serve(
 ) {
     // Solo afecta a la latencia: si falla, la conexión sirve igual.
     let _ = stream.set_nodelay(true);
-    let mut connection = pin!(
-        http1::Builder::new()
-            .preserve_header_case(true)
-            .auto_date_header(false)
-            .serve_connection(
-                TokioIo::new(stream),
-                service_fn(|request| forwarder.forward(request)),
-            )
-    );
+    let mut connection = http1::Builder::new()
+        .preserve_header_case(true)
+        .auto_date_header(false)
+        .serve_connection(
+            TokioIo::new(stream),
+            service_fn(|request| Box::pin(forwarder.forward(request))),
+        );
 
-    // Un error aquí es de esta conexión (el cliente se fue o envió algo que no es HTTP).
-    let _ = select! {
-        result = connection.as_mut() => result,
-        _ = stopping.changed() => {
-            connection.as_mut().graceful_shutdown();
-            connection.await
-        }
+    let served = select! {
+        served = poll_fn(|cx| connection.poll_without_shutdown(cx)) => Some(served),
+        _ = stopping.changed() => None,
     };
+    match served {
+        None => {
+            Pin::new(&mut connection).graceful_shutdown();
+            // Un error aquí es de esta conexión, igual que abajo.
+            let _ = connection.await;
+        }
+        // El cliente se fue o envió algo que no es HTTP: no queda nadie a quien esperar.
+        Some(Err(_)) => {}
+        Some(Ok(())) => {
+            let stream = connection.into_parts().io.into_inner();
+            select! {
+                _ = timeout(CLOSE_GRACE, close(stream)) => {}
+                _ = stopping.changed() => {}
+            }
+        }
+    }
+}
+
+/// Cierra sin perder la respuesta: con datos sin leer, el sistema enviaría un reset y el cliente
+/// podría descartar un 504 que ya había recibido.
+async fn close(mut stream: TcpStream) {
+    if stream.shutdown().await.is_ok() {
+        let mut discarded = [0; 4096];
+        while matches!(stream.read(&mut discarded).await, Ok(1..)) {}
+    }
 }
 
 /// El motivo útil (conexión rechazada, DNS…) está en las causas, no en el error exterior.
