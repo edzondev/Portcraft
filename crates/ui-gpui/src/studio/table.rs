@@ -3,6 +3,8 @@ use crate::traffic::UiExchangeSummary;
 use gpui::uniform_list;
 use gpui_component::scroll::Scrollbar;
 
+pub(super) const ROW_HEIGHT: gpui::Pixels = px(28.);
+
 fn size_label(bytes: usize) -> String {
     match bytes {
         0..1024 => format!("{bytes} B"),
@@ -14,7 +16,7 @@ fn size_label(bytes: usize) -> String {
 fn columns() -> Div {
     line()
         .w_full()
-        .h(px(28.))
+        .h(ROW_HEIGHT)
         .pl(px(15.))
         .pr(px(18.))
         .relative()
@@ -50,6 +52,7 @@ impl Studio {
         row: &UiExchangeSummary,
         cx: &Context<Self>,
     ) -> impl IntoElement {
+        let id = row.id;
         let selected = self.traffic.selected().is_some_and(|s| s.id == row.id);
         let tls = row.scheme == "https";
         let badge = div()
@@ -85,8 +88,8 @@ impl Studio {
             .child(cell(72.).child(row.method.clone()))
             .child(
                 cell(62.)
-                    .text_color(rgb(status_color(row.status)))
-                    .child(row.status.to_string()),
+                    .text_color(rgb(status_color(row)))
+                    .child(row.status_label()),
             )
             .child(
                 cell(172.)
@@ -102,9 +105,13 @@ impl Studio {
                     .text_color(rgb(TEXT))
                     .child(row.path.clone()),
             )
-            .child(cell(80.).text_right().child(format!("{} ms", row.millis)))
-            .child(cell(85.).text_right().child(size_label(row.bytes)))
-            .on_click(cx.listener(move |this, _, window, cx| this.inspect(index, window, cx)))
+            .child(cell(80.).text_right().child(row.time_label()))
+            .child(cell(85.).text_right().child(if row.in_progress() {
+                "—".to_owned()
+            } else {
+                size_label(row.bytes)
+            }))
+            .on_click(cx.listener(move |this, _, window, cx| this.inspect(id, window, cx)))
     }
 
     fn filters(&self, cx: &Context<Self>) -> Div {
@@ -154,7 +161,7 @@ impl Studio {
                             .unwrap_or_else(|| "Try   method:POST   status:4xx".into()),
                     ),
             )
-            .when(self.source.is_some(), |s| {
+            .when(matches!(self.feed, Feed::Live { address: None, .. }), |s| {
                 s.child(
                     div()
                         .text_size(px(11.))

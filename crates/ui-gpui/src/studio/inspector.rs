@@ -1,5 +1,5 @@
 use super::*;
-use crate::traffic::{UiExchangeDetail, UiMessage, preview};
+use crate::traffic::{Extent, UiExchangeDetail, UiMessage};
 use gpui::{ClipboardItem, relative};
 use gpui_component::{
     input::{Editor, EditorState, TextDecoration},
@@ -15,6 +15,7 @@ struct Pane {
     headers: Entity<EditorState>,
     body: Entity<EditorState>,
     bytes: usize,
+    extent: Extent,
 }
 
 // Colorea los pares clave/valor de la vista previa, sin modificar el texto copiable.
@@ -80,8 +81,9 @@ impl Inspector {
             };
             Pane {
                 headers: editor(message.headers, false),
-                body: editor(preview(&message.body), true),
-                bytes: message.body.len(),
+                body: editor(message.body.text, true),
+                bytes: message.body.size,
+                extent: message.body.extent,
             }
         });
         Self { url, panes }
@@ -89,7 +91,7 @@ impl Inspector {
 }
 
 impl Studio {
-    fn pane(&self, pane: &Pane, side: usize, cx: &Context<Self>) -> Div {
+    fn pane(&self, pane: &Pane, side: usize, in_progress: bool, cx: &Context<Self>) -> Div {
         let body = self.show_body[side];
         let title = if side == 0 { "Request" } else { "Response" };
         let tab = |label: &'static str, value: bool| {
@@ -130,10 +132,16 @@ impl Studio {
                                 .font_family(MONO)
                                 .text_size(px(11.))
                                 .text_color(rgb(MUTED))
-                                .child(if pane.bytes > crate::traffic::BODY_LIMIT {
-                                    format!("Truncated · {} B", pane.bytes)
-                                } else {
-                                    format!("{} B", pane.bytes)
+                                .child(match pane.extent {
+                                    // El cuerpo solo se captura al terminar de pasar.
+                                    Extent::Full if in_progress && pane.bytes == 0 => {
+                                        "In progress".to_owned()
+                                    }
+                                    Extent::Full => format!("{} B", pane.bytes),
+                                    Extent::Preview => format!("Truncated · {} B", pane.bytes),
+                                    Extent::Incomplete => {
+                                        format!("Incomplete capture · {} B", pane.bytes)
+                                    }
                                 }),
                         )
                     }),
@@ -154,12 +162,21 @@ impl Studio {
 
     pub(super) fn inspector(&self, cx: &Context<Self>) -> Div {
         let base = column().size_full().border_t_1().border_color(rgb(BORDER));
-        let Some((row, detail)) = self.traffic.selected().zip(self.inspector.as_ref()) else {
-            return base
+        let notice = |text: &'static str| {
+            column()
+                .size_full()
+                .border_t_1()
+                .border_color(rgb(BORDER))
                 .justify_center()
                 .items_center()
                 .text_color(rgb(MUTED))
-                .child("Select a request to inspect");
+                .child(text)
+        };
+        let (row, detail) = match (self.traffic.selected(), &self.panel) {
+            (None, _) => return notice("Select a request to inspect"),
+            (_, Panel::Loading) => return notice("Loading…"),
+            (_, Panel::Gone) => return notice("This request is no longer in the capture"),
+            (Some(row), Panel::Ready(detail)) => (row, detail),
         };
         let summary = line()
             .bg(rgb(BASE))
@@ -184,14 +201,10 @@ impl Studio {
             )
             .child(
                 div()
-                    .text_color(rgb(status_color(row.status)))
-                    .child(row.status.to_string()),
+                    .text_color(rgb(status_color(row)))
+                    .child(row.status_label()),
             )
-            .child(
-                div()
-                    .text_color(rgb(MUTED))
-                    .child(format!("{} ms", row.millis)),
-            )
+            .child(div().text_color(rgb(MUTED)).child(row.time_label()))
             .child(
                 line()
                     .id("copy-url")
@@ -212,14 +225,32 @@ impl Studio {
                         }
                     })),
             );
-        base.child(summary).child(div().flex_1().min_h_0().child(
-            h_resizable("request-response").children(detail.panes.iter().enumerate().map(
-                |(i, pane)| {
-                    resizable_panel()
-                        .size_range(px(245.)..px(10000.))
-                        .child(self.pane(pane, i, cx))
-                },
-            )),
-        ))
+        let failure = match &row.state {
+            ExchangeState::Failed(reason) => Some(reason.clone()),
+            _ => None,
+        };
+        base.child(summary)
+            .children(failure.map(|reason| {
+                div()
+                    .flex_shrink_0()
+                    .px(px(15.))
+                    .py(px(6.))
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .text_color(rgb(CORAL))
+                    .child(reason)
+            }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .child(h_resizable("request-response").children(
+                        detail.panes.iter().enumerate().map(|(i, pane)| {
+                            resizable_panel()
+                                .size_range(px(245.)..px(10000.))
+                                .child(self.pane(pane, i, row.in_progress(), cx))
+                        }),
+                    )),
+            )
     }
 }
