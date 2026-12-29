@@ -6,7 +6,7 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
-[dev-dependencies]
+[dependencies]
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true

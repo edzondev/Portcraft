@@ -2,7 +2,7 @@
 
 Proxy local nativo de Windows para inspeccionar tráfico HTTP/HTTPS, WebSocket, SSE y webhooks. Escrito en Rust con GPUI.
 
-En desarrollo inicial: el workspace compila y abre una ventana vacía; el proxy todavía no está implementado.
+En desarrollo inicial: `proxy-core` ya reenvía HTTP/1.1 en claro, pero la aplicación todavía abre una ventana vacía y no lo usa. Faltan HTTPS y WebSocket.
 
 ## Requisitos
 
