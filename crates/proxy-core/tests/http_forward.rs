@@ -2,7 +2,7 @@
 
 use std::{net::SocketAddr, time::Duration};
 
-use proxy_core::Proxy;
+use proxy_core::{CaptureConfig, CaptureStore, Proxy, ProxyConfig};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -15,6 +15,13 @@ const LIMIT: Duration = Duration::from_secs(5);
 
 async fn start_proxy() -> Proxy {
     Proxy::start(LOOPBACK.parse().unwrap()).await.unwrap()
+}
+
+async fn start_with(config: ProxyConfig) -> Proxy {
+    let store = CaptureStore::open(CaptureConfig::default()).await.unwrap();
+    Proxy::start_with(LOOPBACK.parse().unwrap(), config, store)
+        .await
+        .unwrap()
 }
 
 /// Lee hasta que lo recibido termina en `end`.
@@ -66,7 +73,7 @@ async fn exchange(proxy: &Proxy, request: &str) -> String {
 async fn only_connection_headers_are_removed() {
     let (addr, seen) = origin(
         "\r\n\r\n",
-        "HTTP/1.1 200 OK\r\nSet-Cookie: a=1\r\nset-cookie: b=2\r\nKeep-Alive: timeout=5\r\nContent-Length: 2\r\n\r\nok",
+        "HTTP/1.1 200 OK\r\nSet-Cookie: a=1\r\nset-cookie: b=2\r\nKeep-Alive: timeout=5\r\nProxy-Authenticate: Basic\r\nContent-Length: 2\r\n\r\nok",
     )
     .await;
     let proxy = start_proxy().await;
@@ -93,6 +100,7 @@ async fn only_connection_headers_are_removed() {
         "{response}"
     );
     assert!(!response.contains("Keep-Alive"), "{response}");
+    assert!(!response.contains("Proxy-Authenticate"), "{response}");
     assert!(!response.to_lowercase().contains("\r\ndate:"), "{response}");
     assert!(response.ends_with("\r\n\r\nok"), "{response}");
 }
@@ -242,4 +250,92 @@ async fn idle_connections_close_immediately() {
         .await
         .expect("shutdown espera a conexiones sin peticiones en curso")
         .unwrap();
+}
+
+/// Sin plazo, un origen que acepta y calla retendría la petición hasta cerrar el proxy.
+#[tokio::test]
+async fn silent_origin_gets_504_and_leaves_nothing_running() {
+    let listener = TcpListener::bind(LOOPBACK).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let origin = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        read_until(&mut stream, "\r\n\r\n").await;
+        // Nunca responde: esta lectura solo termina si el proxy cierra su conexión.
+        stream.read(&mut [0; 1]).await
+    });
+    let proxy = start_with(ProxyConfig {
+        response_timeout: Duration::from_millis(200),
+        ..ProxyConfig::default()
+    })
+    .await;
+    let mut client = TcpStream::connect(proxy.local_addr()).await.unwrap();
+    let request = format!("GET http://{addr}/ HTTP/1.1\r\nHost: {addr}\r\n\r\n");
+    client.write_all(request.as_bytes()).await.unwrap();
+
+    let head = read_until(&mut client, "\r\n\r\n").await;
+    assert!(head.starts_with("HTTP/1.1 504 "), "{head}");
+    let closed = timeout(LIMIT, origin)
+        .await
+        .expect("el proxy dejó abierta la conexión con el origen")
+        .unwrap();
+    assert!(!matches!(closed, Ok(1..)), "{closed:?}");
+    // Con una petición aún viva, el cierre tardaría los 2 segundos de gracia.
+    timeout(Duration::from_secs(1), proxy.shutdown())
+        .await
+        .expect("quedó una tarea en curso")
+        .unwrap();
+}
+
+/// El plazo mide la espera al origen: una subida más larga que él no se puede cortar.
+#[tokio::test]
+async fn slow_uploads_do_not_count_as_a_silent_origin() {
+    let (addr, _seen) = origin("fin", "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+    let proxy = start_with(ProxyConfig {
+        response_timeout: Duration::from_millis(300),
+        ..ProxyConfig::default()
+    })
+    .await;
+    let mut client = TcpStream::connect(proxy.local_addr()).await.unwrap();
+    let head = format!("POST http://{addr}/ HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 6\r\n\r\n");
+    client.write_all(head.as_bytes()).await.unwrap();
+    for part in ["a", "b", "c"] {
+        sleep(Duration::from_millis(400)).await;
+        client.write_all(part.as_bytes()).await.unwrap();
+    }
+    client.write_all(b"fin").await.unwrap();
+
+    let head = read_until(&mut client, "\r\n\r\n").await;
+    assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+}
+
+/// Sin autenticación, escuchar fuera de loopback dejaría un proxy abierto a la red local.
+#[tokio::test]
+async fn non_loopback_addresses_are_rejected() {
+    for addr in ["0.0.0.0:0", "[::]:0", "192.168.1.10:0"] {
+        let error = Proxy::start(addr.parse().unwrap()).await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{addr}");
+    }
+}
+
+#[tokio::test]
+async fn connections_over_the_limit_wait_for_a_free_slot() {
+    let proxy = start_with(ProxyConfig {
+        max_connections: 1,
+        ..ProxyConfig::default()
+    })
+    .await;
+    let occupying = TcpStream::connect(proxy.local_addr()).await.unwrap();
+    // Windows completa la conexión en la cola de accept, pero nadie la atiende todavía.
+    sleep(Duration::from_millis(100)).await;
+    let mut waiting = TcpStream::connect(proxy.local_addr()).await.unwrap();
+    waiting
+        .write_all(b"GET /sin-origen HTTP/1.1\r\nHost: x\r\n\r\n")
+        .await
+        .unwrap();
+    let early = timeout(Duration::from_millis(300), waiting.read_u8()).await;
+    assert!(early.is_err(), "se atendió por encima del límite");
+
+    drop(occupying);
+    let head = read_until(&mut waiting, "\r\n\r\n").await;
+    assert!(head.starts_with("HTTP/1.1 400 "), "{head}");
 }
