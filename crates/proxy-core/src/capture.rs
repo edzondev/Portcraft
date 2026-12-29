@@ -70,7 +70,7 @@ impl Default for CaptureConfig {
 
 /// Identificador de un intercambio. Crece con cada petición y no se reutiliza.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ExchangeId(u64);
+pub struct ExchangeId(pub u64);
 
 /// Versión de HTTP que usó el cliente con el proxy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -196,6 +196,11 @@ impl CaptureStore {
     /// `RecvError::Lagged`. En ese caso hay que volver a pedir [`CaptureStore::list_summaries`].
     pub fn subscribe(&self) -> broadcast::Receiver<CaptureEvent> {
         self.0.events.subscribe()
+    }
+
+    /// Límite de [`CaptureConfig::max_entries`] con el que se abrió.
+    pub fn max_entries(&self) -> usize {
+        self.0.max_entries
     }
 
     /// Intercambios conservados, del más antiguo al más reciente.

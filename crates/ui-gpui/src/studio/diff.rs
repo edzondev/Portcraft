@@ -163,14 +163,10 @@ impl Comparison {
                             div()
                                 .font_family(MONO)
                                 .text_size(px(12.))
-                                .text_color(rgb(status_color(summary.status)))
-                                .child(summary.status.to_string()),
+                                .text_color(rgb(status_color(summary)))
+                                .child(summary.status_label()),
                         )
-                        .child(
-                            div()
-                                .text_color(rgb(DIM))
-                                .child(format!("{} ms", summary.millis)),
-                        ),
+                        .child(div().text_color(rgb(DIM)).child(summary.time_label())),
                 )
                 .child(code(state, "Comparison"))
         };

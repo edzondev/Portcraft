@@ -1,6 +1,14 @@
-//! Modelo de presentación. Los índices visibles apuntan al lote acumulado,
-//! nunca a una posición en el motor de captura.
-use std::collections::{BTreeMap, BTreeSet};
+//! Modelo de presentación. Las filas se identifican por el id del intercambio: las posiciones
+//! cambian al expulsar las más antiguas.
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    pin::Pin,
+};
+
+pub use proxy_core::ExchangeState;
+
+/// `None` si el intercambio ya no se conserva.
+pub type DetailFuture = Pin<Box<dyn Future<Output = Option<UiExchangeDetail>> + Send>>;
 
 #[derive(Default, Clone, PartialEq, Eq)]
 pub enum Scope {
@@ -13,24 +21,33 @@ pub enum Scope {
 }
 
 pub trait TrafficSource {
-    /// Entrega hasta `limit` resúmenes nuevos sin bloquear el hilo de UI.
-    fn take_batch(&mut self, limit: usize) -> Vec<UiExchangeSummary>;
-    fn detail(&self, row: &UiExchangeSummary) -> UiExchangeDetail;
+    /// Filas nuevas o que han cambiado desde la última llamada, sin bloquear el hilo de UI.
+    /// Las nuevas llegan por orden de id.
+    fn poll(&mut self) -> Vec<UiExchangeSummary>;
+    /// Se ejecuta fuera del hilo de UI.
+    fn detail(&self, row: &UiExchangeSummary) -> DetailFuture;
+    /// Descarta lo capturado hasta ahora.
+    fn clear(&mut self);
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UiExchangeSummary {
     pub id: u64,
     pub scheme: String,
-    pub app: String,
+    /// Falta cuando no se sabe qué programa hizo la petición.
+    pub app: Option<String>,
     pub stream: Option<&'static str>,
     pub method: String,
     /// Autoridad de la URL, incluido el puerto cuando sea explícito.
     pub host: String,
     pub path: String,
-    pub status: u16,
+    /// Falta mientras no hay respuesta, y también si falló antes de haberla.
+    pub status: Option<u16>,
+    /// Tamaño de la respuesta. Es 0 mientras está en curso.
     pub bytes: usize,
-    pub millis: u64,
+    /// Falta mientras está en curso.
+    pub millis: Option<u64>,
+    pub state: ExchangeState,
 }
 
 impl UiExchangeSummary {
@@ -59,11 +76,29 @@ impl UiExchangeSummary {
     pub fn url(&self) -> String {
         format!("{}://{}{}", self.scheme, self.host, self.path)
     }
+
+    pub fn in_progress(&self) -> bool {
+        self.state == ExchangeState::InProgress
+    }
+
+    pub fn status_label(&self) -> String {
+        match (&self.state, self.status) {
+            (ExchangeState::Failed(_), Some(status)) => format!("{status} ✕"),
+            (ExchangeState::Failed(_), None) => "Failed".to_owned(),
+            (_, Some(status)) => status.to_string(),
+            (_, None) => "…".to_owned(),
+        }
+    }
+
+    pub fn time_label(&self) -> String {
+        self.millis
+            .map_or_else(|| "—".to_owned(), |millis| format!("{millis} ms"))
+    }
 }
 
 pub struct UiMessage {
     pub headers: String,
-    pub body: String,
+    pub body: UiBody,
 }
 
 pub struct UiExchangeDetail {
@@ -73,23 +108,87 @@ pub struct UiExchangeDetail {
 
 pub(crate) const BODY_LIMIT: usize = 16 * 1024;
 
-pub fn preview(body: &str) -> String {
-    if body.len() <= BODY_LIMIT {
-        return body.to_owned();
-    }
-    let end = body.floor_char_boundary(BODY_LIMIT);
-    format!(
-        "{}\n… truncated · {} of {} bytes",
-        &body[..end],
-        end,
-        body.len()
-    )
+/// Principio de un cuerpo, listo para mostrar.
+pub struct UiBody {
+    pub text: String,
+    /// Bytes del cuerpo entero.
+    pub size: usize,
+    pub extent: Extent,
+    /// `text` es solo una etiqueta: el contenido no se puede mostrar.
+    pub binary: bool,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Extent {
+    Full,
+    /// Solo se muestra el principio de lo capturado.
+    Preview,
+    /// A la captura le falta el final del cuerpo.
+    Incomplete,
+}
+
+impl UiBody {
+    /// `start` son los primeros bytes de un cuerpo de `size`; `incomplete`, si la captura no lo
+    /// tiene entero.
+    pub fn new(start: &[u8], size: usize, incomplete: bool) -> Self {
+        let cut = start.len() < size;
+        let decoded = decode(start, cut);
+        let binary = decoded.is_none();
+        let text = match decoded {
+            None => format!("Binary content · {size} B"),
+            Some(text) if cut => {
+                format!("{text}\n… truncated · {} of {size} bytes", start.len())
+            }
+            Some(text) => text,
+        };
+        Self {
+            text,
+            size,
+            extent: if incomplete {
+                Extent::Incomplete
+            } else if cut {
+                Extent::Preview
+            } else {
+                Extent::Full
+            },
+            binary,
+        }
+    }
+
+    /// Si `text` es el cuerpo entero.
+    pub fn is_whole_text(&self) -> bool {
+        self.extent == Extent::Full && !self.binary
+    }
+}
+
+/// `None` si no es texto. Otras codificaciones, como Latin-1, se muestran con `�`.
+fn decode(bytes: &[u8], cut: bool) -> Option<String> {
+    let binary = |byte: &u8| byte.is_ascii_control() && !matches!(byte, b'\t' | b'\n' | b'\r');
+    if bytes.iter().any(binary) {
+        return None;
+    }
+    // El corte puede caer en mitad de un carácter: ese no es un byte inválido del cuerpo.
+    let end = match std::str::from_utf8(bytes) {
+        Err(error) if cut && error.error_len().is_none() => error.valid_up_to(),
+        _ => bytes.len(),
+    };
+    Some(String::from_utf8_lossy(&bytes[..end]).into_owned())
+}
+
+fn decrement(counts: &mut BTreeMap<String, usize>, key: &str) {
+    if let Some(count) = counts.get_mut(key) {
+        *count -= 1;
+        if *count == 0 {
+            counts.remove(key);
+        }
+    }
+}
+
 pub struct Traffic {
-    rows: Vec<UiExchangeSummary>,
-    pub visible: Vec<usize>,
+    /// Ordenadas por id.
+    rows: VecDeque<UiExchangeSummary>,
+    /// Ids de las filas que pasan los filtros, también en orden.
+    pub visible: VecDeque<u64>,
     pub hosts: BTreeMap<String, usize>,
     pub scope: Scope,
     pub apps: BTreeMap<String, usize>,
@@ -102,30 +201,57 @@ pub struct Traffic {
     pub quick: String,
     pub errors: bool,
     pub paused: bool,
+    /// Filas que se conservan, las mismas que en el origen de los datos.
+    pub limit: usize,
     query: String,
-    selected: Option<usize>,
+    selected: Option<u64>,
+    /// Los ids anteriores ya llegaron, aunque su fila se ignorara, se limpiara o se expulsara.
+    next_id: u64,
 }
 
 impl Traffic {
+    pub fn new(limit: usize) -> Self {
+        Self {
+            rows: VecDeque::new(),
+            visible: VecDeque::new(),
+            hosts: BTreeMap::new(),
+            scope: Scope::All,
+            apps: BTreeMap::new(),
+            domains: BTreeMap::new(),
+            hooks: BTreeMap::new(),
+            disabled: BTreeSet::new(),
+            protocol: None,
+            only_hooks: false,
+            visible_bytes: 0,
+            quick: String::new(),
+            errors: false,
+            paused: false,
+            limit,
+            query: String::new(),
+            selected: None,
+            next_id: 0,
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.rows.len()
     }
 
     pub fn row(&self, position: usize) -> Option<&UiExchangeSummary> {
-        self.rows.get(*self.visible.get(position)?)
+        self.get(*self.visible.get(position)?)
     }
 
     #[cfg(test)]
     pub fn visible_rows(&self) -> impl Iterator<Item = &UiExchangeSummary> {
-        self.visible.iter().map(|&i| &self.rows[i])
+        self.visible.iter().filter_map(|&id| self.get(id))
     }
 
     pub fn selected(&self) -> Option<&UiExchangeSummary> {
-        self.rows.get(self.selected?)
+        self.get(self.selected?)
     }
 
-    pub fn select(&mut self, position: usize) {
-        self.selected = self.visible.get(position).copied();
+    pub fn select(&mut self, id: u64) {
+        self.selected = self.visible.binary_search(&id).is_ok().then_some(id);
     }
 
     pub fn toggle_pause(&mut self) {
@@ -145,23 +271,90 @@ impl Traffic {
         self.visible.clear();
     }
 
-    pub fn ingest(&mut self, rows: Vec<UiExchangeSummary>) {
-        if self.paused {
-            return;
-        }
+    /// Añade las filas nuevas y actualiza las conocidas. En pausa solo hace lo segundo, para que
+    /// los intercambios en curso no se queden así. Devuelve cuántas filas visibles ha expulsado.
+    pub fn ingest(&mut self, rows: Vec<UiExchangeSummary>) -> usize {
+        let mut evicted = 0;
         for row in rows {
+            if row.id < self.next_id {
+                self.update(row);
+                continue;
+            }
+            self.next_id = row.id.saturating_add(1);
+            if self.paused {
+                continue;
+            }
             *self.hosts.entry(row.host.clone()).or_default() += 1;
-            *self.apps.entry(row.app.clone()).or_default() += 1;
+            if let Some(app) = &row.app {
+                *self.apps.entry(app.clone()).or_default() += 1;
+            }
             *self.domains.entry(row.domain().into()).or_default() += 1;
             if let Some(hook) = row.webhook() {
                 *self.hooks.entry(hook.into()).or_default() += 1;
             }
             if self.matches(&row) {
                 self.visible_bytes += row.bytes;
-                self.visible.push(self.rows.len());
+                self.visible.push_back(row.id);
             }
-            self.rows.push(row);
+            self.rows.push_back(row);
+            evicted += self.evict();
         }
+        evicted
+    }
+
+    /// Un intercambio terminado ya no cambia. Tras volver a pedir la lista pueden llegar eventos
+    /// atrasados que lo dan por en curso.
+    fn update(&mut self, row: UiExchangeSummary) {
+        let Some(index) = self.index(row.id).filter(|&i| self.rows[i].in_progress()) else {
+            return;
+        };
+        match (self.visible.binary_search(&row.id), self.matches(&row)) {
+            (Ok(_), true) => {
+                self.visible_bytes = self.visible_bytes - self.rows[index].bytes + row.bytes;
+            }
+            (Err(position), true) => {
+                self.visible.insert(position, row.id);
+                self.visible_bytes += row.bytes;
+            }
+            (Ok(position), false) => {
+                self.visible.remove(position);
+                self.visible_bytes -= self.rows[index].bytes;
+                self.selected = self.selected.filter(|&id| id != row.id);
+            }
+            (Err(_), false) => {}
+        }
+        self.rows[index] = row;
+    }
+
+    /// Descarta las mismas filas que el store: las que quedan a más de `limit` ids de la última.
+    fn evict(&mut self) -> usize {
+        let oldest = self.next_id.saturating_sub(self.limit as u64);
+        let mut evicted = 0;
+        while let Some(row) = self.rows.pop_front_if(|row| row.id < oldest) {
+            decrement(&mut self.hosts, &row.host);
+            decrement(&mut self.domains, row.domain());
+            if let Some(app) = &row.app {
+                decrement(&mut self.apps, app);
+            }
+            if let Some(hook) = row.webhook() {
+                decrement(&mut self.hooks, hook);
+            }
+            if self.visible.front() == Some(&row.id) {
+                self.visible.pop_front();
+                self.visible_bytes -= row.bytes;
+                evicted += 1;
+            }
+        }
+        self.selected = self.selected.filter(|&id| id >= oldest);
+        evicted
+    }
+
+    fn index(&self, id: u64) -> Option<usize> {
+        self.rows.binary_search_by_key(&id, |row| row.id).ok()
+    }
+
+    fn get(&self, id: u64) -> Option<&UiExchangeSummary> {
+        self.rows.get(self.index(id)?)
     }
 
     pub fn search(&mut self, query: &str) {
@@ -189,17 +382,21 @@ impl Traffic {
         self.refilter();
     }
 
-    // Acotar la búsqueda a intercambios próximos para no barrer el historial al seleccionar.
+    /// Otra respuesta completa a la misma petición, con distinto estado. Solo mira los
+    /// intercambios próximos para no barrer el historial al seleccionar.
     pub fn comparison(&self) -> Option<&UiExchangeSummary> {
-        let row = self.selected()?;
-        let i = self.selected?;
+        let i = self.index(self.selected?)?;
+        let row = self.rows.get(i)?;
+        if row.state != ExchangeState::Completed {
+            return None;
+        }
         self.rows
-            .iter()
-            .skip(i + 1)
+            .range(i + 1..)
             .take(64)
-            .chain(self.rows[..i].iter().rev().take(64))
+            .chain(self.rows.range(..i).rev().take(64))
             .find(|other| {
-                other.status != row.status
+                other.state == ExchangeState::Completed
+                    && other.status != row.status
                     && other.method == row.method
                     && other.path == row.path
                     && other.host == row.host
@@ -208,35 +405,42 @@ impl Traffic {
     }
 
     pub fn refilter(&mut self) {
+        let mut bytes = 0;
         self.visible = self
             .rows
             .iter()
-            .enumerate()
-            .filter(|(_, row)| self.matches(row))
-            .map(|(i, _)| i)
+            .filter(|row| self.matches(row))
+            .map(|row| {
+                bytes += row.bytes;
+                row.id
+            })
             .collect();
-        self.visible_bytes = self.visible.iter().map(|&i| self.rows[i].bytes).sum();
+        self.visible_bytes = bytes;
         if self
             .selected
-            .is_some_and(|i| self.visible.binary_search(&i).is_err())
+            .is_some_and(|id| self.visible.binary_search(&id).is_err())
         {
             self.selected = None;
         }
     }
 
     fn matches(&self, row: &UiExchangeSummary) -> bool {
+        let has_status = |text: &str| row.status.is_some_and(|status| text.parse() == Ok(status));
         let in_scope = match &self.scope {
             Scope::All => true,
             Scope::Host(host) => host == &row.host,
             Scope::Domain(domain) => domain == row.domain(),
-            Scope::App(app) => app == &row.app,
+            Scope::App(app) => row.app.as_ref() == Some(app),
             Scope::Hook(name) => row.webhook() == Some(name.as_str()),
         };
         if !in_scope
             || self.disabled.contains(&row.host)
             || self.protocol.is_some_and(|p| p != row.protocol())
             || self.only_hooks && row.webhook().is_none()
-            || (self.errors && !(400..600).contains(&row.status))
+            || (self.errors
+                && !row
+                    .status
+                    .is_some_and(|status| (400..600).contains(&status)))
         {
             return false;
         }
@@ -252,16 +456,18 @@ impl Traffic {
                     .strip_suffix("xx")
                     .filter(|s| s.len() == 1 && s.as_bytes()[0].is_ascii_digit())
                 {
-                    return class.parse().ok() == Some(row.status / 100);
+                    return row
+                        .status
+                        .is_some_and(|status| class.parse() == Ok(status / 100));
                 }
                 if term.contains("://") {
                     return row.url().to_ascii_lowercase().contains(term);
                 }
                 if term.starts_with("status:") {
-                    return status.parse().ok() == Some(row.status);
+                    return has_status(status);
                 }
                 row.method.eq_ignore_ascii_case(term)
-                    || term.parse().ok() == Some(row.status)
+                    || has_status(term)
                     || row.host.to_ascii_lowercase().contains(term)
                     || row.path.to_ascii_lowercase().contains(term)
             })

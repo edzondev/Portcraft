@@ -62,6 +62,14 @@ impl Glide {
         self.0 = None;
     }
 
+    /// Acompaña un cambio de posición del contenido, para no volver a la anterior.
+    pub fn shift(&mut self, by: f32) {
+        if let Some(tween) = &mut self.0 {
+            tween.from += by;
+            tween.to += by;
+        }
+    }
+
     pub fn wheel(&mut self, handle: &ScrollHandle, delta: ScrollDelta, reduced: bool) -> bool {
         if reduced || delta.precise() {
             self.cancel();

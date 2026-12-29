@@ -1,8 +1,8 @@
-use crate::fixture::Fixture;
+use crate::fixture::{Fixture, ROWS};
 use crate::traffic::*;
 
 fn sample() -> Traffic {
-    let mut state = Traffic::default();
+    let mut state = Traffic::new(ROWS);
     state.ingest(Fixture::default().take_batch(10_000));
     state
 }
@@ -14,12 +14,12 @@ fn combined_query_matches_method_status_and_text() {
     assert!(!state.visible.is_empty());
     for row in state.visible_rows() {
         assert_eq!(row.method, "POST");
-        assert!((400..500).contains(&row.status));
+        assert!((400..500).contains(&row.status.unwrap()));
         assert!(row.path.contains("/orders"));
     }
     state.search("status:503");
     assert!(!state.visible.is_empty());
-    assert!(state.visible_rows().all(|r| r.status == 503));
+    assert!(state.visible_rows().all(|r| r.status == Some(503)));
     state.search("method:get status:invalid");
     assert!(state.visible.is_empty());
     state.search("  ");
@@ -35,7 +35,7 @@ fn host_includes_port_and_composes_with_error_filter() {
     assert!(
         state
             .visible_rows()
-            .all(|r| r.host == "localhost:8787" && r.status >= 400)
+            .all(|r| r.host == "localhost:8787" && r.status >= Some(400))
     );
     state.set_errors(false);
     assert_eq!(state.visible.len(), state.hosts["localhost:8787"]);
@@ -50,14 +50,14 @@ fn selection_tracks_identity_and_never_displays_hidden_detail() {
     assert_eq!(state.selected().unwrap().id, selected.id);
     state.search("missing-host.invalid");
     assert!(state.selected().is_none());
-    state.select(usize::MAX);
+    state.select(u64::MAX);
     assert!(state.selected().is_none());
 }
 
 #[test]
 fn pause_ignores_arrivals_clear_keeps_pause_and_resets_selection_and_hosts() {
     let mut source = Fixture::default();
-    let mut state = Traffic::default();
+    let mut state = Traffic::new(ROWS);
     state.ingest(source.take_batch(3));
     state.select(1);
     state.toggle_pause();
@@ -73,29 +73,35 @@ fn pause_ignores_arrivals_clear_keeps_pause_and_resets_selection_and_hosts() {
 
 #[test]
 fn preview_bounds_work_and_preserves_utf8() {
+    let show = |body: &str| {
+        let start = &body.as_bytes()[..body.len().min(BODY_LIMIT)];
+        UiBody::new(start, body.len(), false)
+    };
     let exact = "x".repeat(BODY_LIMIT);
-    assert_eq!(preview(&exact), exact);
-    let large = format!("{}🧪{}", &exact[1..], "y".repeat(2_000_000));
-    let text = preview(&large);
-    assert!(text.starts_with(&exact[1..]));
-    assert!(text.contains("truncated"));
-    assert!(text.len() < BODY_LIMIT + 100);
+    let whole = show(&exact);
+    assert_eq!((whole.text, whole.extent), (exact.clone(), Extent::Full));
+    let cut = show(&format!("{}🧪{}", &exact[1..], "y".repeat(2_000_000)));
+    assert!(
+        cut.text
+            .starts_with(&format!("{}\n… truncated", &exact[1..]))
+    );
+    assert_eq!(cut.extent, Extent::Preview);
 }
 
 #[test]
 fn fixture_has_large_json_and_server_errors() {
     let state = sample();
     let row = state.visible_rows().find(|r| r.bytes > 1_000_000).unwrap();
-    let detail = Fixture::default().detail(row);
-    assert_eq!(detail.response.body.len(), row.bytes);
-    assert!(detail.response.body.starts_with('{'));
-    assert!(state.visible_rows().any(|r| r.status >= 500));
+    let [_, (_, body)] = Fixture::messages(row);
+    assert_eq!(body.len(), row.bytes);
+    assert!(body.starts_with('{'));
+    assert!(state.visible_rows().any(|r| r.status >= Some(500)));
 }
 
 #[test]
 fn pasted_url_and_new_arrivals_share_the_same_filter() {
     let mut fixture = Fixture::default();
-    let mut state = Traffic::default();
+    let mut state = Traffic::new(ROWS);
     state.ingest(fixture.take_batch(8));
     let url = state.row(7).unwrap().url();
     state.search(&url);
@@ -116,16 +122,94 @@ fn pasted_url_and_new_arrivals_share_the_same_filter() {
 fn fixture_content_lengths_match_including_empty_responses() {
     let mut fixture = Fixture::default();
     for row in fixture.take_batch(100) {
-        let detail = fixture.detail(&row);
-        assert_eq!(detail.response.body.len(), row.bytes);
-        for message in [detail.request, detail.response] {
-            assert!(
-                message
-                    .headers
-                    .contains(&format!("content-length: {}", message.body.len()))
-            );
+        let messages = Fixture::messages(&row);
+        assert_eq!(messages[1].1.len(), row.bytes);
+        for (headers, body) in messages {
+            assert!(headers.contains(&format!("content-length: {}", body.len())));
         }
     }
+}
+
+#[test]
+fn bodies_that_are_not_utf8_are_shown_or_labelled() {
+    let latin1 = UiBody::new(b"caf\xe9 con leche", 14, false);
+    assert_eq!(latin1.text, "caf\u{fffd} con leche");
+    let gzip = UiBody::new(b"\x1f\x8b\x08\x00", 4, false);
+    assert_eq!(gzip.text, "Binary content · 4 B");
+    // Un cuerpo entero que acaba a medias sí tiene un byte inválido: no se oculta.
+    assert_eq!(UiBody::new(b"a\xf0\x9f", 3, false).text, "a\u{fffd}");
+}
+
+#[test]
+fn rows_are_limited_and_selection_and_hosts_follow_evictions() {
+    let mut fixture = Fixture::default();
+    let mut state = Traffic::new(5);
+    state.ingest(fixture.take_batch(5));
+    state.select(1);
+    assert_eq!(state.ingest(fixture.take_batch(1)), 1);
+    assert!(state.selected().is_none());
+    state.select(4);
+    state.ingest(fixture.take_batch(1));
+    assert_eq!(state.selected().unwrap().id, 4);
+    assert_eq!(state.len(), 5);
+    assert_eq!(state.visible, [3, 4, 5, 6, 7]);
+    assert_eq!(state.hosts.values().sum::<usize>(), 5);
+    assert!(!state.hosts.contains_key("localhost:5173"));
+}
+
+fn pending(id: u64) -> UiExchangeSummary {
+    UiExchangeSummary {
+        id,
+        status: None,
+        millis: None,
+        bytes: 0,
+        state: ExchangeState::InProgress,
+        ..Fixture::default().take_batch(1).remove(0)
+    }
+}
+
+fn completed(id: u64, status: u16) -> UiExchangeSummary {
+    UiExchangeSummary {
+        status: Some(status),
+        millis: Some(3),
+        state: ExchangeState::Completed,
+        ..pending(id)
+    }
+}
+
+#[test]
+fn updates_replace_the_row_and_reapply_the_filters() {
+    let mut state = Traffic::new(ROWS);
+    state.search("status:4xx");
+    state.ingest(vec![pending(0), pending(1), pending(2)]);
+    assert!(state.visible.is_empty());
+    state.ingest(vec![
+        completed(2, 404),
+        completed(0, 400),
+        completed(1, 200),
+    ]);
+    assert_eq!(state.visible, [0, 2]);
+    state.search("status:pending");
+    assert!(state.visible.is_empty());
+    state.search("");
+    assert_eq!(state.len(), 3);
+    // Un evento atrasado no devuelve a «en curso» una fila terminada.
+    state.ingest(vec![pending(0)]);
+    assert_eq!(state.row(0).unwrap().status, Some(400));
+}
+
+#[test]
+fn paused_rows_finish_but_skipped_ones_do_not_come_back() {
+    let mut state = Traffic::new(ROWS);
+    state.ingest(vec![pending(0)]);
+    state.toggle_pause();
+    state.ingest(vec![pending(1), completed(0, 200)]);
+    assert_eq!(state.visible, [0]);
+    assert_eq!(state.row(0).unwrap().status, Some(200));
+    state.toggle_pause();
+    // Como tras `Lagged`, que vuelve a entregar la lista entera.
+    state.ingest(vec![completed(0, 200), completed(1, 200), pending(2)]);
+    assert_eq!(state.visible, [0, 2]);
 }
 
 #[test]
@@ -139,7 +223,9 @@ fn sources_protocol_and_webhooks_intersect_with_live_filters() {
     assert!(
         state
             .visible_rows()
-            .all(|r| r.app == "node.exe" && r.protocol() == "HTTP" && r.webhook().is_some())
+            .all(|r| r.app.as_deref() == Some("node.exe")
+                && r.protocol() == "HTTP"
+                && r.webhook().is_some())
     );
     let bytes: usize = state.visible_rows().map(|r| r.bytes).sum();
     assert_eq!(state.visible_bytes, bytes);
@@ -153,10 +239,41 @@ fn sources_protocol_and_webhooks_intersect_with_live_filters() {
 #[test]
 fn comparison_uses_an_actual_matching_exchange() {
     let mut state = sample();
-    state.select(7);
+    state.select(8);
     let pair = state.comparison().unwrap();
     assert_eq!(pair.url(), state.selected().unwrap().url());
-    assert_eq!(pair.status, 201);
+    assert_eq!(pair.status, Some(201));
     state.clear();
     assert!(state.comparison().is_none());
+}
+
+#[test]
+fn comparison_needs_two_finished_responses() {
+    let mut state = Traffic::new(ROWS);
+    state.ingest(vec![completed(0, 200), pending(1)]);
+    state.select(0);
+    assert!(state.comparison().is_none());
+    state.select(1);
+    assert!(state.comparison().is_none());
+    state.ingest(vec![completed(1, 500)]);
+    assert_eq!(state.comparison().unwrap().id, 0);
+}
+
+#[test]
+fn totals_follow_updates_and_evictions() {
+    let hook = |id, bytes, state| UiExchangeSummary {
+        path: "/hooks/github".into(),
+        bytes,
+        state,
+        ..pending(id)
+    };
+    let mut state = Traffic::new(2);
+    state.ingest(vec![hook(0, 0, ExchangeState::InProgress)]);
+    state.ingest(vec![hook(0, 70, ExchangeState::Completed)]);
+    assert_eq!(state.visible_bytes, 70);
+    state.ingest(vec![completed(1, 200), completed(2, 200)]);
+    assert_eq!(state.visible_bytes, 0);
+    assert!(state.hooks.is_empty());
+    assert_eq!(state.apps.values().sum::<usize>(), 2);
+    assert_eq!(state.domains.values().sum::<usize>(), 2);
 }

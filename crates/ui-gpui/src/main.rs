@@ -1,7 +1,9 @@
-//! Portcraft Studio. Ejecutar con --fixture para simular una captura en release.
+//! Portcraft Studio. Con `--fixture` muestra tráfico simulado y no arranca el proxy.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod capture;
 mod fixture;
+mod proxy;
 mod studio;
 #[cfg(test)]
 mod tests;
@@ -11,10 +13,11 @@ use gpui::{
     App, AppContext, Bounds, TaskExt, TitlebarOptions, WindowBounds, WindowOptions, px, size,
 };
 use gpui_component::{Root, Theme, ThemeMode};
+use proxy_core::CaptureConfig;
 use studio::Studio;
 
 fn main() {
-    let fixture = cfg!(debug_assertions) || std::env::args_os().any(|arg| arg == "--fixture");
+    let fixture = std::env::args_os().any(|arg| arg == "--fixture");
     gpui_platform::application().run(move |cx: &mut App| {
         gpui_component::init(cx);
         cx.set_text_rendering_mode(gpui::TextRenderingMode::Grayscale);
@@ -30,6 +33,21 @@ fn main() {
             }
         })
         .detach();
+
+        let startup = (!fixture).then(|| {
+            let (thread, startup) = proxy::start(proxy::ADDRESS, CaptureConfig::default());
+            let mut thread = Some(thread);
+            cx.on_app_quit(move |_| {
+                let thread = thread.take();
+                async move {
+                    if let Some(thread) = thread {
+                        thread.stop().await;
+                    }
+                }
+            })
+            .detach();
+            startup
+        });
 
         let mut initial = size(px(1440.), px(900.));
         if let Some(display) = cx.primary_display() {
@@ -48,9 +66,7 @@ fn main() {
             ..Default::default()
         };
         cx.open_window(options, move |window, cx| {
-            let source = fixture
-                .then(|| Box::<fixture::Fixture>::default() as Box<dyn traffic::TrafficSource>);
-            let shell = cx.new(|cx| Studio::new(source, window, cx));
+            let shell = cx.new(|cx| Studio::new(startup, window, cx));
             cx.new(|cx| Root::new(shell, window, cx))
         })
         .detach_and_log_err(cx);

@@ -123,6 +123,12 @@ impl Studio {
 
     pub(super) fn sidebar(&self, cx: &Context<Self>) -> Div {
         let t = &self.traffic;
+        let origin = match self.feed {
+            Feed::Starting => "Starting",
+            Feed::Failed(_) => "Offline",
+            Feed::Live { address: None, .. } => "Local fixture",
+            Feed::Live { .. } => "Local proxy",
+        };
         let mut list = column()
             .id("hosts")
             .overflow_y_scroll()
@@ -194,20 +200,18 @@ impl Studio {
                         line()
                             .gap(px(8.))
                             .child(glyph("plug").text_color(rgb(MUTED)))
-                            .child(if self.source.is_some() {
-                                "Local fixture"
-                            } else {
-                                "Offline"
-                            })
+                            .child(origin)
                             .child(
                                 div()
                                     .font_family(MONO)
                                     .text_size(px(12.))
                                     .text_color(rgb(MUTED))
-                                    .child(":9090"),
+                                    .children(
+                                        self.feed.address().map(|a| format!(":{}", a.port())),
+                                    ),
                             ),
                     )
-                    .when(self.source.is_some(), |s| {
+                    .when(matches!(self.feed, Feed::Live { .. }), |s| {
                         s.child(
                             line()
                                 .gap(px(9.))
@@ -220,8 +224,9 @@ impl Studio {
                                         .bg(rgb(if t.paused { AMBER } else { GREEN })),
                                 )
                                 .child(if t.paused { "Paused" } else { "Running" })
-                                .child("·")
-                                .child(format!("{} apps", t.apps.len())),
+                                .when(!t.apps.is_empty(), |s| {
+                                    s.child("·").child(format!("{} apps", t.apps.len()))
+                                }),
                         )
                     }),
             )

@@ -10,6 +10,8 @@ publish.workspace = true
 gpui.workspace = true
 gpui-component.workspace = true
 gpui_platform.workspace = true
+proxy-core = { path = "../proxy-core" }
+tokio.workspace = true
 
 [lints]
 workspace = true

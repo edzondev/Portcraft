@@ -1,9 +1,18 @@
 //! Tráfico sintético determinista. Los cuerpos solo se generan al abrir el detalle.
-use crate::traffic::{TrafficSource, UiExchangeDetail, UiExchangeSummary, UiMessage};
+use std::time::{Duration, Instant};
+
+use crate::traffic::{
+    BODY_LIMIT, DetailFuture, ExchangeState, TrafficSource, UiBody, UiExchangeDetail,
+    UiExchangeSummary, UiMessage,
+};
+
+/// Filas iniciales, y también las que conserva la interfaz.
+pub const ROWS: usize = 10_000;
 
 #[derive(Default)]
 pub struct Fixture {
     next: u64,
+    last_poll: Option<Instant>,
 }
 
 const ROUTES: &[(&str, &str, &str, u16)] = &[
@@ -63,7 +72,36 @@ fn order(paid: bool) -> String {
 }
 
 impl TrafficSource for Fixture {
-    fn take_batch(&mut self, limit: usize) -> Vec<UiExchangeSummary> {
+    /// Todas las filas iniciales de una vez y después una por segundo.
+    fn poll(&mut self) -> Vec<UiExchangeSummary> {
+        let count = match self.last_poll {
+            None => ROWS,
+            Some(last) if last.elapsed() >= Duration::from_secs(1) => 1,
+            Some(_) => return Vec::new(),
+        };
+        self.last_poll = Some(Instant::now());
+        self.take_batch(count)
+    }
+
+    fn detail(&self, row: &UiExchangeSummary) -> DetailFuture {
+        let row = row.clone();
+        Box::pin(async move {
+            let [request, response] = Fixture::messages(&row).map(|(headers, body)| {
+                let start = &body.as_bytes()[..body.len().min(BODY_LIMIT)];
+                UiMessage {
+                    headers,
+                    body: UiBody::new(start, body.len(), false),
+                }
+            });
+            Some(UiExchangeDetail { request, response })
+        })
+    }
+
+    fn clear(&mut self) {}
+}
+
+impl Fixture {
+    pub fn take_batch(&mut self, limit: usize) -> Vec<UiExchangeSummary> {
         (0..limit)
             .map(|_| {
                 let (method, host, path, status) = ROUTES[self.next as usize % ROUTES.len()];
@@ -86,7 +124,7 @@ impl TrafficSource for Fixture {
                 };
                 UiExchangeSummary {
                     id,
-                    status,
+                    status: Some(status),
                     bytes,
                     stream: match path.as_str() {
                         "/_next/webpack-hmr" => Some("WS"),
@@ -94,12 +132,14 @@ impl TrafficSource for Fixture {
                         _ => None,
                     },
                     path,
-                    app: match id % 11 {
-                        0 => "curl.exe",
-                        1..=3 => "chrome.exe",
-                        _ => "node.exe",
-                    }
-                    .into(),
+                    app: Some(
+                        match id % 11 {
+                            0 => "curl.exe",
+                            1..=3 => "chrome.exe",
+                            _ => "node.exe",
+                        }
+                        .into(),
+                    ),
                     scheme: if host.starts_with("localhost:") {
                         "http"
                     } else {
@@ -108,15 +148,19 @@ impl TrafficSource for Fixture {
                     .into(),
                     host: host.into(),
                     method: method.into(),
-                    millis: 12 + id * 47 % 601,
+                    millis: Some(12 + id * 47 % 601),
+                    state: ExchangeState::Completed,
                 }
             })
             .collect()
     }
 
-    fn detail(&self, row: &UiExchangeSummary) -> UiExchangeDetail {
+    /// Cabeceras y cuerpo enteros de la petición y de la respuesta.
+    pub fn messages(row: &UiExchangeSummary) -> [(String, String); 2] {
         let id = row.id;
         let host = &row.host;
+        let status = row.status.unwrap_or_default();
+        let millis = row.millis.unwrap_or_default();
         let body = if matches!(row.method.as_str(), "POST" | "PATCH" | "PUT") {
             format!(
                 r#"{{
@@ -134,19 +178,19 @@ impl TrafficSource for Fixture {
   }},
   "confirm": true
 }}"#,
-                u8::from(row.status != 422)
+                u8::from(status != 422)
             )
         } else {
             String::new()
         };
-        let request = UiMessage {
-            headers: format!(
+        let request = (
+            format!(
                 "content-type: application/json\nauthorization: Bearer test-••••4f2a\nidempotency-key: 7c1e-{id:04}-ord\nhost: {host}\naccept: application/json\ncontent-length: {}\nuser-agent: Portcraft/Studio\nx-request-id: req_{id:06}\ncache-control: no-cache",
                 body.len()
             ),
             body,
-        };
-        let result = match row.status {
+        );
+        let result = match status {
             422 => "invalid_quantity",
             403 => "forbidden",
             404 => "not_found",
@@ -155,7 +199,7 @@ impl TrafficSource for Fixture {
         };
         let mut body = String::new();
         if row.path == "/v1/orders" && row.bytes < 1024 {
-            body = order(row.status == 201);
+            body = order(status == 201);
         } else if row.bytes > 0 {
             body = format!(
                 r#"{{
@@ -168,7 +212,7 @@ impl TrafficSource for Fixture {
     "cached": false
   }},
   "events": ["#,
-                row.status, row.millis
+                status, millis
             );
             let end = "\n  ]\n}";
             let event = "\n    {\"stage\": \"dispatch\", \"attempt\": 1},";
@@ -184,13 +228,13 @@ impl TrafficSource for Fixture {
             body.extend(std::iter::repeat_n(' ', remaining % event.len()));
             body.push_str(end);
         }
-        let response = UiMessage {
-            headers: format!(
+        let response = (
+            format!(
                 "content-type: application/json\ncontent-length: {}\nserver: studio-fixture\nx-request-id: req_{id:06}\nx-runtime: {} ms\nconnection: keep-alive",
-                row.bytes, row.millis
+                row.bytes, millis
             ),
             body,
-        };
-        UiExchangeDetail { request, response }
+        );
+        [request, response]
     }
 }

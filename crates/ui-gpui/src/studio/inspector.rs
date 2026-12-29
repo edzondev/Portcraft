@@ -1,5 +1,5 @@
 use super::*;
-use crate::traffic::{BODY_LIMIT, UiExchangeDetail, UiExchangeSummary, UiMessage, preview};
+use crate::traffic::{Extent, UiBody, UiExchangeDetail, UiExchangeSummary, UiMessage};
 use gpui::{ClipboardItem, relative};
 use gpui_component::{
     input::{Editor, EditorState, GutterStyle, TextDecoration},
@@ -31,7 +31,23 @@ struct Pane {
     headers: Entity<EditorState>,
     body: Entity<EditorState>,
     count: usize,
-    bytes: usize,
+    /// Tamaño y tipo del cuerpo.
+    info: String,
+}
+
+fn body_info(body: &UiBody, in_progress: bool) -> String {
+    let size = body.size;
+    match body.extent {
+        // El cuerpo solo se captura al terminar de pasar.
+        Extent::Full if in_progress && size == 0 => "In progress".to_owned(),
+        Extent::Full if size == 0 => "Empty".to_owned(),
+        Extent::Full if body.text.trim_start().starts_with(['{', '[']) => {
+            format!("JSON · {size} B")
+        }
+        Extent::Full => format!("{size} B"),
+        Extent::Preview => format!("Truncated · {size} B"),
+        Extent::Incomplete => format!("Incomplete capture · {size} B"),
+    }
 }
 
 // Colorea los pares clave/valor de la vista previa, sin modificar el texto copiable.
@@ -125,22 +141,24 @@ impl Inspector {
     pub fn new(
         row: UiExchangeSummary,
         detail: UiExchangeDetail,
-        pair: Option<(UiExchangeSummary, String)>,
-        tabs: Option<[Tab; 2]>,
+        pair: Option<(UiExchangeSummary, UiBody)>,
+        tabs: [Tab; 2],
         split: Entity<ResizableState>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let url = cx.new(|cx| InputState::new(window, cx).default_value(row.url()));
-        let compare = pair.and_then(|(other, body)| {
-            Comparison::new(&detail.response.body, other, body, window, cx)
-        });
-        let tabs = tabs.unwrap_or([Tab::Overview, Tab::Diff]);
+        let response = &detail.response.body;
+        let compare = pair
+            .filter(|(_, body)| response.is_whole_text() && body.is_whole_text())
+            .and_then(|(other, body)| {
+                Comparison::new(&response.text, other, body.text, window, cx)
+            });
         let panes = [detail.request, detail.response].map(|message: UiMessage| Pane {
             count: message.headers.lines().count(),
-            bytes: message.body.len(),
+            info: body_info(&message.body, row.in_progress()),
             headers: editor(message.headers, false, window, cx),
-            body: editor(preview(&message.body), true, window, cx),
+            body: editor(message.body.text, true, window, cx),
         });
         Self {
             row,
@@ -275,13 +293,7 @@ impl Inspector {
                 .child(name)
                 .child(div().text_color(rgb(DIM)).child(info))
         };
-        let bytes = if pane.bytes > BODY_LIMIT {
-            format!("Truncated · {} B", pane.bytes)
-        } else if pane.bytes == 0 {
-            "Empty".into()
-        } else {
-            format!("JSON · {} B", pane.bytes)
-        };
+        let info = pane.info.clone();
         let content = match active {
             Tab::Diff => self
                 .compare
@@ -300,12 +312,12 @@ impl Inspector {
                         .child(label("Headers", pane.count.to_string()))
                         .child(code(&pane.headers, "Headers")),
                 )
-                .child(label("Body", bytes).mt(px(5.)))
+                .child(label("Body", info).mt(px(5.)))
                 .child(code(&pane.body, "Body")),
             Tab::Headers => column().size_full().child(code(&pane.headers, "Headers")),
             _ => column()
                 .size_full()
-                .child(label("Body", bytes))
+                .child(label("Body", info))
                 .child(code(&pane.body, "Body")),
         };
         column().size_full().child(toolbar).child(
@@ -375,7 +387,7 @@ impl Render for Inspector {
                     .text_color(rgb(MUTED))
                     .font_family(SANS)
                     .text_size(px(13.))
-                    .child(format!("{} ms", row.millis)),
+                    .child(row.time_label()),
             )
             .child(div().flex_1())
             .when(self.compare.is_some(), |s| {
@@ -409,12 +421,26 @@ impl Render for Inspector {
                     .size_range(px(320.)..px(10000.))
                     .child(self.pane(1, cx)),
             );
+        let failure = match &row.state {
+            ExchangeState::Failed(reason) => Some(reason.clone()),
+            _ => None,
+        };
         column()
             .size_full()
             .text_color(rgb(TEXT))
             .border_t_1()
             .border_color(rgb(BORDER))
             .child(summary)
+            .children(failure.map(|reason| {
+                div()
+                    .flex_shrink_0()
+                    .px(px(15.))
+                    .py(px(6.))
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .text_color(rgb(CORAL))
+                    .child(reason)
+            }))
             .child(div().flex_1().min_h_0().child(panels))
     }
 }

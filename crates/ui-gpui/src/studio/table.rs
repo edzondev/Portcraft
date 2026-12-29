@@ -3,6 +3,8 @@ use crate::traffic::UiExchangeSummary;
 use gpui::uniform_list;
 use gpui_component::scroll::Scrollbar;
 
+pub(super) const ROW_HEIGHT: gpui::Pixels = px(27.);
+
 pub(super) fn size_label(bytes: usize) -> String {
     match bytes {
         0..1024 => format!("{bytes} B"),
@@ -14,7 +16,7 @@ pub(super) fn size_label(bytes: usize) -> String {
 fn columns() -> Div {
     line()
         .w_full()
-        .h(px(27.))
+        .h(ROW_HEIGHT)
         .pl(px(15.))
         .pr(px(18.))
         .relative()
@@ -50,6 +52,7 @@ impl Studio {
         row: &UiExchangeSummary,
         cx: &Context<Self>,
     ) -> impl IntoElement {
+        let id = row.id;
         let selected = self.traffic.selected().is_some_and(|s| s.id == row.id);
         let (bg, fg) = match row.protocol() {
             "WS" => (0x203136, 0x62d6da),
@@ -96,8 +99,8 @@ impl Studio {
             )
             .child(
                 cell(62.)
-                    .text_color(rgb(status_color(row.status)))
-                    .child(row.status.to_string()),
+                    .text_color(rgb(status_color(row)))
+                    .child(row.status_label()),
             )
             .child(
                 cell(180.)
@@ -123,8 +126,12 @@ impl Studio {
                         s.child(glyph("hook").size(px(12.5)).text_color(rgb(BLUE)))
                     }),
             )
-            .child(cell(80.).text_right().child(format!("{} ms", row.millis)))
-            .child(cell(85.).text_right().child(size_label(row.bytes)))
+            .child(cell(80.).text_right().child(row.time_label()))
+            .child(cell(85.).text_right().child(if row.in_progress() {
+                "—".to_owned()
+            } else {
+                size_label(row.bytes)
+            }))
             .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, _, cx| {
                 this.viewport.update(cx, |view, cx| {
                     if view.glide.wheel(
@@ -137,7 +144,7 @@ impl Studio {
                     }
                 });
             }))
-            .on_click(cx.listener(move |this, _, window, cx| this.inspect(index, window, cx)))
+            .on_click(cx.listener(move |this, _, window, cx| this.inspect(id, window, cx)))
     }
 
     fn filters(&self, cx: &Context<Self>) -> Div {
@@ -301,6 +308,15 @@ impl Viewport {
     pub fn reset(&mut self, cx: &mut Context<Self>) {
         self.glide.cancel();
         cx.notify();
+    }
+
+    /// Desplaza la lista y la animación en curso.
+    pub fn shift(&mut self, by: gpui::Pixels) {
+        let handle = &self.scroll.0.borrow().base_handle;
+        let mut offset = handle.offset();
+        offset.y = (offset.y + by).min(px(0.));
+        handle.set_offset(offset);
+        self.glide.shift(f32::from(by));
     }
 
     pub fn moving(&self) -> bool {

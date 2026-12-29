@@ -9,7 +9,7 @@ mod table;
 
 use gpui::{
     AppContext, Context, Div, Entity, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
-    ParentElement, Render, ScrollStrategy, Stateful, StatefulInteractiveElement, Styled,
+    ParentElement, Render, ScrollStrategy, Stateful, StatefulInteractiveElement, Styled, Task,
     UniformListScrollHandle, Window, WindowControlArea, div, prelude::FluentBuilder, px, rgb,
 };
 use gpui_component::{
@@ -17,10 +17,18 @@ use gpui_component::{
     resizable::{resizable_panel, v_resizable},
     tooltip::Tooltip,
 };
-use std::time::Duration;
+use std::{io, net::SocketAddr, time::Duration};
 
-use crate::traffic::{Traffic, TrafficSource};
-use inspector::Inspector;
+use crate::{
+    capture::Capture,
+    fixture::{self, Fixture},
+    proxy::{self, Startup},
+    traffic::{BODY_LIMIT, ExchangeState, Traffic, TrafficSource, UiExchangeSummary},
+};
+use inspector::{Inspector, Tab};
+
+/// Agrupa los cambios del tráfico: como mucho se redibuja una vez por intervalo.
+const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 const BASE: u32 = 0x101114;
 const PANEL: u32 = 0x16171a;
@@ -40,12 +48,22 @@ fn fade(ms: u64) -> Animation {
     Animation::new(Duration::from_millis(ms)).with_easing(|t| 1. - (1. - t).powi(3))
 }
 
-fn status_color(status: u16) -> u32 {
-    match status {
-        200..300 => GREEN,
-        300..500 => AMBER,
-        500..600 => CORAL,
-        _ => BLUE,
+fn status_color(row: &UiExchangeSummary) -> u32 {
+    match (&row.state, row.status) {
+        (ExchangeState::Failed(_), _) | (_, Some(500..600)) => CORAL,
+        (_, Some(200..300)) => GREEN,
+        (_, Some(300..500)) => AMBER,
+        (_, Some(_)) => BLUE,
+        (_, None) => MUTED,
+    }
+}
+
+fn startup_error(error: &io::Error) -> String {
+    let address = proxy::ADDRESS;
+    if error.kind() == io::ErrorKind::AddrInUse {
+        format!("{address} is already in use. Close the program using it and restart Portcraft.")
+    } else {
+        format!("The proxy could not start on {address}: {error}")
     }
 }
 
@@ -75,8 +93,38 @@ fn tool(id: &'static str, icon: &'static str, hint: &'static str) -> Stateful<Di
         .child(glyph(icon))
 }
 
+/// De dónde sale el tráfico.
+enum Feed {
+    Starting,
+    /// El proxy no arrancó. Contiene el mensaje para el usuario.
+    Failed(String),
+    Live {
+        source: Box<dyn TrafficSource>,
+        /// Dirección en la que escucha el proxy. Falta con los datos simulados.
+        address: Option<SocketAddr>,
+    },
+}
+
+impl Feed {
+    /// Falta con los datos simulados. Sin proxy en marcha es la que se intenta usar.
+    fn address(&self) -> Option<SocketAddr> {
+        match self {
+            Feed::Live { address, .. } => *address,
+            Feed::Starting | Feed::Failed(_) => Some(proxy::ADDRESS),
+        }
+    }
+}
+
+/// Detalle de la fila seleccionada.
+enum Panel {
+    Loading,
+    Ready(Entity<Inspector>),
+    /// El intercambio ya no está en la captura.
+    Gone,
+}
+
 pub struct Studio {
-    source: Option<Box<dyn TrafficSource>>,
+    feed: Feed,
     traffic: Traffic,
     search: Entity<InputState>,
     focus: FocusHandle,
@@ -86,15 +134,16 @@ pub struct Studio {
     sidebar_width: Tween,
     viewport: Entity<table::Viewport>,
     quick: Entity<InputState>,
-    inspector: Option<Entity<Inspector>>,
+    panel: Panel,
+    /// Pestañas abiertas en el último detalle, para mantenerlas en el siguiente.
+    tabs: [Tab; 2],
+    /// Al sustituirla se cancela la carga anterior.
+    loading: Task<()>,
 }
 
 impl Studio {
-    pub fn new(
-        mut source: Option<Box<dyn TrafficSource>>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    /// Sin `startup` muestra datos simulados.
+    pub fn new(startup: Option<Startup>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search traffic"));
@@ -110,28 +159,39 @@ impl Studio {
         cx.subscribe_in(&quick, window, |this, input, event: &InputEvent, _, cx| {
             if matches!(event, InputEvent::Change) {
                 this.traffic.quick = input.read(cx).value().to_ascii_lowercase();
+                this.traffic.refilter();
                 this.filtered(cx);
             }
         })
         .detach();
-        let mut traffic = Traffic::default();
-        if let Some(stream) = &mut source {
-            traffic.ingest(stream.take_batch(10_000));
-            cx.spawn(async move |view, cx| {
-                loop {
-                    cx.background_executor().timer(Duration::from_secs(1)).await;
-                    if view.update(cx, |this, cx| this.poll(cx)).is_err() {
-                        break;
-                    }
+
+        let simulated = startup.is_none();
+        cx.spawn_in(window, async move |view, cx| {
+            if let Some(startup) = startup {
+                let started = startup.await.unwrap_or_else(|_| {
+                    Err(io::Error::other("the proxy thread stopped unexpectedly"))
+                });
+                if view
+                    .update(cx, |this, cx| this.started(started, cx))
+                    .is_err()
+                {
+                    return;
                 }
-            })
-            .detach();
-        }
+            }
+            while view
+                .update_in(cx, |this, window, cx| this.poll(window, cx))
+                .is_ok()
+            {
+                cx.background_executor().timer(POLL_INTERVAL).await;
+            }
+        })
+        .detach();
+
         let scroll = UniformListScrollHandle::new();
         let viewport = table::Viewport::new(&scroll, cx);
         let mut studio = Self {
-            source,
-            traffic,
+            feed: Feed::Starting,
+            traffic: Traffic::new(0),
             search,
             focus,
             scroll,
@@ -140,95 +200,153 @@ impl Studio {
             sidebar_width: Tween::at(sidebar::WIDTH),
             viewport,
             quick,
-            inspector: None,
+            panel: Panel::Loading,
+            tabs: [Tab::Overview, Tab::Diff],
+            loading: Task::ready(()),
         };
-        if let Some(index) = (0..studio.traffic.visible.len().min(12))
-            .find(|&i| studio.traffic.row(i).is_some_and(|row| row.status == 422))
-        {
-            studio.inspect(index, window, cx);
+        if simulated {
+            studio.traffic.limit = fixture::ROWS;
+            studio.feed = Feed::Live {
+                source: Box::<Fixture>::default(),
+                address: None,
+            };
+            studio.poll(window, cx);
+            let example = (0..studio.traffic.visible.len())
+                .filter_map(|i| studio.traffic.row(i))
+                .find(|row| row.status == Some(422))
+                .map(|row| row.id);
+            if let Some(id) = example {
+                studio.inspect(id, window, cx);
+            }
+            studio.scroll.scroll_to_item_strict(0, ScrollStrategy::Top);
         }
         studio
     }
 
-    fn poll(&mut self, cx: &mut Context<Self>) {
-        if self.traffic.paused {
+    fn started(&mut self, started: io::Result<proxy::Listening>, cx: &mut Context<Self>) {
+        self.feed = match started {
+            Ok(proxy) => {
+                self.traffic.limit = proxy.captures.max_entries();
+                Feed::Live {
+                    source: Box::new(Capture::new(proxy.captures)),
+                    address: Some(proxy.address),
+                }
+            }
+            Err(error) => Feed::Failed(startup_error(&error)),
+        };
+        cx.notify();
+    }
+
+    fn poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Feed::Live { source, .. } = &mut self.feed else {
+            return;
+        };
+        let rows = source.poll();
+        if rows.is_empty() {
             return;
         }
-        if let Some(source) = &mut self.source {
-            let rows = source.take_batch(1);
-            if !rows.is_empty() {
-                let follow = self.scroll.is_scrolled_to_end() == Some(true);
-                let old_len = self.traffic.visible.len();
-                self.traffic.ingest(rows);
-                if self.traffic.visible.len() != old_len {
-                    self.viewport.update(cx, |_, cx| cx.notify());
-                }
-                if follow && !self.viewport.read(cx).moving() {
-                    self.scroll.scroll_to_bottom();
-                }
-                cx.notify();
+        // is_scrolled_to_end no sirve: GPUI redondea el máximo y no la posición, así que con una
+        // escala fraccionaria puede dar false estando al final.
+        let follow = {
+            let handle = &self.scroll.0.borrow().base_handle;
+            handle.max_offset().y + handle.offset().y < table::ROW_HEIGHT
+        };
+        let selected = self.traffic.selected().cloned();
+        let evicted = self.traffic.ingest(rows);
+        self.viewport.update(cx, |view, cx| {
+            if follow && !view.moving() {
+                self.scroll.scroll_to_bottom();
+            } else if evicted > 0 {
+                // Mantiene a la vista las mismas filas aunque desaparezcan las de arriba.
+                view.shift(table::ROW_HEIGHT * evicted as f32);
             }
+            cx.notify();
+        });
+        if self.traffic.selected() != selected.as_ref() {
+            self.load_detail(window, cx);
         }
+        cx.notify();
     }
 
     fn filtered(&mut self, cx: &mut Context<Self>) {
         self.viewport.update(cx, table::Viewport::reset);
         if self.traffic.selected().is_none() {
-            self.inspector = None;
+            self.loading = Task::ready(());
         }
         self.scroll.scroll_to_item_strict(0, ScrollStrategy::Top);
         cx.notify();
     }
 
-    fn inspect(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+    fn clear(&mut self, cx: &mut Context<Self>) {
+        if let Feed::Live { source, .. } = &mut self.feed {
+            source.clear();
+        }
+        self.traffic.clear();
+        self.filtered(cx);
+    }
+
+    fn set_panel(&mut self, panel: Panel, cx: &Context<Self>) {
+        if let Panel::Ready(view) = &self.panel {
+            self.tabs = view.read(cx).tabs;
+        }
+        self.panel = panel;
+    }
+
+    fn inspect(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         self.viewport.update(cx, table::Viewport::reset);
-        self.traffic.select(index);
-        self.inspector = self
-            .traffic
-            .selected()
-            .zip(self.source.as_ref())
-            .map(|(row, source)| {
-                let pair = self
-                    .traffic
-                    .comparison()
-                    .filter(|other| {
-                        row.bytes <= crate::traffic::BODY_LIMIT
-                            && other.bytes <= crate::traffic::BODY_LIMIT
-                    })
-                    .map(|other| (other.clone(), source.detail(other).response.body));
-                let tabs = self.inspector.as_ref().map(|view| view.read(cx).tabs);
-                cx.new(|cx| {
-                    Inspector::new(
-                        row.clone(),
-                        source.detail(row),
-                        pair,
-                        tabs,
-                        self.split.clone(),
-                        window,
-                        cx,
-                    )
-                })
-            });
+        self.traffic.select(id);
+        self.set_panel(Panel::Loading, cx);
+        self.load_detail(window, cx);
         window.focus(&self.focus, cx);
         cx.notify();
     }
 
+    /// Lo que ya se ve de la misma fila sigue ahí hasta que llega el detalle nuevo.
+    fn load_detail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(row), Feed::Live { source, .. }) = (self.traffic.selected(), &self.feed) else {
+            self.loading = Task::ready(());
+            return;
+        };
+        let row = row.clone();
+        let detail = source.detail(&row);
+        let pair = self
+            .traffic
+            .comparison()
+            .filter(|other| row.bytes <= BODY_LIMIT && other.bytes <= BODY_LIMIT)
+            .map(|other| (other.clone(), source.detail(other)));
+        let detail = cx.background_spawn(async move {
+            let detail = detail.await?;
+            let pair = match pair {
+                Some((other, detail)) => detail.await.map(|detail| (other, detail.response.body)),
+                None => None,
+            };
+            Some((detail, pair))
+        });
+        self.loading = cx.spawn_in(window, async move |view, cx| {
+            let detail = detail.await;
+            // Solo falla si la ventana se cerró.
+            let _ = view.update_in(cx, |this, window, cx| {
+                // Guarda las pestañas antes de crear el detalle que las hereda.
+                this.set_panel(Panel::Gone, cx);
+                if let Some((detail, pair)) = detail {
+                    let (tabs, split) = (this.tabs, this.split.clone());
+                    this.panel = Panel::Ready(
+                        cx.new(|cx| Inspector::new(row, detail, pair, tabs, split, window, cx)),
+                    );
+                }
+                cx.notify();
+            });
+        });
+    }
+
     fn toolbar(&self, window: &Window, cx: &Context<Self>) -> Div {
         let paused = self.traffic.paused;
-        let active = self.source.is_some();
-        let label = if !active {
-            "Offline"
-        } else if paused {
-            "Paused"
-        } else {
-            "Capturing"
-        };
-        let color = if !active {
-            MUTED
-        } else if paused {
-            AMBER
-        } else {
-            CORAL
+        let active = matches!(self.feed, Feed::Live { .. });
+        let (label, color) = match self.feed {
+            Feed::Starting => ("Starting", MUTED),
+            Feed::Failed(_) => ("Offline", MUTED),
+            Feed::Live { .. } if paused => ("Paused", AMBER),
+            Feed::Live { .. } => ("Capturing", CORAL),
         };
         let actions = line()
             .gap(px(4.))
@@ -252,7 +370,7 @@ impl Studio {
                             .font_family(MONO)
                             .text_size(px(12.5))
                             .text_color(rgb(MUTED))
-                            .child("127.0.0.1:9090"),
+                            .children(self.feed.address().map(|address| address.to_string())),
                     ),
             )
             .when(active, |bar| {
@@ -268,12 +386,8 @@ impl Studio {
                     })),
                 )
                 .child(
-                    tool("clear", "trash", "Clear traffic").on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.traffic.clear();
-                            this.filtered(cx);
-                        },
-                    )),
+                    tool("clear", "trash", "Clear traffic")
+                        .on_click(cx.listener(|this, _, _, cx| this.clear(cx))),
                 )
             });
         let spacer = || {
@@ -391,10 +505,15 @@ impl Render for Studio {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let width = self.sidebar_width.frame(window, cx.reduce_motion());
 
-        let inspector = self
-            .inspector
-            .as_ref()
-            .map(|view| view.clone().cached(StyleRefinement::default().size_full()));
+        let inspector = match (self.traffic.selected(), &self.panel) {
+            (None, _) => "Select a request to inspect".into_any_element(),
+            (_, Panel::Loading) => "Loading…".into_any_element(),
+            (_, Panel::Gone) => "This request is no longer in the capture".into_any_element(),
+            (_, Panel::Ready(view)) => view
+                .clone()
+                .cached(StyleRefinement::default().size_full())
+                .into_any_element(),
+        };
         let panels = v_resizable("traffic-inspector")
             .child(
                 resizable_panel()
@@ -412,10 +531,7 @@ impl Render for Studio {
                             .justify_center()
                             .items_center()
                             .text_color(rgb(MUTED))
-                            .children(inspector)
-                            .when(self.inspector.is_none(), |s| {
-                                s.child("Select a request to inspect")
-                            }),
+                            .child(inspector),
                     ),
             );
         column()
@@ -439,6 +555,25 @@ impl Render for Studio {
                 }
             }))
             .child(self.toolbar(window, cx))
+            .when_some(
+                match &self.feed {
+                    Feed::Failed(message) => Some(message.clone()),
+                    _ => None,
+                },
+                |view, message| {
+                    view.child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(15.))
+                            .py(px(8.))
+                            .bg(rgb(RAISED))
+                            .border_b_1()
+                            .border_color(rgb(BORDER))
+                            .text_color(rgb(CORAL))
+                            .child(message),
+                    )
+                },
+            )
             .child(
                 div()
                     .flex()
