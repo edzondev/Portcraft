@@ -19,7 +19,7 @@ pwsh scripts/check.ps1
 cargo test -p proxy-core --test acceptance_http_forward -- --include-ignored
 ```
 
-`fixtures_work_without_proxy` debe pasar siempre: si falla, el problema está en el entorno o en los auxiliares del test. Mientras el hito 1 no esté implementado, `forwards_http_request_and_shuts_down_cleanly` falla con «proxy-core todavía no implementa el reenvío HTTP»; cualquier otro fallo es un error real.
+Los dos tests deben pasar. Si falla `fixtures_work_without_proxy`, el problema está en el entorno o en los auxiliares del test, no en el proxy.
 
 Todavía no hay ningún ejecutable que exponga el proxy. Cuando lo haya, propón al usuario añadir aquí la petición con `curl.exe -x http://127.0.0.1:<puerto>` contra un servidor local.
 
