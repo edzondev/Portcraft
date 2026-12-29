@@ -106,7 +106,6 @@ async fn fixtures_work_without_proxy() {
 }
 
 #[tokio::test]
-#[ignore = "contrato del hito 1 pendiente de revisión; quitar este atributo al aprobarlo"]
 async fn forwards_http_request_and_shuts_down_cleanly() {
     let (origin, mut seen) = start_origin().await;
     let proxy = Proxy::start(LOOPBACK).await.expect("el proxy no arrancó");
