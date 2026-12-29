@@ -3,7 +3,7 @@ use crate::traffic::UiExchangeSummary;
 use gpui::uniform_list;
 use gpui_component::scroll::Scrollbar;
 
-fn size_label(bytes: usize) -> String {
+pub(super) fn size_label(bytes: usize) -> String {
     match bytes {
         0..1024 => format!("{bytes} B"),
         1024..1048576 => format!("{:.1} KiB", bytes as f64 / 1024.),
@@ -14,7 +14,7 @@ fn size_label(bytes: usize) -> String {
 fn columns() -> Div {
     line()
         .w_full()
-        .h(px(28.))
+        .h(px(27.))
         .pl(px(15.))
         .pr(px(18.))
         .relative()
@@ -31,13 +31,13 @@ fn header() -> Div {
     columns()
         .bg(rgb(BASE))
         .border_color(rgb(BASE))
-        .text_color(rgb(MUTED))
-        .text_size(px(12.))
-        .child(cell(56.).child("#"))
+        .text_color(rgb(DIM))
+        .text_size(px(13.))
+        .child(cell(53.).child("#"))
         .child(cell(74.).child("Protocol"))
         .child(cell(72.).child("Method"))
         .child(cell(62.).child("Status"))
-        .child(cell(172.).child("Host"))
+        .child(cell(180.).child("Host"))
         .child(div().flex_1().child("Path"))
         .child(cell(80.).text_right().child("Time"))
         .child(cell(85.).text_right().child("Size"))
@@ -51,23 +51,30 @@ impl Studio {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let selected = self.traffic.selected().is_some_and(|s| s.id == row.id);
-        let tls = row.scheme == "https";
+        let (bg, fg) = match row.protocol() {
+            "WS" => (0x203136, 0x62d6da),
+            "SSE" => (0x302936, 0xd1a8e9),
+            "HTTPS" => (0x252e39, 0x8ac5ff),
+            _ => (if selected { 0x3b4961 } else { 0x2b2d31 }, 0xc1c6cf),
+        };
         let badge = div()
-            .w(px(46.))
+            .w(px(44.))
             .rounded(px(4.))
             .text_center()
             .text_size(px(11.))
             .line_height(px(18.))
-            .bg(rgb(if tls { 0x273342 } else { 0x303238 }))
-            .text_color(rgb(if tls { 0x91caff } else { 0xc1c6cf }))
-            .child(row.scheme.to_ascii_uppercase());
+            .bg(rgb(bg))
+            .text_color(rgb(fg))
+            .child(row.protocol());
         columns()
             .id(("row", index))
             .cursor_pointer()
             .font_family(MONO)
+            .font_weight(gpui::FontWeight(350.))
+            .text_size(px(13.))
             .text_color(rgb(MUTED))
             .border_b_1()
-            .border_color(rgb(0x24262b))
+            .border_color(rgb(0x202125))
             .when(selected, |s| {
                 s.bg(rgb(0x23314b)).text_color(rgb(TEXT)).child(
                     div()
@@ -80,124 +87,174 @@ impl Studio {
                 )
             })
             .when(!selected, |s| s.hover(|s| s.bg(rgb(RAISED))))
-            .child(cell(56.).child(row.id.to_string()))
+            .child(cell(53.).text_color(rgb(DIM)).child(row.id.to_string()))
             .child(line().w(px(74.)).child(badge))
-            .child(cell(72.).child(row.method.clone()))
+            .child(
+                cell(72.)
+                    .font_weight(gpui::FontWeight::NORMAL)
+                    .child(row.method.clone()),
+            )
             .child(
                 cell(62.)
                     .text_color(rgb(status_color(row.status)))
                     .child(row.status.to_string()),
             )
             .child(
-                cell(172.)
+                cell(180.)
                     .pr(px(10.))
-                    .font_family("Segoe UI")
+                    .font_family(SANS)
+                    .font_weight(gpui::FontWeight::NORMAL)
+                    .text_size(px(14.))
                     .child(row.host.clone()),
+            )
+            .child(
+                line()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_shrink_1()
+                            .truncate()
+                            .text_color(rgb(TEXT))
+                            .child(row.path.clone()),
+                    )
+                    .when(row.webhook().is_some(), |s| {
+                        s.child(glyph("hook").size(px(12.5)).text_color(rgb(BLUE)))
+                    }),
+            )
+            .child(cell(80.).text_right().child(format!("{} ms", row.millis)))
+            .child(cell(85.).text_right().child(size_label(row.bytes)))
+            .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, _, cx| {
+                this.viewport.update(cx, |view, cx| {
+                    if view.glide.wheel(
+                        &view.scroll.0.borrow().base_handle,
+                        event.delta,
+                        cx.reduce_motion(),
+                    ) {
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                });
+            }))
+            .on_click(cx.listener(move |this, _, window, cx| this.inspect(index, window, cx)))
+    }
+
+    fn filters(&self, cx: &Context<Self>) -> Div {
+        let t = &self.traffic;
+        let protocols = [None, Some("HTTP"), Some("HTTPS"), Some("WS"), Some("SSE")];
+        let option = |id: &'static str, enabled: bool| {
+            line()
+                .id(id)
+                .cursor_pointer()
+                .h(px(26.))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(rgb(if enabled { BLUE } else { BORDER }))
+                .px(px(10.))
+                .text_color(rgb(if enabled { TEXT } else { MUTED }))
+                .hover(|s| s.bg(rgb(RAISED)))
+                .child(id)
+        };
+        line()
+            .h(px(47.))
+            .px(px(14.))
+            .gap(px(10.))
+            .border_b_1()
+            .border_color(rgb(BORDER))
+            .child(
+                line()
+                    .w(px(240.))
+                    .min_w(px(92.))
+                    .flex_shrink_1()
+                    .px(px(9.))
+                    .h(px(28.))
+                    .gap(px(6.))
+                    .border_1()
+                    .border_color(rgb(0x383a42))
+                    .rounded(px(6.))
+                    .text_color(rgb(DIM))
+                    .child(glyph("filter"))
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Input::new(&self.quick)
+                                .appearance(false)
+                                .bordered(false)
+                                .focus_bordered(false)
+                                .h(px(24.))
+                                .text_size(px(13.))
+                                .aria_label("Filter by method or status"),
+                        ),
+                    )
+                    .child("/"),
+            )
+            .child(
+                line()
+                    .bg(rgb(0x202125))
+                    .rounded(px(6.))
+                    .p(px(2.))
+                    .children(protocols.map(|p| {
+                        let label = p.unwrap_or("All");
+                        line()
+                            .id(label)
+                            .cursor_pointer()
+                            .h(px(22.))
+                            .px(px(9.))
+                            .rounded(px(4.))
+                            .text_color(rgb(MUTED))
+                            .hover(|s| s.text_color(rgb(TEXT)))
+                            .when(t.protocol == p, |s| {
+                                s.bg(rgb(0x2b2d32)).text_color(rgb(TEXT))
+                            })
+                            .child(label)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.traffic.protocol = p;
+                                this.traffic.refilter();
+                                this.filtered(cx);
+                            }))
+                    })),
+            )
+            .child(
+                option("4xx–5xx", t.errors).on_click(cx.listener(|this, _, _, cx| {
+                    this.traffic.set_errors(!this.traffic.errors);
+                    this.filtered(cx);
+                })),
+            )
+            .child(
+                option("Webhooks", t.only_hooks).on_click(cx.listener(|this, _, _, cx| {
+                    this.traffic.only_hooks = !this.traffic.only_hooks;
+                    this.traffic.refilter();
+                    this.filtered(cx);
+                })),
             )
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
+                    .text_right()
                     .truncate()
-                    .text_color(rgb(TEXT))
-                    .child(row.path.clone()),
-            )
-            .child(cell(80.).text_right().child(format!("{} ms", row.millis)))
-            .child(cell(85.).text_right().child(size_label(row.bytes)))
-            .on_click(cx.listener(move |this, _, window, cx| this.inspect(index, window, cx)))
-    }
-
-    fn filters(&self, cx: &Context<Self>) -> Div {
-        let toggle = |label: &'static str, errors| {
-            line()
-                .id(label)
-                .rounded(px(4.))
-                .h(px(23.))
-                .px(px(11.))
-                .cursor_pointer()
-                .text_color(rgb(MUTED))
-                .hover(|s| s.text_color(rgb(TEXT)))
-                .when(self.traffic.errors == errors, |s| {
-                    s.bg(rgb(0x303238)).text_color(rgb(TEXT))
-                })
-                .child(label)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.traffic.set_errors(errors);
-                    this.filtered(cx);
-                }))
-        };
-        line()
-            .h(px(44.))
-            .px(px(14.))
-            .gap(px(12.))
-            .border_b_1()
-            .border_color(rgb(BORDER))
-            .child(
-                line()
-                    .bg(rgb(RAISED))
-                    .rounded(px(6.))
-                    .p(px(2.))
-                    .child(toggle("All", false))
-                    .child(toggle("4xx–5xx", true)),
+                    .text_color(rgb(DIM))
+                    .child(format!(
+                        "{} requests · {}",
+                        t.visible.len(),
+                        size_label(t.visible_bytes)
+                    )),
             )
             .child(
-                div()
-                    .flex_1()
-                    .truncate()
-                    .font_family(MONO)
-                    .text_color(rgb(MUTED))
-                    .text_size(px(12.))
-                    .child(
-                        self.traffic
-                            .host
-                            .clone()
-                            .unwrap_or_else(|| "Try   method:POST   status:4xx".into()),
-                    ),
-            )
-            .when(self.source.is_some(), |s| {
-                s.child(
-                    div()
-                        .text_size(px(11.))
-                        .rounded(px(4.))
-                        .bg(rgb(0x273342))
-                        .px(px(7.))
-                        .py(px(2.))
-                        .text_color(rgb(BLUE))
-                        .child("Fixture"),
-                )
-            })
-            .child(
-                div()
-                    .text_color(rgb(MUTED))
-                    .child(format!("{} requests", self.traffic.visible.len())),
-            )
-            .child(
-                tool("latest", "\u{e74b}", "Jump to latest").on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.scroll.scroll_to_bottom();
-                        cx.notify();
-                    },
-                )),
+                tool("latest", "down", "Jump to latest").on_click(cx.listener(|this, _, _, cx| {
+                    this.viewport.update(cx, Viewport::reset);
+                    this.scroll.scroll_to_bottom();
+                    cx.notify();
+                })),
             )
     }
 
     pub(super) fn table(&self, cx: &Context<Self>) -> Div {
         let count = self.traffic.visible.len();
-        let list = uniform_list(
-            "traffic",
-            count,
-            cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
-                range
-                    .filter_map(|i| {
-                        this.traffic
-                            .row(i)
-                            .map(|row| this.table_row(i, row, cx).into_any_element())
-                    })
-                    .collect()
-            }),
-        )
-        .size_full()
-        .track_scroll(&self.scroll);
+        let list = self
+            .viewport
+            .clone()
+            .cached(StyleRefinement::default().size_full());
         column()
             .size_full()
             .child(self.filters(cx))
@@ -208,9 +265,7 @@ impl Studio {
                     .flex_1()
                     .min_h_0()
                     .overflow_hidden()
-                    .when(count > 0, |s| {
-                        s.child(list).child(Scrollbar::vertical(&self.scroll))
-                    })
+                    .when(count > 0, |s| s.child(list))
                     .when(count == 0, |s| {
                         s.flex()
                             .items_center()
@@ -223,5 +278,67 @@ impl Studio {
                             })
                     }),
             )
+    }
+}
+
+// Solo esta vista se invalida en cada fotograma de la rueda.
+pub(super) struct Viewport {
+    studio: gpui::WeakEntity<Studio>,
+    scroll: UniformListScrollHandle,
+    glide: Glide,
+}
+
+impl Viewport {
+    pub fn new(scroll: &UniformListScrollHandle, cx: &mut Context<Studio>) -> Entity<Self> {
+        let studio = cx.weak_entity();
+        cx.new(|_| Self {
+            studio,
+            scroll: scroll.clone(),
+            glide: Glide::default(),
+        })
+    }
+
+    pub fn reset(&mut self, cx: &mut Context<Self>) {
+        self.glide.cancel();
+        cx.notify();
+    }
+
+    pub fn moving(&self) -> bool {
+        self.glide.moving()
+    }
+}
+
+impl Render for Viewport {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.glide.advance(
+            &self.scroll.0.borrow().base_handle,
+            window,
+            cx.reduce_motion(),
+        );
+        let parent = self.studio.clone();
+        let count = parent
+            .upgrade()
+            .map_or(0, |view| view.read(cx).traffic.visible.len());
+        let list = uniform_list("traffic", count, move |range, _, cx| {
+            parent
+                .update(cx, |this, cx| {
+                    range
+                        .filter_map(|i| {
+                            this.traffic
+                                .row(i)
+                                .map(|row| this.table_row(i, row, cx).into_any_element())
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+        .size_full()
+        .track_scroll(&self.scroll);
+        div()
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .child(list)
+            .child(Scrollbar::vertical(&self.scroll))
     }
 }

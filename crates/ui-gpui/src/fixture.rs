@@ -8,7 +8,7 @@ pub struct Fixture {
 
 const ROUTES: &[(&str, &str, &str, u16)] = &[
     ("GET", "localhost:3000", "/dashboard", 200),
-    ("GET", "localhost:5173", "/src/main.ts", 304),
+    ("GET", "localhost:3000", "/_next/webpack-hmr", 101),
     ("GET", "api.clerk.com", "/v1/sessions", 200),
     ("GET", "localhost:8787", "/v1/projects?limit=20", 200),
     ("GET", "localhost:3000", "/api/avatar", 404),
@@ -24,7 +24,43 @@ const ROUTES: &[(&str, &str, &str, u16)] = &[
     ("GET", "api.github.com", "/users/portcraft", 200),
     ("POST", "localhost:8787", "/v1/orders", 201),
     ("GET", "localhost:3000", "/api/metrics", 500),
+    ("GET", "localhost:6006", "/stories/index.json", 304),
+    ("GET", "api.deepgram.com", "/v1/listen", 200),
 ];
+
+fn order(paid: bool) -> String {
+    let (status, quantity, total, outcome) = if paid {
+        (
+            "paid",
+            1,
+            2400,
+            "\"payment\": \"pi_3QxK\",\n  \"receipt_sent\": true",
+        )
+    } else {
+        (
+            "rejected",
+            0,
+            0,
+            "\"error\": \"invalid_quantity\",\n  \"retryable\": false",
+        )
+    };
+    format!(
+        r#"{{
+  "id": "ord_9fA2x7",
+  "status": "{status}",
+  "customer": "cus_Qx81Lm",
+  "currency": "usd",
+  "plan": {{
+    "sku": "plan-pro",
+    "quantity": {quantity},
+    "unit_price": 2400
+  }},
+  "total": {total},
+  {outcome},
+  "livemode": false
+}}"#
+    )
+}
 
 impl TrafficSource for Fixture {
     fn take_batch(&mut self, limit: usize) -> Vec<UiExchangeSummary> {
@@ -39,18 +75,31 @@ impl TrafficSource for Fixture {
                     }
                     _ => path.to_owned(),
                 };
-                let bytes = if status == 304 {
+                let bytes = if matches!(status, 101 | 304) {
                     0
                 } else if id.is_multiple_of(97) {
                     2_097_152
+                } else if path == "/v1/orders" {
+                    order(status == 201).len()
                 } else {
                     256 + (id * 197 % 3600) as usize
                 };
                 UiExchangeSummary {
                     id,
-                    path,
                     status,
                     bytes,
+                    stream: match path.as_str() {
+                        "/_next/webpack-hmr" => Some("WS"),
+                        "/v1/chat/completions" => Some("SSE"),
+                        _ => None,
+                    },
+                    path,
+                    app: match id % 11 {
+                        0 => "curl.exe",
+                        1..=3 => "chrome.exe",
+                        _ => "node.exe",
+                    }
+                    .into(),
                     scheme: if host.starts_with("localhost:") {
                         "http"
                     } else {
@@ -71,14 +120,19 @@ impl TrafficSource for Fixture {
         let body = if matches!(row.method.as_str(), "POST" | "PATCH" | "PUT") {
             format!(
                 r#"{{
-  "customer": "cus_{id:06}",
+  "customer": "cus_Qx81Lm",
   "currency": "usd",
   "plan": {{
     "sku": "plan-pro",
     "quantity": {},
     "unit_price": 2400
   }},
-  "source": "dashboard"
+  "coupon": "WINTER26",
+  "metadata": {{
+    "source": "dashboard",
+    "trial": false
+  }},
+  "confirm": true
 }}"#,
                 u8::from(row.status != 422)
             )
@@ -87,7 +141,7 @@ impl TrafficSource for Fixture {
         };
         let request = UiMessage {
             headers: format!(
-                "host: {host}\naccept: application/json\ncontent-type: application/json\ncontent-length: {}\nuser-agent: Portcraft/Studio\nx-request-id: req_{id:06}\ncache-control: no-cache",
+                "content-type: application/json\nauthorization: Bearer test-••••4f2a\nidempotency-key: 7c1e-{id:04}-ord\nhost: {host}\naccept: application/json\ncontent-length: {}\nuser-agent: Portcraft/Studio\nx-request-id: req_{id:06}\ncache-control: no-cache",
                 body.len()
             ),
             body,
@@ -100,7 +154,9 @@ impl TrafficSource for Fixture {
             _ => "success",
         };
         let mut body = String::new();
-        if row.bytes > 0 {
+        if row.path == "/v1/orders" && row.bytes < 1024 {
+            body = order(row.status == 201);
+        } else if row.bytes > 0 {
             body = format!(
                 r#"{{
   "id": "req_{id:06}",

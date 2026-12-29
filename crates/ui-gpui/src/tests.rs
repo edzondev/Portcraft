@@ -29,7 +29,7 @@ fn combined_query_matches_method_status_and_text() {
 #[test]
 fn host_includes_port_and_composes_with_error_filter() {
     let mut state = sample();
-    state.set_host(Some("localhost:8787".into()));
+    state.set_scope(Scope::Host("localhost:8787".into()));
     state.set_errors(true);
     assert!(!state.visible.is_empty());
     assert!(
@@ -100,7 +100,14 @@ fn pasted_url_and_new_arrivals_share_the_same_filter() {
     let url = state.row(7).unwrap().url();
     state.search(&url);
     assert_eq!(state.visible.len(), 1);
-    state.ingest(fixture.take_batch(17));
+    let mut next = fixture.take_batch(3);
+    // El contenido del lote es explícito y no depende del período del generador.
+    let mut matching = state.row(0).unwrap().clone();
+    matching.id = 12;
+    next.push(matching.clone());
+    matching.id = 13;
+    next.push(matching);
+    state.ingest(next);
     assert_eq!(state.visible.len(), 3);
     assert!(state.visible_rows().all(|row| row.url() == url));
 }
@@ -119,4 +126,37 @@ fn fixture_content_lengths_match_including_empty_responses() {
             );
         }
     }
+}
+
+#[test]
+fn sources_protocol_and_webhooks_intersect_with_live_filters() {
+    let mut state = sample();
+    state.set_scope(Scope::App("node.exe".into()));
+    state.protocol = Some("HTTP");
+    state.only_hooks = true;
+    state.refilter();
+    assert!(!state.visible.is_empty());
+    assert!(
+        state
+            .visible_rows()
+            .all(|r| r.app == "node.exe" && r.protocol() == "HTTP" && r.webhook().is_some())
+    );
+    let bytes: usize = state.visible_rows().map(|r| r.bytes).sum();
+    assert_eq!(state.visible_bytes, bytes);
+    state.toggle_port("localhost:3000");
+    assert!(state.visible_rows().all(|r| r.host != "localhost:3000"));
+    state.clear();
+    assert!(state.disabled.is_empty() && state.apps.is_empty() && state.hooks.is_empty());
+    assert_eq!(state.visible_bytes, 0);
+}
+
+#[test]
+fn comparison_uses_an_actual_matching_exchange() {
+    let mut state = sample();
+    state.select(7);
+    let pair = state.comparison().unwrap();
+    assert_eq!(pair.url(), state.selected().unwrap().url());
+    assert_eq!(pair.status, 201);
+    state.clear();
+    assert!(state.comparison().is_none());
 }
