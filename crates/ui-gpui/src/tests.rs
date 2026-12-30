@@ -60,13 +60,13 @@ fn pause_ignores_arrivals_clear_keeps_pause_and_resets_selection_and_hosts() {
     let mut state = Traffic::new(ROWS);
     state.ingest(source.take_batch(3));
     state.select(1);
-    state.toggle_pause();
+    state.toggle_pause(&mut source);
     state.ingest(source.take_batch(2));
     assert_eq!(state.visible.len(), 3);
     state.clear();
     assert!(state.paused && state.visible.is_empty() && state.hosts.is_empty());
     assert!(state.selected().is_none());
-    state.toggle_pause();
+    state.toggle_pause(&mut source);
     state.ingest(source.take_batch(1));
     assert_eq!(state.visible_rows().next().unwrap().id, 6);
 }
@@ -199,17 +199,20 @@ fn updates_replace_the_row_and_reapply_the_filters() {
 }
 
 #[test]
-fn paused_rows_finish_but_skipped_ones_do_not_come_back() {
+fn paused_rows_finish_and_resync_includes_skipped_ones_once() {
+    let mut source = Fixture::default();
     let mut state = Traffic::new(ROWS);
     state.ingest(vec![pending(0)]);
-    state.toggle_pause();
+    state.toggle_pause(&mut source);
     state.ingest(vec![pending(1), completed(0, 200)]);
     assert_eq!(state.visible, [0]);
     assert_eq!(state.row(0).unwrap().status, Some(200));
-    state.toggle_pause();
+    state.toggle_pause(&mut source);
     // Como tras `Lagged`, que vuelve a entregar la lista entera.
     state.ingest(vec![completed(0, 200), completed(1, 200), pending(2)]);
-    assert_eq!(state.visible, [0, 2]);
+    state.ingest(vec![completed(1, 200)]);
+    assert_eq!(state.visible, [0, 1, 2]);
+    assert_eq!(state.hosts.values().sum::<usize>(), 3);
 }
 
 #[test]
@@ -276,4 +279,43 @@ fn totals_follow_updates_and_evictions() {
     assert!(state.hooks.is_empty());
     assert_eq!(state.apps.values().sum::<usize>(), 2);
     assert_eq!(state.domains.values().sum::<usize>(), 2);
+}
+
+#[test]
+fn loopback_addresses_share_the_local_port_but_keep_their_urls() {
+    let mut traffic = Traffic::new(5);
+    let hosts = [
+        "localhost:3000",
+        "127.0.0.1:3000",
+        "[::1]:3000",
+        "example.com:3000",
+        "[::1]:5173",
+    ];
+    traffic.ingest(
+        hosts
+            .into_iter()
+            .enumerate()
+            .map(|(id, host)| UiExchangeSummary {
+                host: host.into(),
+                ..completed(id as u64, 200)
+            })
+            .collect(),
+    );
+    assert_eq!(traffic.hosts["localhost:3000"], 3);
+    assert_eq!(traffic.hosts["localhost:5173"], 1);
+    assert_eq!(traffic.domains["localhost"], 4);
+    traffic.set_scope(Scope::Host("localhost:3000".into()));
+    assert_eq!(traffic.visible, [0, 1, 2]);
+    assert_eq!(traffic.row(1).unwrap().host, "127.0.0.1:3000");
+    assert!(traffic.row(2).unwrap().url().contains("://[::1]:3000/"));
+    traffic.toggle_port("localhost:3000");
+    assert_eq!(traffic.visible, [3, 4]);
+    traffic.ingest(vec![
+        completed(5, 200),
+        completed(6, 200),
+        completed(7, 200),
+    ]);
+    assert_eq!(traffic.hosts.values().sum::<usize>(), 5);
+    assert_eq!(traffic.hosts["localhost:3000"], 3);
+    assert_eq!(traffic.visible, [3, 4]);
 }

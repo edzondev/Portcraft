@@ -3,48 +3,85 @@ use std::{
     io,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     thread,
+    time::{Duration, Instant},
 };
 
 use proxy_core::{CaptureConfig, CaptureStore, Proxy, ProxyConfig};
+#[cfg(windows)]
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+};
 use tokio::{runtime, sync::oneshot};
 
 pub const ADDRESS: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9090);
+
+// La restauración y el drenaje comparten un único plazo. Reservar tiempo para
+// soltar el runtime y entregar la confirmación al ejecutor de GPUI.
+const RUNTIME_MARGIN: Duration = Duration::from_millis(20);
+const GPUI_MARGIN: Duration = Duration::from_millis(20);
+
+fn proxy_budget(elapsed: Duration) -> Duration {
+    gpui::SHUTDOWN_TIMEOUT
+        .saturating_sub(GPUI_MARGIN)
+        .saturating_sub(RUNTIME_MARGIN)
+        .saturating_sub(elapsed)
+}
 
 /// Lo que necesita la interfaz de un proxy que ya acepta conexiones.
 pub struct Listening {
     pub address: SocketAddr,
     pub captures: CaptureStore,
+    pub bundle: Option<crate::shell::MitmBundle>,
+    #[cfg(windows)]
+    pub system: SystemControl,
 }
 
-/// Resultado del arranque. Se puede esperar desde el ejecutor de GPUI.
+#[cfg(windows)]
+enum SystemCommand {
+    Toggle(oneshot::Sender<io::Result<bool>>),
+    Stop,
+}
+
+#[cfg(windows)]
+pub struct SystemControl(mpsc::Sender<SystemCommand>);
+
+#[cfg(windows)]
+impl SystemControl {
+    pub fn toggle(&self) -> oneshot::Receiver<io::Result<bool>> {
+        let (reply, result) = oneshot::channel();
+        let _ = self.0.send(SystemCommand::Toggle(reply));
+        result
+    }
+}
+
 pub type Startup = oneshot::Receiver<io::Result<Listening>>;
 
-/// Hilo del proxy. Al descartarlo se cierra en segundo plano.
 pub struct ProxyThread {
-    /// No envía nada: el hilo termina cuando se descarta.
-    stop: oneshot::Sender<()>,
-    /// Tampoco envía nada: se cierra cuando el hilo ha soltado el proxy.
-    stopped: oneshot::Receiver<()>,
+    stop: oneshot::Sender<Instant>,
+    stopped: oneshot::Receiver<io::Result<()>>,
 }
 
 impl ProxyThread {
-    /// Corta las conexiones abiertas en vez de esperarlas: al salir de la app no hay tiempo.
-    pub async fn stop(self) {
-        drop(self.stop);
-        let _ = self.stopped.await;
+    /// Envía la orden de forma síncrona. GPUI espera la confirmación sin
+    /// bloquear su ejecutor en una llamada a WinINet ni en recv_timeout.
+    pub fn stop(self) -> impl Future<Output = io::Result<()>> {
+        let _ = self.stop.send(Instant::now());
+        async move { self.stopped.await.map_err(io::Error::other)? }
     }
 }
 
 pub fn start(address: SocketAddr, config: CaptureConfig) -> (ProxyThread, Startup) {
     let (stop, stopping) = oneshot::channel();
-    let (running, stopped) = oneshot::channel();
+    let (finished, stopped) = oneshot::channel();
     let (started, startup) = oneshot::channel();
-    // Si el hilo no se puede crear, `started` se descarta y la interfaz lo muestra como un fallo.
+    // Si el hilo no se puede crear, se cierran los canales y la UI muestra el fallo.
     let _ = thread::Builder::new()
         .name("portcraft-proxy".to_owned())
         .spawn(move || {
-            run(address, config, started, stopping);
-            drop(running);
+            let result = run(address, config, started, stopping);
+            let _ = finished.send(result);
         });
     (ProxyThread { stop, stopped }, startup)
 }
@@ -53,35 +90,172 @@ fn run(
     address: SocketAddr,
     config: CaptureConfig,
     started: oneshot::Sender<io::Result<Listening>>,
-    stopping: oneshot::Receiver<()>,
-) {
-    // En los `send`, un fallo significa que la ventana ya se cerró.
+    stopping: oneshot::Receiver<Instant>,
+) -> io::Result<()> {
     let runtime = match runtime::Builder::new_multi_thread().enable_all().build() {
         Ok(runtime) => runtime,
         Err(error) => {
             let _ = started.send(Err(error));
-            return;
+            return Ok(());
         }
     };
-    runtime.block_on(async {
-        match listen(address, config).await {
-            Ok(proxy) => {
-                let _ = started.send(Ok(Listening {
-                    address: proxy.local_addr(),
-                    captures: proxy.captures().clone(),
-                }));
-                let _ = stopping.await;
-            }
+    let mut shutdown_start = None;
+    let result = runtime.block_on(async {
+        let (proxy, bundle) = match listen(address, config).await {
+            Ok(proxy) => proxy,
             Err(error) => {
                 let _ = started.send(Err(error));
+                return Ok(());
             }
-        }
+        };
+        #[cfg(windows)]
+        let (control, commands) = mpsc::channel();
+        #[cfg(windows)]
+        let closing = Arc::new(AtomicBool::new(false));
+        #[cfg(windows)]
+        let worker = {
+            let port = proxy.local_addr().port();
+            let closing = closing.clone();
+            tokio::task::spawn_blocking(move || serve_system_proxy(port, commands, &closing))
+        };
+        let _ = started.send(Ok(Listening {
+            address: proxy.local_addr(),
+            captures: proxy.captures().clone(),
+            bundle,
+            #[cfg(windows)]
+            system: SystemControl(control.clone()),
+        }));
+
+        let start = stopping.await.unwrap_or_else(|_| Instant::now());
+        shutdown_start = Some(start);
+        #[cfg(windows)]
+        let restored = {
+            closing.store(true, Ordering::Release);
+            let _ = control.send(SystemCommand::Stop);
+            await_restore(worker, proxy_budget(start.elapsed())).await
+        };
+        #[cfg(not(windows))]
+        let restored = Ok(());
+
+        // Una conexión infinita podría agotar los dos segundos de gracia de
+        // proxy-core. Darle tiempo para soltar el listener y drenar las cortas.
+        let closed = tokio::time::timeout(proxy_budget(start.elapsed()), proxy.shutdown())
+            .await
+            .unwrap_or(Ok(()));
+        restored.and(closed)
     });
-    // Descartar el runtime esperaría a las consultas DNS pendientes.
-    runtime.shutdown_background();
+    // Cancela lo que no drenó sin esperar indefinidamente por las consultas DNS.
+    let remaining = shutdown_start.map_or(RUNTIME_MARGIN, |start| {
+        gpui::SHUTDOWN_TIMEOUT
+            .saturating_sub(GPUI_MARGIN)
+            .saturating_sub(start.elapsed())
+    });
+    runtime.shutdown_timeout(remaining.min(RUNTIME_MARGIN));
+    result
 }
 
-async fn listen(address: SocketAddr, config: CaptureConfig) -> io::Result<Proxy> {
+#[cfg(windows)]
+async fn await_restore(
+    worker: tokio::task::JoinHandle<io::Result<()>>,
+    budget: Duration,
+) -> io::Result<()> {
+    tokio::time::timeout(budget, worker)
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "WinINet shutdown timed out"))?
+        .map_err(io::Error::other)?
+}
+
+/// Un único trabajador bloqueante posee el guard y lo descarta en el mismo
+/// hilo. Nunca se ejecutan dos modificaciones del registro en paralelo.
+#[cfg(windows)]
+fn serve_system_proxy(
+    port: u16,
+    commands: mpsc::Receiver<SystemCommand>,
+    closing: &AtomicBool,
+) -> io::Result<()> {
+    let mut active: Option<watchdog::SystemProxy> = None;
+    let cancelled = || closing.load(Ordering::Acquire);
+    while let Ok(SystemCommand::Toggle(reply)) = commands.recv() {
+        if cancelled() {
+            break;
+        }
+        let result = if let Some(guard) = &mut active {
+            guard.restore().map(|()| {
+                active = None;
+                false
+            })
+        } else {
+            watchdog::SystemProxy::enable(port, cancelled).map(|guard| {
+                active = Some(guard);
+                true
+            })
+        };
+        let _ = reply.send(result);
+    }
+    // Restaurar antes de apagar el listener. Drop y el watchdog son los respaldos.
+    if let Some(mut guard) = active {
+        guard.restore()?;
+    }
+    Ok(())
+}
+
+async fn listen(
+    address: SocketAddr,
+    config: CaptureConfig,
+) -> io::Result<(Proxy, Option<crate::shell::MitmBundle>)> {
     let captures = CaptureStore::open(config).await?;
-    Proxy::start_with(address, ProxyConfig::default(), captures).await
+    let config = ProxyConfig::default();
+    let ca = config.https.as_ref().map(|https| https.ca.clone());
+    let proxy = Proxy::start_with(address, config, captures).await?;
+    let bundle = match ca {
+        Some(ca) => tokio::task::spawn_blocking(move || crate::shell::mitm_bundle(&ca))
+            .await
+            .map_err(io::Error::other)??,
+        None => None,
+    };
+    Ok((proxy, bundle))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shutdown_budget_accounts_for_restoration_and_runtime_teardown() {
+        let initial = proxy_budget(Duration::ZERO);
+        assert!(initial + RUNTIME_MARGIN < gpui::SHUTDOWN_TIMEOUT);
+        let restore = Duration::from_millis(85);
+        assert_eq!(proxy_budget(restore), initial - restore);
+        assert_eq!(proxy_budget(initial), Duration::ZERO);
+        assert_eq!(proxy_budget(gpui::SHUTDOWN_TIMEOUT), Duration::ZERO);
+    }
+
+    #[tokio::test]
+    async fn stop_signals_immediately_and_awaits_worker_completion() {
+        let (stop, mut stopping) = oneshot::channel();
+        let (finished, stopped) = oneshot::channel();
+        let before = Instant::now();
+        let done = ProxyThread { stop, stopped }.stop();
+        assert!(stopping.try_recv().unwrap() >= before);
+        finished
+            .send(Err(io::Error::from(io::ErrorKind::PermissionDenied)))
+            .unwrap();
+        assert_eq!(
+            done.await.unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_stalled_system_worker_cannot_hold_shutdown_open() {
+        let (release, blocked) = std::sync::mpsc::channel();
+        let worker = tokio::task::spawn_blocking(move || {
+            let _ = blocked.recv_timeout(Duration::from_secs(3));
+            Ok(())
+        });
+        let result = await_restore(worker, Duration::from_millis(25)).await;
+        let _ = release.send(());
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    }
 }

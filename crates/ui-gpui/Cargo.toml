@@ -10,8 +10,16 @@ publish.workspace = true
 gpui.workspace = true
 gpui-component.workspace = true
 gpui_platform.workspace = true
+pem = "4"
 proxy-core = { path = "../proxy-core" }
+tempfile = "3"
 tokio.workspace = true
+# Certificados completos de las raíces de Mozilla para el bundle PEM de Proxy Shell.
+webpki-root-certs = "1"
+
+[target.'cfg(windows)'.dependencies]
+watchdog = { path = "../watchdog" }
+windows-sys = { workspace = true, features = ["Win32_System_Threading"] }
 
 [lints]
 workspace = true

@@ -102,10 +102,19 @@ enum Feed {
         source: Box<dyn TrafficSource>,
         /// Dirección en la que escucha el proxy. Falta con los datos simulados.
         address: Option<SocketAddr>,
+        bundle: Option<crate::shell::MitmBundle>,
     },
 }
 
 impl Feed {
+    fn messages<'a>(&'a self, warning: Option<&'a str>) -> impl Iterator<Item = &'a str> {
+        let failure = match self {
+            Feed::Failed(message) => Some(message.as_str()),
+            _ => None,
+        };
+        failure.into_iter().chain(warning)
+    }
+
     /// Falta con los datos simulados. Sin proxy en marcha es la que se intenta usar.
     fn address(&self) -> Option<SocketAddr> {
         match self {
@@ -123,7 +132,17 @@ enum Panel {
     Gone,
 }
 
+#[cfg(windows)]
+struct SystemToggle {
+    control: proxy::SystemControl,
+    active: bool,
+    pending: bool,
+}
+
 pub struct Studio {
+    #[cfg(windows)]
+    system: Option<SystemToggle>,
+    warning: Option<String>,
     feed: Feed,
     traffic: Traffic,
     search: Entity<InputState>,
@@ -143,7 +162,12 @@ pub struct Studio {
 
 impl Studio {
     /// Sin `startup` muestra datos simulados.
-    pub fn new(startup: Option<Startup>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        startup: Option<Startup>,
+        warning: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search traffic"));
@@ -190,6 +214,9 @@ impl Studio {
         let scroll = UniformListScrollHandle::new();
         let viewport = table::Viewport::new(&scroll, cx);
         let mut studio = Self {
+            #[cfg(windows)]
+            system: None,
+            warning,
             feed: Feed::Starting,
             traffic: Traffic::new(0),
             search,
@@ -209,6 +236,7 @@ impl Studio {
             studio.feed = Feed::Live {
                 source: Box::<Fixture>::default(),
                 address: None,
+                bundle: None,
             };
             studio.poll(window, cx);
             let example = (0..studio.traffic.visible.len())
@@ -226,10 +254,19 @@ impl Studio {
     fn started(&mut self, started: io::Result<proxy::Listening>, cx: &mut Context<Self>) {
         self.feed = match started {
             Ok(proxy) => {
+                #[cfg(windows)]
+                {
+                    self.system = Some(SystemToggle {
+                        control: proxy.system,
+                        active: false,
+                        pending: false,
+                    });
+                }
                 self.traffic.limit = proxy.captures.max_entries();
                 Feed::Live {
                     source: Box::new(Capture::new(proxy.captures)),
                     address: Some(proxy.address),
+                    bundle: proxy.bundle,
                 }
             }
             Err(error) => Feed::Failed(startup_error(&error)),
@@ -339,7 +376,45 @@ impl Studio {
         });
     }
 
+    #[cfg(windows)]
+    fn toggle_system(&mut self, cx: &mut Context<Self>) {
+        let Some(system) = self.system.as_mut().filter(|s| !s.pending) else {
+            return;
+        };
+        system.pending = true;
+        let result = system.control.toggle();
+        cx.notify();
+        cx.spawn(async move |view, cx| {
+            let result = result
+                .await
+                .unwrap_or_else(|_| Err(io::Error::other("proxy stopped")));
+            let _ = view.update(cx, |this, cx| {
+                if let Some(system) = &mut this.system {
+                    system.pending = false;
+                    this.warning = match result {
+                        Ok(active) => {
+                            system.active = active;
+                            None
+                        }
+                        Err(error) => Some(format!(
+                            "Could not change the Windows system proxy: {error}"
+                        )),
+                    };
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     fn toolbar(&self, window: &Window, cx: &Context<Self>) -> Div {
+        let shell_port = match self.feed {
+            Feed::Live {
+                address: Some(address),
+                ..
+            } if cfg!(windows) => Some(address.port()),
+            _ => None,
+        };
         let paused = self.traffic.paused;
         let active = matches!(self.feed, Feed::Live { .. });
         let (label, color) = match self.feed {
@@ -380,9 +455,12 @@ impl Studio {
                         if paused { "play" } else { "pause" },
                         if paused { "Resume" } else { "Pause" },
                     )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.traffic.toggle_pause();
-                        cx.notify();
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if let Feed::Live { source, .. } = &mut this.feed {
+                            this.traffic.toggle_pause(source.as_mut());
+                            this.poll(window, cx);
+                            cx.notify();
+                        }
                     })),
                 )
                 .child(
@@ -446,8 +524,28 @@ impl Studio {
                     .text_color(rgb(BASE))
                     .child(glyph("shell"))
                     .child("Proxy Shell")
-                    .tooltip(|window, cx| {
-                        Tooltip::new("Coming with terminal support").build(window, cx)
+                    .when_some(shell_port, |button, port| {
+                        button
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(0xffffff)))
+                            .tooltip(|window, cx| {
+                                Tooltip::new("Open a terminal using this proxy").build(window, cx)
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Feed::Live { bundle, .. } = &this.feed {
+                                    this.warning =
+                                        crate::shell::open(port, bundle.as_ref()).err().map(
+                                            |error| format!("Could not open Proxy Shell: {error}"),
+                                        );
+                                    cx.notify();
+                                }
+                            }))
+                    })
+                    .when(shell_port.is_none(), |button| {
+                        button.opacity(0.5).tooltip(|window, cx| {
+                            Tooltip::new("Proxy Shell requires a running local proxy on Windows")
+                                .build(window, cx)
+                        })
                     }),
             )
             .child(
@@ -555,25 +653,17 @@ impl Render for Studio {
                 }
             }))
             .child(self.toolbar(window, cx))
-            .when_some(
-                match &self.feed {
-                    Feed::Failed(message) => Some(message.clone()),
-                    _ => None,
-                },
-                |view, message| {
-                    view.child(
-                        div()
-                            .flex_shrink_0()
-                            .px(px(15.))
-                            .py(px(8.))
-                            .bg(rgb(RAISED))
-                            .border_b_1()
-                            .border_color(rgb(BORDER))
-                            .text_color(rgb(CORAL))
-                            .child(message),
-                    )
-                },
-            )
+            .children(self.feed.messages(self.warning.as_deref()).map(|message| {
+                div()
+                    .flex_shrink_0()
+                    .px(px(15.))
+                    .py(px(8.))
+                    .bg(rgb(RAISED))
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .text_color(rgb(CORAL))
+                    .child(message.to_owned())
+            }))
             .child(
                 div()
                     .flex()
@@ -593,5 +683,25 @@ impl Render for Studio {
                     })
                     .child(div().flex_1().min_w_0().child(panels)),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_busy_port_does_not_hide_the_recovery_warning() {
+        let busy = startup_error(&io::Error::from(io::ErrorKind::AddrInUse));
+        let feed = Feed::Failed(busy.clone());
+        let warning = "Could not restore the Windows system proxy";
+        assert_eq!(
+            feed.messages(Some(warning)).collect::<Vec<_>>(),
+            [busy.as_str(), warning]
+        );
+        assert_eq!(
+            Feed::Starting.messages(Some(warning)).collect::<Vec<_>>(),
+            [warning]
+        );
     }
 }

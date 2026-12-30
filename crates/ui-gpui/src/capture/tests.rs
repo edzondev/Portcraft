@@ -35,7 +35,9 @@ struct App {
 impl App {
     async fn start(test: &str, max_entries: usize) -> Self {
         let (thread, startup) = proxy::start(LOOPBACK.parse().unwrap(), config(test, max_entries));
-        let Listening { address, captures } = startup.await.unwrap().unwrap();
+        let Listening {
+            address, captures, ..
+        } = startup.await.unwrap().unwrap();
         Self {
             address,
             traffic: Traffic::new(captures.max_entries()),
@@ -300,9 +302,9 @@ async fn stopping_does_not_wait_for_open_connections() {
     let mut client = send(app.address, listener.local_addr().unwrap(), "/eterna").await;
     let (_stream, _) = listener.accept().await.unwrap();
     // El margen que da GPUI al cerrar la app.
-    timeout(gpui::SHUTDOWN_TIMEOUT, app.thread.stop())
-        .await
-        .expect("el cierre esperó a la conexión");
+    let start = std::time::Instant::now();
+    app.thread.stop().await.unwrap();
+    assert!(start.elapsed() < gpui::SHUTDOWN_TIMEOUT);
     let _ = timeout(LIMIT, client.read_to_end(&mut Vec::new()))
         .await
         .expect("la conexión sigue abierta");
@@ -324,4 +326,79 @@ fn databases(directory: &Path) -> Vec<PathBuf> {
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .collect()
+}
+
+#[tokio::test]
+async fn resuming_reads_captures_even_if_the_events_were_already_drained() {
+    let mut app = App::start("resume", 2).await;
+    let (origin, _task) = origin(response("200 OK", b"ok")).await;
+    get(app.address, origin, "/primera").await;
+    app.poll_until(finished).await;
+    app.traffic.select(0);
+    app.traffic.toggle_pause(&mut app.source);
+    for path in ["/segunda", "/tercera"] {
+        get(app.address, origin, path).await;
+        app.poll();
+    }
+    assert_eq!(app.paths(), ["/primera"]);
+    assert!(app.source.events.is_empty());
+    app.traffic.toggle_pause(&mut app.source);
+    app.poll_until(|traffic| traffic.len() == 2 && finished(traffic))
+        .await;
+    assert_eq!(app.paths(), ["/segunda", "/tercera"]);
+    assert!(app.traffic.selected().is_none());
+
+    app.traffic.toggle_pause(&mut app.source);
+    get(app.address, origin, "/borrada").await;
+    app.poll();
+    app.source.clear();
+    app.traffic.clear();
+    get(app.address, origin, "/nueva").await;
+    app.poll();
+    app.traffic.toggle_pause(&mut app.source);
+    app.poll_until(finished).await;
+    assert_eq!(app.paths(), ["/nueva"]);
+}
+
+fn summary(scheme: proxy_core::Scheme) -> ExchangeSummary {
+    ExchangeSummary {
+        id: ExchangeId(17),
+        started_at: std::time::SystemTime::UNIX_EPOCH,
+        method: "GET".into(),
+        scheme,
+        host: "example.com".into(),
+        path: "/orders".into(),
+        protocol: proxy_core::Protocol::Http11,
+        status: None,
+        duration_ms: None,
+        request_size: 0,
+        response_size: 0,
+        state: ExchangeState::InProgress,
+    }
+}
+
+#[test]
+fn http_summary_uses_the_http_scheme() {
+    let request = row(summary(proxy_core::Scheme::Http));
+    assert_eq!(request.protocol(), "HTTP");
+    assert_eq!(request.url(), "http://example.com/orders");
+}
+
+#[test]
+fn https_is_preserved_for_both_http_versions() {
+    for protocol in [proxy_core::Protocol::Http11, proxy_core::Protocol::Http2] {
+        let request = row(ExchangeSummary {
+            protocol,
+            ..summary(proxy_core::Scheme::Https)
+        });
+        assert_eq!(request.protocol(), "HTTPS");
+        assert_eq!(request.url(), "https://example.com/orders");
+    }
+}
+
+#[tokio::test]
+async fn shutdown_releases_the_port_before_confirming_completion() {
+    let app = App::start("released", 10).await;
+    app.thread.stop().await.unwrap();
+    let _listener = TcpListener::bind(app.address).await.unwrap();
 }

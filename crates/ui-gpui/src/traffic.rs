@@ -1,6 +1,7 @@
 //! Modelo de presentación. Las filas se identifican por el id del intercambio: las posiciones
 //! cambian al expulsar las más antiguas.
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet, VecDeque},
     pin::Pin,
 };
@@ -26,6 +27,8 @@ pub trait TrafficSource {
     fn poll(&mut self) -> Vec<UiExchangeSummary>;
     /// Se ejecuta fuera del hilo de UI.
     fn detail(&self, row: &UiExchangeSummary) -> DetailFuture;
+    /// Vuelve a entregar los intercambios conservados en el próximo poll.
+    fn resync(&mut self) {}
     /// Descarta lo capturado hasta ahora.
     fn clear(&mut self);
 }
@@ -50,7 +53,26 @@ pub struct UiExchangeSummary {
     pub state: ExchangeState,
 }
 
+/// Clave de los controles de puertos locales. La URL conserva la autoridad original.
+pub fn local_port(host: &str) -> Option<u16> {
+    let (name, port) = host.rsplit_once(':')?;
+    if name.eq_ignore_ascii_case("localhost") || matches!(name, "127.0.0.1" | "[::1]") {
+        port.parse().ok()
+    } else {
+        None
+    }
+}
+
 impl UiExchangeSummary {
+    fn host_key(&self) -> Cow<'_, str> {
+        match local_port(&self.host) {
+            Some(port) if !self.host.starts_with("localhost:") => {
+                format!("localhost:{port}").into()
+            }
+            _ => self.host.as_str().into(),
+        }
+    }
+
     pub fn protocol(&self) -> &'static str {
         self.stream.unwrap_or(match self.scheme.as_str() {
             "https" => "HTTPS",
@@ -67,6 +89,9 @@ impl UiExchangeSummary {
     }
 
     pub fn domain(&self) -> &str {
+        if local_port(&self.host).is_some() {
+            return "localhost";
+        }
         self.host
             .rsplit_once(':')
             .filter(|(_, port)| port.parse::<u16>().is_ok())
@@ -205,7 +230,7 @@ pub struct Traffic {
     pub limit: usize,
     query: String,
     selected: Option<u64>,
-    /// Los ids anteriores ya llegaron, aunque su fila se ignorara, se limpiara o se expulsara.
+    /// Las filas anteriores ya se incorporaron, se limpiaron o se expulsaron.
     next_id: u64,
 }
 
@@ -254,8 +279,11 @@ impl Traffic {
         self.selected = self.visible.binary_search(&id).is_ok().then_some(id);
     }
 
-    pub fn toggle_pause(&mut self) {
+    pub fn toggle_pause(&mut self, source: &mut dyn TrafficSource) {
         self.paused = !self.paused;
+        if !self.paused {
+            source.resync();
+        }
     }
 
     pub fn clear(&mut self) {
@@ -280,11 +308,12 @@ impl Traffic {
                 self.update(row);
                 continue;
             }
-            self.next_id = row.id.saturating_add(1);
             if self.paused {
+                // La lista al reanudar todavía debe poder incorporar este id.
                 continue;
             }
-            *self.hosts.entry(row.host.clone()).or_default() += 1;
+            self.next_id = row.id.saturating_add(1);
+            *self.hosts.entry(row.host_key().into_owned()).or_default() += 1;
             if let Some(app) = &row.app {
                 *self.apps.entry(app.clone()).or_default() += 1;
             }
@@ -331,7 +360,7 @@ impl Traffic {
         let oldest = self.next_id.saturating_sub(self.limit as u64);
         let mut evicted = 0;
         while let Some(row) = self.rows.pop_front_if(|row| row.id < oldest) {
-            decrement(&mut self.hosts, &row.host);
+            decrement(&mut self.hosts, &row.host_key());
             decrement(&mut self.domains, row.domain());
             if let Some(app) = &row.app {
                 decrement(&mut self.apps, app);
@@ -426,15 +455,16 @@ impl Traffic {
 
     fn matches(&self, row: &UiExchangeSummary) -> bool {
         let has_status = |text: &str| row.status.is_some_and(|status| text.parse() == Ok(status));
+        let key = row.host_key();
         let in_scope = match &self.scope {
             Scope::All => true,
-            Scope::Host(host) => host == &row.host,
+            Scope::Host(host) => host == key.as_ref(),
             Scope::Domain(domain) => domain == row.domain(),
             Scope::App(app) => row.app.as_ref() == Some(app),
             Scope::Hook(name) => row.webhook() == Some(name.as_str()),
         };
         if !in_scope
-            || self.disabled.contains(&row.host)
+            || self.disabled.contains(key.as_ref())
             || self.protocol.is_some_and(|p| p != row.protocol())
             || self.only_hooks && row.webhook().is_none()
             || (self.errors

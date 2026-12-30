@@ -4,6 +4,7 @@
 mod capture;
 mod fixture;
 mod proxy;
+mod shell;
 mod studio;
 #[cfg(test)]
 mod tests;
@@ -17,7 +18,24 @@ use proxy_core::CaptureConfig;
 use studio::Studio;
 
 fn main() {
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--watch-parent")) {
+        if let Err(error) = watchdog::watch_parent(&std::env::args().nth(2).unwrap_or_default()) {
+            eprintln!("System proxy watchdog: {error}");
+        }
+        return;
+    }
     let fixture = std::env::args_os().any(|arg| arg == "--fixture");
+    #[cfg(windows)]
+    let warning = if !fixture && let Err(error) = watchdog::recover() {
+        Some(format!(
+            "Could not restore the Windows system proxy: {error}"
+        ))
+    } else {
+        None
+    };
+    #[cfg(not(windows))]
+    let warning = None;
     gpui_platform::application().run(move |cx: &mut App| {
         gpui_component::init(cx);
         cx.set_text_rendering_mode(gpui::TextRenderingMode::Grayscale);
@@ -38,10 +56,12 @@ fn main() {
             let (thread, startup) = proxy::start(proxy::ADDRESS, CaptureConfig::default());
             let mut thread = Some(thread);
             cx.on_app_quit(move |_| {
-                let thread = thread.take();
+                let done = thread.take().map(proxy::ProxyThread::stop);
                 async move {
-                    if let Some(thread) = thread {
-                        thread.stop().await;
+                    if let Some(done) = done
+                        && let Err(error) = done.await
+                    {
+                        eprintln!("Proxy shutdown: {error}");
                     }
                 }
             })
@@ -66,7 +86,7 @@ fn main() {
             ..Default::default()
         };
         cx.open_window(options, move |window, cx| {
-            let shell = cx.new(|cx| Studio::new(startup, window, cx));
+            let shell = cx.new(|cx| Studio::new(startup, warning, window, cx));
             cx.new(|cx| Root::new(shell, window, cx))
         })
         .detach_and_log_err(cx);

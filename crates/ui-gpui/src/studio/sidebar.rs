@@ -1,5 +1,5 @@
 use super::*;
-use crate::traffic::Scope;
+use crate::traffic::{Scope, local_port};
 
 pub(super) const WIDTH: f32 = 232.;
 
@@ -139,7 +139,7 @@ impl Studio {
         let mut local = t
             .hosts
             .keys()
-            .filter(|h| h.starts_with("localhost:"))
+            .filter(|h| local_port(h).is_some())
             .collect::<Vec<_>>();
         local.sort_by_key(|h| match h.as_str() {
             "localhost:3000" => 0,
@@ -180,6 +180,38 @@ impl Studio {
                     self.scope_item(Scope::Hook(name.clone()), label.to_owned(), "hook", *n, cx)
                 }));
         }
+        #[cfg(windows)]
+        let list = list.when_some(self.system.as_ref(), |list, system| {
+            let (label, color) = match (system.pending, system.active) {
+                (true, _) => ("…", MUTED),
+                (_, true) => ("On", GREEN),
+                (_, false) => ("Off", MUTED),
+            };
+            list.child(
+                line()
+                    .id("system-proxy")
+                    .mt(px(16.))
+                    .px(px(8.))
+                    .h(px(28.))
+                    .rounded(px(5.))
+                    .bg(rgb(RAISED))
+                    .text_color(rgb(TEXT))
+                    .child(div().flex_1().child("System proxy"))
+                    .child(div().text_color(rgb(color)).child(label))
+                    .tooltip(|window, cx| {
+                        Tooltip::new(
+                            "Route Windows traffic through Portcraft. HTTPS requires MITM support.",
+                        )
+                        .build(window, cx)
+                    })
+                    .when(!system.pending, |button| {
+                        button
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(BORDER)))
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_system(cx)))
+                    }),
+            )
+        });
         column()
             .w(px(WIDTH))
             .flex_shrink_0()

@@ -34,7 +34,9 @@ impl Capture {
         capture.resync();
         capture
     }
+}
 
+impl TrafficSource for Capture {
     /// Vuelve a empezar desde el contenido del store. Se suscribe antes de leerlo: un cambio
     /// entre los dos pasos llega repetido, pero no se pierde.
     fn resync(&mut self) {
@@ -44,9 +46,7 @@ impl Capture {
             self.next_id = self.next_id.max(last.id.saturating_add(1));
         }
     }
-}
 
-impl TrafficSource for Capture {
     fn poll(&mut self) -> Vec<UiExchangeSummary> {
         let mut rows = mem::take(&mut self.snapshot);
         for _ in 0..BATCH {
@@ -93,8 +93,7 @@ impl TrafficSource for Capture {
 fn row(summary: ExchangeSummary) -> UiExchangeSummary {
     UiExchangeSummary {
         id: summary.id.0,
-        // El proxy todavía no admite HTTPS.
-        scheme: "http".to_owned(),
+        scheme: summary.scheme.to_string(),
         // El proxy no averigua qué programa hizo la petición ni distingue los streams.
         app: None,
         stream: None,
