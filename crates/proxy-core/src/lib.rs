@@ -34,7 +34,7 @@ use std::{
     convert::Infallible,
     error::Error,
     future::poll_fn,
-    io, iter,
+    io, iter, mem,
     net::SocketAddr,
     pin::{Pin, pin},
     sync::{Arc, OnceLock},
@@ -68,7 +68,7 @@ pub use capture::{
 };
 use forward::{Forwarder, ResponseBody, Target, Tunnel};
 pub use tls::HttpsConfig;
-pub use trust::{install_ca, is_ca_installed, uninstall_ca};
+pub use trust::{install_ca, is_ca_installed, uninstall_all_cas, uninstall_ca, user_declined};
 
 /// Tiempo que tienen las respuestas en curso para terminar al cerrar. Un stream SSE no acaba nunca.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
@@ -116,6 +116,9 @@ impl Default for ProxyConfig {
 /// Proxy en ejecución. Si se descarta sin llamar a [`Proxy::shutdown`], se cierra en segundo plano.
 #[derive(Debug)]
 pub struct Proxy {
+    /// También lo tiene el bucle de `accept`: guardarlo aquí permite cambiar de bucle sin soltar el
+    /// puerto.
+    listener: Arc<TcpListener>,
     local_addr: SocketAddr,
     /// No envía nada: al descartarlo, el bucle de `accept` y las conexiones saben que deben cerrar.
     stop: watch::Sender<()>,
@@ -145,31 +148,32 @@ impl Proxy {
                 format!("{addr} no es una dirección loopback"),
             ));
         }
-        let origin_tls = match &config.https {
-            Some(https) => {
-                let extra_roots = https.extra_origin_roots.clone();
-                let config = spawn_blocking(move || tls::origin_config(&extra_roots))
-                    .await
-                    .map_err(io::Error::other)??;
-                Some(Arc::new(config))
-            }
-            None => None,
-        };
-        let listener = TcpListener::bind(addr).await?;
+        let listener = Arc::new(TcpListener::bind(addr).await?);
         let local_addr = listener.local_addr()?;
-        let (stop, stopping) = watch::channel(());
+        let (stop, accept_loop) = accept_with(&listener, &config, &captures).await?;
         Ok(Self {
+            listener,
             local_addr,
             stop,
-            accept_loop: tokio::spawn(accept_loop(
-                listener,
-                Forwarder::new(&config, origin_tls, captures.clone()),
-                config.max_connections,
-                config.connect_timeout,
-                stopping,
-            )),
+            accept_loop,
             captures,
         })
+    }
+
+    /// Cambia de configuración sin soltar el puerto ni perder lo capturado.
+    ///
+    /// Las conexiones nuevas usan `config` sin esperar a las que ya había, que se cierran como en
+    /// [`Proxy::shutdown`]. Al volver no queda ninguna de ellas: ni un túnel que se siga sin
+    /// capturar ni una conexión que se siga interceptando. Si `config` no es válida, todo queda
+    /// como estaba.
+    pub async fn restart_with(&mut self, config: ProxyConfig) -> io::Result<()> {
+        let (stop, accept_loop) = accept_with(&self.listener, &config, &self.captures).await?;
+        // Al descartar el anterior, su bucle deja de aceptar y cierra sus conexiones.
+        self.stop = stop;
+        let previous = mem::replace(&mut self.accept_loop, accept_loop);
+        // Si acabó en un panic, sus conexiones se han cortado igual.
+        let _ = previous.await;
+        Ok(())
     }
 
     /// Dirección real en la que escucha el proxy.
@@ -189,12 +193,41 @@ impl Proxy {
     /// WebSocket también, después de avisar a los dos lados con un cierre 1001.
     pub async fn shutdown(self) -> io::Result<()> {
         drop(self.stop);
+        drop(self.listener);
         self.accept_loop.await.map_err(io::Error::other)
     }
 }
 
+/// Empieza a aceptar conexiones, salvo que `config` no sea válida. Se detiene al descartar el canal
+/// que devuelve.
+async fn accept_with(
+    listener: &Arc<TcpListener>,
+    config: &ProxyConfig,
+    captures: &CaptureStore,
+) -> io::Result<(watch::Sender<()>, JoinHandle<()>)> {
+    let origin_tls = match &config.https {
+        Some(https) => {
+            let extra_roots = https.extra_origin_roots.clone();
+            let config = spawn_blocking(move || tls::origin_config(&extra_roots))
+                .await
+                .map_err(io::Error::other)??;
+            Some(Arc::new(config))
+        }
+        None => None,
+    };
+    let (stop, stopping) = watch::channel(());
+    let accept_loop = tokio::spawn(accept_loop(
+        Arc::clone(listener),
+        Forwarder::new(config, origin_tls, captures.clone()),
+        config.max_connections,
+        config.connect_timeout,
+        stopping,
+    ));
+    Ok((stop, accept_loop))
+}
+
 async fn accept_loop(
-    listener: TcpListener,
+    listener: Arc<TcpListener>,
     forwarder: Forwarder,
     max_connections: usize,
     handshake_timeout: Duration,

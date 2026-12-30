@@ -3,6 +3,7 @@
 
 mod capture;
 mod fixture;
+mod https;
 mod proxy;
 mod shell;
 mod studio;
@@ -53,7 +54,8 @@ fn main() {
         .detach();
 
         let startup = (!fixture).then(|| {
-            let (thread, startup) = proxy::start(proxy::ADDRESS, CaptureConfig::default());
+            let (config, setup) = (CaptureConfig::default(), https::Setup::default());
+            let (thread, startup) = proxy::start(proxy::ADDRESS, config, setup);
             let mut thread = Some(thread);
             cx.on_app_quit(move |_| {
                 let done = thread.take().map(proxy::ProxyThread::stop);

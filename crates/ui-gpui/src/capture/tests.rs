@@ -17,6 +17,7 @@ use tokio::{
 
 use super::*;
 use crate::{
+    https::Setup,
     proxy::{self, Listening, ProxyThread},
     traffic::{ExchangeState, Extent, MessageKind, StreamMessage, Traffic},
 };
@@ -34,7 +35,11 @@ struct App {
 
 impl App {
     async fn start(test: &str, max_entries: usize) -> Self {
-        let (thread, startup) = proxy::start(LOOPBACK.parse().unwrap(), config(test, max_entries));
+        let (thread, startup) = proxy::start(
+            LOOPBACK.parse().unwrap(),
+            config(test, max_entries),
+            Setup::default(),
+        );
         let Listening {
             address, captures, ..
         } = startup.await.unwrap().unwrap();
@@ -336,7 +341,11 @@ async fn clearing_empties_the_store_and_forgets_pending_events() {
 #[tokio::test]
 async fn a_busy_port_is_reported() {
     let busy = TcpListener::bind(LOOPBACK).await.unwrap();
-    let (_thread, startup) = proxy::start(busy.local_addr().unwrap(), config("busy", 10));
+    let (_thread, startup) = proxy::start(
+        busy.local_addr().unwrap(),
+        config("busy", 10),
+        Setup::default(),
+    );
     let error = startup.await.unwrap().err().unwrap();
     assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
 }

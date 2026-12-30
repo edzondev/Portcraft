@@ -23,6 +23,7 @@ use std::{io, net::SocketAddr, time::Duration};
 use crate::{
     capture::Capture,
     fixture::{self, Fixture},
+    https,
     proxy::{self, Startup},
     traffic::{BODY_LIMIT, ExchangeState, Traffic, TrafficSource, UiExchangeSummary},
 };
@@ -121,7 +122,6 @@ enum Feed {
         source: Box<dyn TrafficSource>,
         /// Dirección en la que escucha el proxy. Falta con los datos simulados.
         address: Option<SocketAddr>,
-        bundle: Option<crate::shell::MitmBundle>,
     },
 }
 
@@ -158,9 +158,19 @@ struct SystemToggle {
     pending: bool,
 }
 
+/// Interceptación de HTTPS, según la última respuesta del proxy.
+struct Https {
+    control: https::Control,
+    status: https::Status,
+    /// Puede tardar lo que tarde el usuario en contestar a Windows.
+    pending: Option<https::Action>,
+}
+
 pub struct Studio {
     #[cfg(windows)]
     system: Option<SystemToggle>,
+    /// Falta si no hay un proxy en marcha.
+    https: Option<Https>,
     warning: Option<String>,
     feed: Feed,
     traffic: Traffic,
@@ -238,6 +248,7 @@ impl Studio {
         let mut studio = Self {
             #[cfg(windows)]
             system: None,
+            https: None,
             warning,
             feed: Feed::Starting,
             traffic: Traffic::new(0),
@@ -259,7 +270,6 @@ impl Studio {
             studio.feed = Feed::Live {
                 source: Box::<Fixture>::default(),
                 address: None,
-                bundle: None,
             };
             studio.poll(window, cx);
             let example = (0..studio.traffic.visible.len())
@@ -285,15 +295,21 @@ impl Studio {
                         pending: false,
                     });
                 }
+                self.https = Some(Https {
+                    control: proxy.https,
+                    status: https::Status::default(),
+                    pending: None,
+                });
                 self.traffic.limit = proxy.captures.max_entries();
                 Feed::Live {
                     source: Box::new(Capture::new(proxy.captures)),
                     address: Some(proxy.address),
-                    bundle: proxy.bundle,
                 }
             }
             Err(error) => Feed::Failed(startup_error(&error)),
         };
+        // Si el usuario ya consintió en otra sesión, no hay que volver a pedírselo.
+        self.request_https(https::Action::Resume, cx);
         cx.notify();
     }
 
@@ -452,6 +468,29 @@ impl Studio {
         .detach();
     }
 
+    fn request_https(&mut self, action: https::Action, cx: &mut Context<Self>) {
+        let Some(https) = self.https.as_mut().filter(|https| https.pending.is_none()) else {
+            return;
+        };
+        https.pending = Some(action);
+        let status = https.control.request(action);
+        cx.notify();
+        cx.spawn(async move |view, cx| {
+            let status = status.await;
+            let _ = view.update(cx, |this, cx| {
+                if let Some(https) = &mut this.https {
+                    https.pending = None;
+                    match status {
+                        Ok(status) => https.status = status,
+                        Err(_) => https.status.problem = Some("The proxy stopped".to_owned()),
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     fn toolbar(&self, window: &Window, cx: &Context<Self>) -> Div {
         let shell_port = match self.feed {
             Feed::Live {
@@ -577,13 +616,15 @@ impl Studio {
                                 Tooltip::new("Open a terminal using this proxy").build(window, cx)
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Feed::Live { bundle, .. } = &this.feed {
-                                    this.warning =
-                                        crate::shell::open(port, bundle.as_ref()).err().map(
-                                            |error| format!("Could not open Proxy Shell: {error}"),
-                                        );
-                                    cx.notify();
-                                }
+                                let https = this.https.as_ref().map(|https| &https.status.state);
+                                let bundle = match https {
+                                    Some(https::State::On(bundle)) => bundle.as_ref(),
+                                    _ => None,
+                                };
+                                this.warning = crate::shell::open(port, bundle)
+                                    .err()
+                                    .map(|error| format!("Could not open Proxy Shell: {error}"));
+                                cx.notify();
                             }))
                     })
                     .when(shell_port.is_none(), |button| {
@@ -677,6 +718,11 @@ impl Render for Studio {
                             .child(inspector),
                     ),
             );
+        let problem = self
+            .https
+            .as_ref()
+            .and_then(|https| https.status.problem.as_deref());
+        let messages = self.feed.messages(self.warning.as_deref()).chain(problem);
         column()
             .size_full()
             .font_family(SANS)
@@ -698,7 +744,7 @@ impl Render for Studio {
                 }
             }))
             .child(self.toolbar(window, cx))
-            .children(self.feed.messages(self.warning.as_deref()).map(|message| {
+            .children(messages.map(|message| {
                 div()
                     .flex_shrink_0()
                     .px(px(15.))

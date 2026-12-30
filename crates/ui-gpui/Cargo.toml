@@ -21,5 +21,10 @@ webpki-root-certs = "1"
 watchdog = { path = "../watchdog" }
 windows-sys = { workspace = true, features = ["Win32_System_Threading"] }
 
+[dev-dependencies]
+# Un cliente que confía en lo mismo que Windows, para comprobar qué se intercepta.
+rustls.workspace = true
+tokio-rustls.workspace = true
+
 [lints]
 workspace = true

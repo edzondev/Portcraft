@@ -26,6 +26,7 @@ pub(super) fn glyph(icon: &'static str) -> Div {
         ),
         "filter" => icon!("M3 6h18M7 12h10M10 18h4"),
         "plug" => icon!("M6 8h12v4a6 6 0 0 1-12 0zM9 8V3M15 8V3M12 18v4"),
+        "lock" => icon!("M6 11h12v9H6zM8 11V8a4 4 0 0 1 8 0v3"),
         "down" => icon!("M12 3v15M6 12l6 6 6-6M5 21h14"),
         "compare" => icon!("M3 8h17l-4-4M21 16H4l4 4"),
         _ => {
