@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use proxy_core::CaptureConfig;
+use proxy_core::{CaptureConfig, Direction};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -18,7 +18,7 @@ use tokio::{
 use super::*;
 use crate::{
     proxy::{self, Listening, ProxyThread},
-    traffic::{ExchangeState, Extent, Traffic},
+    traffic::{ExchangeState, Extent, MessageKind, StreamMessage, Traffic},
 };
 
 const LOOPBACK: &str = "127.0.0.1:0";
@@ -65,6 +65,24 @@ impl App {
 
     async fn detail(&self) -> Option<UiExchangeDetail> {
         self.source.detail(self.traffic.selected().unwrap()).await
+    }
+
+    /// Espera a que el stream seleccionado tenga `count` mensajes a partir de la posición `from`.
+    async fn messages(&self, from: u64, count: usize) -> Vec<StreamMessage> {
+        let row = self.traffic.selected().unwrap();
+        let waiting = async {
+            loop {
+                if let Some(found) = self.source.stream_messages(row, from).await
+                    && found.messages.len() >= count
+                {
+                    return found.messages;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        };
+        timeout(LIMIT, waiting)
+            .await
+            .expect("no llegaron los mensajes")
     }
 
     fn paths(&self) -> Vec<&str> {
@@ -128,10 +146,38 @@ async fn origin(response: Vec<u8>) -> (SocketAddr, JoinHandle<()>) {
 }
 
 async fn read_request(stream: &mut TcpStream) {
-    let mut request = Vec::new();
-    while !request.ends_with(b"\r\n\r\nhola") {
-        request.push(stream.read_u8().await.unwrap());
+    read_until(stream, b"\r\n\r\nhola").await;
+}
+
+async fn read_until(stream: &mut TcpStream, end: &[u8]) {
+    let mut read = Vec::new();
+    while !read.ends_with(end) {
+        read.push(stream.read_u8().await.unwrap());
     }
+}
+
+/// Abre un WebSocket a través del proxy y devuelve su URL y sus dos extremos, el del cliente y el
+/// del origen. Los frames los escribe cada test.
+async fn websocket(app: &App) -> (String, TcpStream, TcpStream) {
+    let listener = TcpListener::bind(LOOPBACK).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let mut client = TcpStream::connect(app.address).await.unwrap();
+    let request = format!(
+        "GET http://{address}/chat HTTP/1.1\r\nHost: {address}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    );
+    client.write_all(request.as_bytes()).await.unwrap();
+    let (mut origin, _) = listener.accept().await.unwrap();
+    read_until(&mut origin, b"\r\n\r\n").await;
+    origin
+        .write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n")
+        .await
+        .unwrap();
+    read_until(&mut client, b"\r\n\r\n").await;
+    (format!("ws://{address}/chat"), client, origin)
+}
+
+fn responded(traffic: &Traffic) -> bool {
+    traffic.row(0).is_some_and(|row| row.status.is_some())
 }
 
 fn response(status: &str, body: &[u8]) -> Vec<u8> {
@@ -360,6 +406,127 @@ async fn resuming_reads_captures_even_if_the_events_were_already_drained() {
     assert_eq!(app.paths(), ["/nueva"]);
 }
 
+#[tokio::test]
+async fn websocket_messages_are_shown_while_it_is_open() {
+    let mut app = App::start("websocket", 10).await;
+    let (url, mut client, mut origin) = websocket(&app).await;
+    app.poll_until(responded).await;
+    let row = app.traffic.row(0).unwrap().clone();
+    assert!(row.in_progress());
+    assert_eq!((row.protocol(), row.status), ("WS", Some(101)));
+    assert_eq!(row.url(), url);
+    app.traffic.select(row.id);
+
+    client.write_all(b"\x81\x84\0\0\0\0hola").await.unwrap();
+    let sent = app.messages(0, 1).await;
+    assert_eq!(
+        (sent[0].direction, &sent[0].kind),
+        (Direction::Sent, &MessageKind::Text)
+    );
+    assert_eq!(&*sent[0].data, b"hola");
+    origin.write_all(b"\x82\x03\x01\x02\x03").await.unwrap();
+    // Solo se piden los que faltan.
+    let received = app.messages(1, 1).await;
+    assert_eq!(
+        (received[0].index, received[0].direction, &received[0].kind),
+        (1, Direction::Received, &MessageKind::Binary)
+    );
+
+    app.poll_until(|traffic| traffic.row(0).is_some_and(|row| row.bytes == 3))
+        .await;
+    // Sin mensajes nuevos no hay nada que volver a dibujar.
+    assert!(app.source.poll().is_empty());
+
+    origin.write_all(b"\x88\x02\x03\xe8").await.unwrap();
+    client.write_all(b"\x88\x82\0\0\0\0\x03\xe8").await.unwrap();
+    app.poll_until(finished).await;
+    assert_eq!(app.traffic.row(0).unwrap().state, ExchangeState::Completed);
+    let closing = app.messages(2, 2).await;
+    assert!(
+        closing
+            .iter()
+            .all(|message| message.kind == MessageKind::Close(Some(1000)))
+    );
+}
+
+#[tokio::test]
+async fn events_are_shown_while_the_response_is_open() {
+    const FIRST: &str = "event: saludo\nid: 1\ndata: hola\n\n";
+    const SECOND: &str = "data: adios\n\n";
+    let mut app = App::start("sse", 10).await;
+    let listener = TcpListener::bind(LOOPBACK).await.unwrap();
+    let mut client = send(app.address, listener.local_addr().unwrap(), "/eventos").await;
+    let (mut origin, _) = listener.accept().await.unwrap();
+    read_request(&mut origin).await;
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n";
+    origin
+        .write_all(format!("{head}{FIRST}").as_bytes())
+        .await
+        .unwrap();
+    app.poll_until(responded).await;
+    let row = app.traffic.row(0).unwrap().clone();
+    assert!(row.in_progress());
+    assert_eq!((row.protocol(), row.scheme.as_str()), ("SSE", "http"));
+    app.traffic.select(row.id);
+    let headers = app.detail().await.unwrap().response.headers;
+    assert!(headers.contains("content-type: text/event-stream"));
+    let events = app.messages(0, 1).await;
+    assert_eq!(
+        events[0].kind,
+        MessageKind::Event {
+            name: Some("saludo".into()),
+            id: Some("1".into())
+        }
+    );
+
+    origin.write_all(SECOND.as_bytes()).await.unwrap();
+    assert_eq!(&*app.messages(1, 1).await[0].data, b"adios");
+    let size = FIRST.len() + SECOND.len();
+    app.poll_until(|traffic| traffic.row(0).is_some_and(|row| row.bytes == size))
+        .await;
+    assert!(app.traffic.row(0).unwrap().in_progress());
+
+    drop(origin);
+    client.read_to_end(&mut Vec::new()).await.unwrap();
+    app.poll_until(finished).await;
+    let body = app.detail().await.unwrap().response.body;
+    assert_eq!(body.text, format!("{FIRST}{SECOND}"));
+}
+
+/// Un stream puede seguir abierto horas después de limpiar: no debe volver a la lista.
+#[tokio::test]
+async fn clearing_forgets_streams_that_are_still_open() {
+    let mut app = App::start("clear-stream", 10).await;
+    let (_, mut client, mut origin) = websocket(&app).await;
+    app.poll_until(responded).await;
+    let row = app.traffic.row(0).unwrap().clone();
+    app.source.clear();
+    app.traffic.clear();
+
+    client.write_all(b"\x81\x84\0\0\0\0hola").await.unwrap();
+    // Cuando el origen lo recibe, el proxy ya lo ha capturado.
+    read_until(&mut origin, b"\x81\x84").await;
+    app.poll();
+    assert_eq!(app.traffic.len(), 0);
+    assert!(app.source.stream_messages(&row, 0).await.is_none());
+}
+
+#[tokio::test]
+async fn stopping_does_not_wait_for_open_websockets() {
+    let app = App::start("stop-websocket", 10).await;
+    let (_, mut client, _origin) = websocket(&app).await;
+    let start = std::time::Instant::now();
+    app.thread.stop().await.unwrap();
+    assert!(start.elapsed() < gpui::SHUTDOWN_TIMEOUT);
+    let mut frame = [0; 4];
+    timeout(LIMIT, client.read_exact(&mut frame))
+        .await
+        .expect("la conexión sigue abierta")
+        .unwrap();
+    // El cliente recibe un cierre 1001: el servidor se va.
+    assert_eq!((frame[0], &frame[2..]), (0x88, &b"\x03\xe9"[..]));
+}
+
 fn summary(scheme: proxy_core::Scheme) -> ExchangeSummary {
     ExchangeSummary {
         id: ExchangeId(17),
@@ -369,6 +536,7 @@ fn summary(scheme: proxy_core::Scheme) -> ExchangeSummary {
         host: "example.com".into(),
         path: "/orders".into(),
         protocol: proxy_core::Protocol::Http11,
+        stream: None,
         status: None,
         duration_ms: None,
         request_size: 0,

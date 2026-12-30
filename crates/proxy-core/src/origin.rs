@@ -7,7 +7,7 @@ use std::{
     error::Error,
     io,
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
     task::{Context, Poll, ready},
     time::Duration,
 };
@@ -35,6 +35,8 @@ pub(crate) struct OriginConnector {
     tls: Option<TlsConnector>,
     connect_timeout: Duration,
     write_timeout: Duration,
+    /// Conexión ya abierta que se usa la próxima vez, en lugar de abrir otra.
+    open: Arc<Mutex<Option<TcpStream>>>,
 }
 
 impl OriginConnector {
@@ -52,12 +54,30 @@ impl OriginConnector {
             tls: tls.map(TlsConnector::from),
             connect_timeout,
             write_timeout,
+            open: Arc::default(),
+        }
+    }
+
+    /// Un conector aparte que empieza por usar `stream`. Quien lo reciba solo puede hablar con ese
+    /// origen.
+    pub(crate) fn starting_with(&self, stream: TcpStream) -> Self {
+        Self {
+            open: Arc::new(Mutex::new(Some(stream))),
+            ..self.clone()
         }
     }
 
     /// Conexión TCP sin más, para los túneles que no se interceptan.
     pub(crate) async fn dial(&self, uri: Uri) -> Result<TcpStream, BoxError> {
-        Ok(self.http.clone().call(uri).await?.into_inner())
+        let open = self
+            .open
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        match open {
+            Some(stream) => Ok(stream),
+            None => Ok(self.http.clone().call(uri).await?.into_inner()),
+        }
     }
 
     async fn connect(self, uri: Uri) -> Result<TokioIo<Box<dyn OriginStream>>, BoxError> {

@@ -4,12 +4,17 @@ use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet, VecDeque},
     pin::Pin,
+    time::SystemTime,
 };
 
-pub use proxy_core::ExchangeState;
+pub use proxy_core::{
+    Direction, ExchangeState, MessageKind, StreamKind, StreamMessage, StreamMessages,
+};
 
 /// `None` si el intercambio ya no se conserva.
 pub type DetailFuture = Pin<Box<dyn Future<Output = Option<UiExchangeDetail>> + Send>>;
+/// `None` si el intercambio ya no se conserva.
+pub type MessagesFuture = Pin<Box<dyn Future<Output = Option<StreamMessages>> + Send>>;
 
 #[derive(Default, Clone, PartialEq, Eq)]
 pub enum Scope {
@@ -27,6 +32,8 @@ pub trait TrafficSource {
     fn poll(&mut self) -> Vec<UiExchangeSummary>;
     /// Se ejecuta fuera del hilo de UI.
     fn detail(&self, row: &UiExchangeSummary) -> DetailFuture;
+    /// Mensajes de un stream a partir de la posición `from`. Se ejecuta fuera del hilo de UI.
+    fn stream_messages(&self, row: &UiExchangeSummary, from: u64) -> MessagesFuture;
     /// Vuelve a entregar los intercambios conservados en el próximo poll.
     fn resync(&mut self) {}
     /// Descarta lo capturado hasta ahora.
@@ -36,17 +43,21 @@ pub trait TrafficSource {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UiExchangeSummary {
     pub id: u64,
+    pub started_at: SystemTime,
+    /// El de la URL: `ws` o `wss` en un WebSocket.
     pub scheme: String,
     /// Falta cuando no se sabe qué programa hizo la petición.
     pub app: Option<String>,
-    pub stream: Option<&'static str>,
+    /// Falta si no es un stream y mientras no hay respuesta.
+    pub stream: Option<StreamKind>,
     pub method: String,
     /// Autoridad de la URL, incluido el puerto cuando sea explícito.
     pub host: String,
     pub path: String,
     /// Falta mientras no hay respuesta, y también si falló antes de haberla.
     pub status: Option<u16>,
-    /// Tamaño de la respuesta. Es 0 mientras está en curso.
+    /// Tamaño de la respuesta. Mientras está en curso es 0, salvo en los streams, donde crece con
+    /// cada mensaje recibido.
     pub bytes: usize,
     /// Falta mientras está en curso.
     pub millis: Option<u64>,
@@ -74,10 +85,12 @@ impl UiExchangeSummary {
     }
 
     pub fn protocol(&self) -> &'static str {
-        self.stream.unwrap_or(match self.scheme.as_str() {
-            "https" => "HTTPS",
-            _ => "HTTP",
-        })
+        match (self.stream, self.scheme.as_str()) {
+            (Some(StreamKind::WebSocket), _) => "WS",
+            (Some(StreamKind::ServerSentEvents), _) => "SSE",
+            (None, "https") => "HTTPS",
+            (None, _) => "HTTP",
+        }
     }
 
     pub fn webhook(&self) -> Option<&str> {
@@ -187,7 +200,7 @@ impl UiBody {
 }
 
 /// `None` si no es texto. Otras codificaciones, como Latin-1, se muestran con `�`.
-fn decode(bytes: &[u8], cut: bool) -> Option<String> {
+pub(crate) fn decode(bytes: &[u8], cut: bool) -> Option<String> {
     let binary = |byte: &u8| byte.is_ascii_control() && !matches!(byte, b'\t' | b'\n' | b'\r');
     if bytes.iter().any(binary) {
         return None;
@@ -416,7 +429,10 @@ impl Traffic {
     pub fn comparison(&self) -> Option<&UiExchangeSummary> {
         let i = self.index(self.selected?)?;
         let row = self.rows.get(i)?;
-        if row.state != ExchangeState::Completed {
+        // De un stream interesan sus mensajes, y no el cuerpo entero.
+        let comparable =
+            |row: &UiExchangeSummary| row.state == ExchangeState::Completed && row.stream.is_none();
+        if !comparable(row) {
             return None;
         }
         self.rows
@@ -424,7 +440,7 @@ impl Traffic {
             .take(64)
             .chain(self.rows.range(..i).rev().take(64))
             .find(|other| {
-                other.state == ExchangeState::Completed
+                comparable(other)
                     && other.status != row.status
                     && other.method == row.method
                     && other.path == row.path

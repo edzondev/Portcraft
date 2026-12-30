@@ -7,6 +7,8 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+# Los traits con los que se lee y se escribe en un WebSocket; tokio-tungstenite ya lo trae.
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
@@ -16,6 +18,7 @@ rustls.workspace = true
 rustls-native-certs.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
+tokio-tungstenite.workspace = true
 # Solo el trait que hyper-util exige a un conector propio; hyper-util ya lo trae.
 tower-service = "0.3"
 webpki-roots.workspace = true
@@ -23,6 +26,10 @@ windows-sys.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+# `test-util` para el reloj: los plazos se prueban sin esperar.
+tokio = { workspace = true, features = ["test-util"] }
+# Los tests abren WebSocket con un cliente y un servidor de verdad.
+tokio-tungstenite = { workspace = true, features = ["handshake"] }
 # Para mirar si la clave de la CA sigue en memoria después de liberarla.
 windows-sys = { workspace = true, features = ["Win32_System_Diagnostics_Debug", "Win32_System_Threading"] }
 

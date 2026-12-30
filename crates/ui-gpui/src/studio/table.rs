@@ -3,7 +3,9 @@ use crate::traffic::UiExchangeSummary;
 use gpui::uniform_list;
 use gpui_component::scroll::Scrollbar;
 
-pub(super) const ROW_HEIGHT: gpui::Pixels = px(27.);
+/// Múltiplo de 4 para que sean píxeles enteros con las escalas de Windows, que van de 25 en 25 %.
+/// GPUI redondea cada fila, y al compensar miles de filas expulsadas la diferencia movería la lista.
+pub(super) const ROW_HEIGHT: Pixels = px(28.);
 
 pub(super) fn size_label(bytes: usize) -> String {
     match bytes {
@@ -25,7 +27,7 @@ fn columns() -> Div {
         .overflow_hidden()
 }
 
-fn cell(width: f32) -> Div {
+pub(super) fn cell(width: f32) -> Div {
     div().w(px(width)).flex_shrink_0().truncate()
 }
 
@@ -79,7 +81,7 @@ impl Studio {
             .border_b_1()
             .border_color(rgb(0x202125))
             .when(selected, |s| {
-                s.bg(rgb(0x23314b)).text_color(rgb(TEXT)).child(
+                s.bg(rgb(SELECTED)).text_color(rgb(TEXT)).child(
                     div()
                         .absolute()
                         .left_0()
@@ -127,11 +129,14 @@ impl Studio {
                     }),
             )
             .child(cell(80.).text_right().child(row.time_label()))
-            .child(cell(85.).text_right().child(if row.in_progress() {
-                "—".to_owned()
-            } else {
-                size_label(row.bytes)
-            }))
+            .child(cell(85.).text_right().child(
+                // El tamaño de un stream crece mientras está abierto.
+                if row.in_progress() && row.stream.is_none() {
+                    "—".to_owned()
+                } else {
+                    size_label(row.bytes)
+                },
+            ))
             .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, _, cx| {
                 this.viewport.update(cx, |view, cx| {
                     if view.glide.wheel(
@@ -311,11 +316,8 @@ impl Viewport {
     }
 
     /// Desplaza la lista y la animación en curso.
-    pub fn shift(&mut self, by: gpui::Pixels) {
-        let handle = &self.scroll.0.borrow().base_handle;
-        let mut offset = handle.offset();
-        offset.y = (offset.y + by).min(px(0.));
-        handle.set_offset(offset);
+    pub fn shift(&mut self, by: Pixels) {
+        shift(&self.scroll, by);
         self.glide.shift(f32::from(by));
     }
 

@@ -8,9 +8,10 @@ use motion::{Glide, Tween};
 mod table;
 
 use gpui::{
-    AppContext, Context, Div, Entity, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
-    ParentElement, Render, ScrollStrategy, Stateful, StatefulInteractiveElement, Styled, Task,
-    UniformListScrollHandle, Window, WindowControlArea, div, prelude::FluentBuilder, px, rgb,
+    App, AppContext, Context, Div, Entity, FocusHandle, InteractiveElement, IntoElement,
+    KeyDownEvent, ParentElement, Pixels, Render, ScrollStrategy, Stateful,
+    StatefulInteractiveElement, Styled, Task, UniformListScrollHandle, Window, WindowControlArea,
+    div, prelude::FluentBuilder, px, rgb,
 };
 use gpui_component::{
     input::{Input, InputEvent, InputState},
@@ -25,7 +26,7 @@ use crate::{
     proxy::{self, Startup},
     traffic::{BODY_LIMIT, ExchangeState, Traffic, TrafficSource, UiExchangeSummary},
 };
-use inspector::{Inspector, Tab};
+use inspector::{Inspector, Messages, Tab, Tabs};
 
 /// Agrupa los cambios del tráfico: como mucho se redibuja una vez por intervalo.
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -33,6 +34,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const BASE: u32 = 0x101114;
 const PANEL: u32 = 0x16171a;
 const RAISED: u32 = 0x222429;
+const SELECTED: u32 = 0x23314b;
 const BORDER: u32 = 0x2b2d34;
 const TEXT: u32 = 0xeaecef;
 const MUTED: u32 = 0xa9adb6;
@@ -91,6 +93,23 @@ fn tool(id: &'static str, icon: &'static str, hint: &'static str) -> Stateful<Di
         .hover(|s| s.bg(rgb(RAISED)).text_color(rgb(TEXT)))
         .tooltip(move |window, cx| Tooltip::new(hint).build(window, cx))
         .child(glyph(icon))
+}
+
+/// Si una lista está desplazada hasta el final.
+///
+/// `is_scrolled_to_end` no sirve: GPUI redondea el máximo y no la posición, así que con una escala
+/// fraccionaria puede dar false estando al final.
+fn at_end(scroll: &UniformListScrollHandle) -> bool {
+    let handle = &scroll.0.borrow().base_handle;
+    handle.max_offset().y + handle.offset().y < table::ROW_HEIGHT
+}
+
+/// Mantiene a la vista las mismas filas cuando desaparece por arriba una altura de `by`.
+fn shift(scroll: &UniformListScrollHandle, by: Pixels) {
+    let handle = &scroll.0.borrow().base_handle;
+    let mut offset = handle.offset();
+    offset.y = (offset.y + by).min(px(0.));
+    handle.set_offset(offset);
 }
 
 /// De dónde sale el tráfico.
@@ -155,7 +174,10 @@ pub struct Studio {
     quick: Entity<InputState>,
     panel: Panel,
     /// Pestañas abiertas en el último detalle, para mantenerlas en el siguiente.
-    tabs: [Tab; 2],
+    tabs: Tabs,
+    /// Los de la fila seleccionada, si es un stream. No están en el detalle porque este se vuelve a
+    /// crear cuando el stream termina.
+    messages: Option<Entity<Messages>>,
     /// Al sustituirla se cancela la carga anterior.
     loading: Task<()>,
 }
@@ -228,7 +250,8 @@ impl Studio {
             viewport,
             quick,
             panel: Panel::Loading,
-            tabs: [Tab::Overview, Tab::Diff],
+            tabs: [Tab::Overview, Tab::Diff, Tab::Messages],
+            messages: None,
             loading: Task::ready(()),
         };
         if simulated {
@@ -279,30 +302,49 @@ impl Studio {
             return;
         };
         let rows = source.poll();
-        if rows.is_empty() {
-            return;
+        if !rows.is_empty() {
+            self.ingest(rows, window, cx);
         }
-        // is_scrolled_to_end no sirve: GPUI redondea el máximo y no la posición, así que con una
-        // escala fraccionaria puede dar false estando al final.
-        let follow = {
-            let handle = &self.scroll.0.borrow().base_handle;
-            handle.max_offset().y + handle.offset().y < table::ROW_HEIGHT
+        self.refresh_messages(cx);
+    }
+
+    fn ingest(
+        &mut self,
+        rows: Vec<UiExchangeSummary>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let follow = at_end(&self.scroll);
+        // No incluye el tamaño, que en un stream cambia con cada mensaje: volver a cargar el detalle
+        // cada vez no dejaría usarlo.
+        let shown = |traffic: &Traffic| {
+            let row = traffic.selected()?;
+            Some((row.id, row.status, row.state.clone()))
         };
-        let selected = self.traffic.selected().cloned();
+        let before = shown(&self.traffic);
         let evicted = self.traffic.ingest(rows);
         self.viewport.update(cx, |view, cx| {
             if follow && !view.moving() {
                 self.scroll.scroll_to_bottom();
             } else if evicted > 0 {
-                // Mantiene a la vista las mismas filas aunque desaparezcan las de arriba.
                 view.shift(table::ROW_HEIGHT * evicted as f32);
             }
             cx.notify();
         });
-        if self.traffic.selected() != selected.as_ref() {
+        if shown(&self.traffic) != before {
             self.load_detail(window, cx);
         }
         cx.notify();
+    }
+
+    /// Pide los mensajes que le falten al stream seleccionado.
+    fn refresh_messages(&self, cx: &mut Context<Self>) {
+        let (Some(messages), Some(row), Feed::Live { source, .. }) =
+            (&self.messages, self.traffic.selected(), &self.feed)
+        else {
+            return;
+        };
+        messages.update(cx, |view, cx| view.refresh(source.as_ref(), row, cx));
     }
 
     fn filtered(&mut self, cx: &mut Context<Self>) {
@@ -345,6 +387,10 @@ impl Studio {
             return;
         };
         let row = row.clone();
+        self.messages = row.stream.map(|_| match self.messages.take() {
+            Some(messages) if messages.read(cx).id == row.id => messages,
+            _ => cx.new(|_| Messages::new(&row)),
+        });
         let detail = source.detail(&row);
         let pair = self
             .traffic
@@ -366,14 +412,13 @@ impl Studio {
                 // Guarda las pestañas antes de crear el detalle que las hereda.
                 this.set_panel(Panel::Gone, cx);
                 if let Some((detail, pair)) = detail {
-                    let (tabs, split) = (this.tabs, this.split.clone());
-                    this.panel = Panel::Ready(
-                        cx.new(|cx| Inspector::new(row, detail, pair, tabs, split, window, cx)),
-                    );
+                    let view = cx.new(|cx| Inspector::new(this, row, detail, pair, window, cx));
+                    this.panel = Panel::Ready(view);
                 }
                 cx.notify();
             });
         });
+        self.refresh_messages(cx);
     }
 
     #[cfg(windows)]

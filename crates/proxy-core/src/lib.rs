@@ -1,8 +1,12 @@
 //! Motor proxy de Portcraft.
 //!
-//! Reenvía HTTP y HTTPS y guarda una copia de cada intercambio en un [`CaptureStore`]. Para ver el
-//! contenido de HTTPS necesita una [`CertificateAuthority`] en la que confíe el cliente; sin ella,
-//! los túneles `CONNECT` pasan cifrados y no se capturan. Todavía no admite WebSocket.
+//! Reenvía HTTP, HTTPS y WebSocket y guarda una copia de cada intercambio en un [`CaptureStore`].
+//! Para ver el contenido de `https://` y `wss://` necesita una [`CertificateAuthority`] en la que
+//! confíe el cliente; sin ella pasan cifrados y no se capturan.
+//!
+//! De los WebSocket y de las respuestas SSE se captura cada mensaje según llega. Los mensajes de un
+//! WebSocket no van comprimidos aunque los dos extremos sepan hacerlo, y uno de más de 64 MB cierra
+//! la conexión.
 
 // Un panic provocado por datos de red corta la conexión sin un error que mostrar al usuario.
 #![cfg_attr(
@@ -24,6 +28,7 @@ mod forward;
 mod origin;
 mod tls;
 mod trust;
+mod websocket;
 
 use std::{
     convert::Infallible,
@@ -39,12 +44,14 @@ use std::{
 use hyper::{
     Request, Response,
     body::{Bytes, Incoming},
+    http::uri::Authority,
     server::conn::{http1, http2},
     service::{Service, service_fn},
 };
 use hyper_util::rt::{TokioExecutor, TokioIo};
+use rustls::ServerConfig;
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy_bidirectional, join},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy_bidirectional, join, split},
     net::{TcpListener, TcpStream},
     select,
     sync::{OwnedSemaphorePermit, Semaphore, watch},
@@ -55,10 +62,11 @@ use tokio_rustls::TlsAcceptor;
 
 pub use ca::CertificateAuthority;
 pub use capture::{
-    BodyPolicy, CaptureConfig, CaptureEvent, CaptureStore, CapturedBody, ExchangeDetail,
-    ExchangeId, ExchangeState, ExchangeSummary, Header, Protocol, REDACTED, Scheme,
+    BodyPolicy, CaptureConfig, CaptureEvent, CaptureStore, CapturedBody, Direction, ExchangeDetail,
+    ExchangeId, ExchangeState, ExchangeSummary, Header, MessageKind, Protocol, REDACTED, Scheme,
+    StreamKind, StreamMessage, StreamMessages,
 };
-use forward::{Forwarder, ResponseBody, Tunnel};
+use forward::{Forwarder, ResponseBody, Target, Tunnel};
 pub use tls::HttpsConfig;
 pub use trust::{install_ca, is_ca_installed, uninstall_ca};
 
@@ -71,6 +79,8 @@ const ACCEPT_RETRY: Duration = Duration::from_millis(50);
 /// Peticiones a la vez en una conexión HTTP/2. Cada una puede abrir su propia conexión con el
 /// origen. Es explícito porque el límite por defecto de hyper puede cambiar entre versiones.
 const MAX_HTTP2_STREAMS: u32 = 128;
+/// Primer byte de lo que envía un cliente TLS: el tipo de registro del handshake.
+const TLS_HANDSHAKE: u8 = 0x16;
 
 /// Límites del proxy y tratamiento de HTTPS.
 #[derive(Clone, Debug)]
@@ -86,7 +96,8 @@ pub struct ProxyConfig {
     /// también corta la conexión si el origen ya respondió y deja de leer una subida pendiente.
     pub response_timeout: Duration,
     /// Cómo se intercepta HTTPS. Con `None`, el valor por defecto, los túneles `CONNECT` pasan
-    /// cifrados: interceptar sin que el cliente confíe en la CA solo rompería sus conexiones.
+    /// cifrados: interceptar sin que el cliente confíe en la CA solo rompería sus conexiones. Lo
+    /// único que se lee entonces de un túnel es un WebSocket sin cifrar (`ws://`).
     pub https: Option<HttpsConfig>,
 }
 
@@ -174,7 +185,8 @@ impl Proxy {
     /// Deja de aceptar conexiones, cierra las inactivas y libera el puerto antes de volver.
     ///
     /// Las respuestas en curso tienen 2 segundos para terminar; después se cortan. Los túneles sin
-    /// interceptar se cortan en el acto, porque no se puede saber si tienen algo en curso.
+    /// interceptar se cortan en el acto, porque no se puede saber si tienen algo en curso, y los
+    /// WebSocket también, después de avisar a los dos lados con un cierre 1001.
     pub async fn shutdown(self) -> io::Result<()> {
         drop(self.stop);
         self.accept_loop.await.map_err(io::Error::other)
@@ -250,36 +262,173 @@ async fn serve(
     let Some(tunnel) = tunnel.into_inner() else {
         return close(stream, &mut stopping).await;
     };
-    // hyper pudo leer, junto con el `CONNECT`, el principio de lo que va por el túnel.
-    let (read, write) = stream.into_split();
-    let mut client = join(io::Cursor::new(early).chain(read), write);
-    let (target, tls) = match tunnel {
-        Tunnel::Intercept(target, tls) => (target, tls),
-        Tunnel::Bypass(mut origin) => {
-            select! {
-                // Si un lado corta la conexión, el otro se entera al cerrarse la suya.
-                _ = copy_bidirectional(&mut client, &mut origin) => {}
-                _ = stopping.changed() => {}
-            }
-            return;
+    // hyper pudo leer, junto con la última petición, el principio de lo que viene detrás.
+    let client = unread(stream, early);
+    match tunnel {
+        Tunnel::Intercept(authority, tls) => {
+            intercept(
+                client,
+                authority,
+                tls,
+                &forwarder,
+                handshake_timeout,
+                &mut stopping,
+            )
+            .await;
         }
-    };
+        Tunnel::Detect(authority, origin) => {
+            detect(client, authority, origin, &forwarder, &mut stopping).await;
+        }
+        Tunnel::Bypass(origin) => copy(client, origin, &mut stopping).await,
+        Tunnel::WebSocket(websocket) => websocket.relay(client, &mut stopping).await,
+    }
+}
 
+/// Atiende un túnel cuyo contenido se puede descifrar.
+async fn intercept<C>(
+    mut client: C,
+    authority: Authority,
+    tls: Arc<ServerConfig>,
+    forwarder: &Forwarder,
+    handshake_timeout: Duration,
+    stopping: &mut watch::Receiver<()>,
+) where
+    C: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut early = Vec::new();
+    let started = select! {
+        read = timeout(handshake_timeout, client.read_buf(&mut early)) => matches!(read, Ok(Ok(1..))),
+        _ = stopping.changed() => return,
+    };
+    if !started {
+        return;
+    }
+    let encrypted = early.first() == Some(&TLS_HANDSHAKE);
+    let client = unread(client, early.into());
+    if !encrypted {
+        let target = Target {
+            scheme: Scheme::Http,
+            authority,
+        };
+        return serve_tunneled(client, forwarder, &target, stopping).await;
+    }
     let accepted = select! {
         accepted = timeout(handshake_timeout, TlsAcceptor::from(tls).accept(client)) => accepted,
         _ = stopping.changed() => return,
     };
-    // El cliente no confía en la CA, no habla TLS o no llegó a empezar: no hay a quién avisar.
+    // El cliente no confía en la CA o no llegó a terminar: no hay a quién avisar.
     let Ok(Ok(stream)) = accepted else { return };
-    let http2 = stream.get_ref().1.alpn_protocol() == Some(b"h2");
+    let target = Target {
+        scheme: Scheme::Https,
+        authority,
+    };
+    if stream.get_ref().1.alpn_protocol() != Some(b"h2") {
+        return serve_tunneled(stream, forwarder, &target, stopping).await;
+    }
+    let (forwarder, target) = (forwarder.clone(), Arc::new(target));
     let service = service_fn(move |request| {
         let (forwarder, target) = (forwarder.clone(), Arc::clone(&target));
-        Box::pin(async move { forwarder.forward_tunneled(request, &target).await })
+        async move {
+            // Los navegadores abren los WebSocket en una conexión HTTP/1.1 aparte, porque el proxy
+            // no anuncia que los admita en HTTP/2 (RFC 8441).
+            let websocket = OnceLock::new();
+            forwarder
+                .forward_tunneled(request, &target, &websocket)
+                .await
+        }
     });
-    if http2 {
-        serve_http2(stream, service, &mut stopping).await;
-    } else if let Some((stream, _)) = serve_http1(stream, service, &mut stopping).await {
-        close(stream, &mut stopping).await;
+    serve_http2(stream, service, stopping).await;
+}
+
+/// Atiende un túnel que no se puede descifrar: solo se captura si es un WebSocket sin cifrar.
+async fn detect<C>(
+    mut client: C,
+    authority: Authority,
+    origin: TcpStream,
+    forwarder: &Forwarder,
+    stopping: &mut watch::Receiver<()>,
+) where
+    C: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut early = Vec::new();
+    let websocket = select! {
+        websocket = starts_websocket(&mut client, &mut early, &origin) => websocket,
+        _ = stopping.changed() => return,
+    };
+    let client = unread(client, early.into());
+    if !websocket {
+        return copy(client, origin, stopping).await;
+    }
+    let forwarder = forwarder.starting_with(origin);
+    let target = Target {
+        scheme: Scheme::Http,
+        authority,
+    };
+    serve_tunneled(client, &forwarder, &target, stopping).await;
+}
+
+/// Pone delante de `stream` los bytes que ya se leyeron de él.
+fn unread<I>(stream: I, early: Bytes) -> impl AsyncRead + AsyncWrite + Unpin
+where
+    I: AsyncRead + AsyncWrite,
+{
+    let (read, write) = split(stream);
+    join(io::Cursor::new(early).chain(read), write)
+}
+
+/// Copia los bytes de un túnel que no se intercepta.
+async fn copy<C>(mut client: C, mut origin: TcpStream, stopping: &mut watch::Receiver<()>)
+where
+    C: AsyncRead + AsyncWrite + Unpin,
+{
+    select! {
+        // Si un lado corta la conexión, el otro se entera al cerrarse la suya.
+        _ = copy_bidirectional(&mut client, &mut origin) => {}
+        _ = stopping.changed() => {}
+    }
+}
+
+/// Lee de un túnel en `early` hasta saber si el cliente abre un WebSocket sin cifrar.
+///
+/// No hace falta un plazo: con otros protocolos se sabe con los primeros bytes, y un cliente que no
+/// envía nada tampoco recibiría nada sin el proxy.
+async fn starts_websocket<C>(client: &mut C, early: &mut Vec<u8>, origin: &TcpStream) -> bool
+where
+    C: AsyncRead + Unpin,
+{
+    let mut first = [0];
+    loop {
+        select! {
+            read = client.read_buf(early) => if !matches!(read, Ok(1..)) {
+                return false;
+            },
+            // En HTTP el servidor no habla primero. También se despierta si cierra la conexión.
+            _ = origin.peek(&mut first) => return false,
+        }
+        if let Some(websocket) = websocket::is_handshake(early) {
+            return websocket;
+        }
+    }
+}
+
+/// Atiende las peticiones HTTP/1 de un túnel y, si una abre un WebSocket, reenvía sus mensajes.
+async fn serve_tunneled<I>(
+    stream: I,
+    forwarder: &Forwarder,
+    target: &Target,
+    stopping: &mut watch::Receiver<()>,
+) where
+    I: AsyncRead + AsyncWrite + Unpin,
+{
+    let websocket = OnceLock::new();
+    let service =
+        service_fn(|request| Box::pin(forwarder.forward_tunneled(request, target, &websocket)));
+    let Some((stream, early)) = serve_http1(stream, service, stopping).await else {
+        return;
+    };
+    match websocket.into_inner() {
+        Some(websocket) => websocket.relay(unread(stream, early), stopping).await,
+        None => close(stream, stopping).await,
     }
 }
 
@@ -355,6 +504,8 @@ where
         }
     };
     select! {
+        // Aunque el proxy se esté cerrando, intenta al menos avisar de que la conexión termina.
+        biased;
         _ = timeout(CLOSE_GRACE, closing) => {}
         _ = stopping.changed() => {}
     }

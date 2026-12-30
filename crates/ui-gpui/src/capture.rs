@@ -2,13 +2,16 @@
 #[cfg(test)]
 mod tests;
 
-use std::mem;
+use std::{collections::BTreeMap, mem};
 
-use proxy_core::{CaptureEvent, CaptureStore, CapturedBody, ExchangeId, ExchangeSummary, Header};
+use proxy_core::{
+    CaptureEvent, CaptureStore, CapturedBody, ExchangeId, ExchangeSummary, Header, Scheme,
+};
 use tokio::sync::broadcast::{Receiver, error::TryRecvError};
 
 use crate::traffic::{
-    BODY_LIMIT, DetailFuture, TrafficSource, UiBody, UiExchangeDetail, UiExchangeSummary, UiMessage,
+    BODY_LIMIT, DetailFuture, MessagesFuture, StreamKind, TrafficSource, UiBody, UiExchangeDetail,
+    UiExchangeSummary, UiMessage,
 };
 
 /// Eventos que se procesan de una vez, para que una ráfaga no detenga el hilo de UI.
@@ -21,6 +24,9 @@ pub struct Capture {
     snapshot: Vec<UiExchangeSummary>,
     /// Los intercambios desde este id todavía no han llegado a la interfaz.
     next_id: u64,
+    /// Lo último que se entregó de los que siguen en curso, por id. El store no avisa de que ha
+    /// empezado una respuesta ni de cada mensaje de un stream.
+    open: BTreeMap<u64, UiExchangeSummary>,
 }
 
 impl Capture {
@@ -30,9 +36,32 @@ impl Capture {
             store,
             snapshot: Vec::new(),
             next_id: 0,
+            open: BTreeMap::new(),
         };
         capture.resync();
         capture
+    }
+
+    /// Añade a `rows` los intercambios en curso que han cambiado desde que se entregaron.
+    fn follow(&mut self, rows: &mut Vec<UiExchangeSummary>) {
+        for row in rows.iter() {
+            if row.in_progress() {
+                self.open.insert(row.id, row.clone());
+            } else {
+                self.open.remove(&row.id);
+            }
+        }
+        self.open.retain(|&id, delivered| {
+            let Some(summary) = self.store.get_summary(ExchangeId(id)) else {
+                return false;
+            };
+            let current = row(summary);
+            if current != *delivered {
+                rows.push(current.clone());
+                *delivered = current;
+            }
+            delivered.in_progress()
+        });
     }
 }
 
@@ -41,6 +70,7 @@ impl TrafficSource for Capture {
     /// entre los dos pasos llega repetido, pero no se pierde.
     fn resync(&mut self) {
         self.events = self.store.subscribe();
+        self.open.clear();
         self.snapshot = self.store.list_summaries().into_iter().map(row).collect();
         if let Some(last) = self.snapshot.last() {
             self.next_id = self.next_id.max(last.id.saturating_add(1));
@@ -68,6 +98,7 @@ impl TrafficSource for Capture {
                 Err(TryRecvError::Empty | TryRecvError::Closed) => break,
             }
         }
+        self.follow(&mut rows);
         rows
     }
 
@@ -83,6 +114,13 @@ impl TrafficSource for Capture {
         })
     }
 
+    fn stream_messages(&self, row: &UiExchangeSummary, from: u64) -> MessagesFuture {
+        let store = self.store.clone();
+        let id = ExchangeId(row.id);
+        // Copiar los mensajes de un stream con mucho tráfico puede llevar milisegundos.
+        Box::pin(async move { store.get_messages(id, from) })
+    }
+
     fn clear(&mut self) {
         self.store.clear();
         // Descarta también los eventos pendientes de lo que se acaba de borrar.
@@ -93,10 +131,15 @@ impl TrafficSource for Capture {
 fn row(summary: ExchangeSummary) -> UiExchangeSummary {
     UiExchangeSummary {
         id: summary.id.0,
-        scheme: summary.scheme.to_string(),
-        // El proxy no averigua qué programa hizo la petición ni distingue los streams.
+        started_at: summary.started_at,
+        scheme: match (summary.stream, summary.scheme) {
+            (Some(StreamKind::WebSocket), Scheme::Http) => "ws".to_owned(),
+            (Some(StreamKind::WebSocket), Scheme::Https) => "wss".to_owned(),
+            (_, scheme) => scheme.to_string(),
+        },
+        // El proxy no averigua qué programa hizo la petición.
         app: None,
-        stream: None,
+        stream: summary.stream,
         method: summary.method,
         host: summary.host,
         path: summary.path,

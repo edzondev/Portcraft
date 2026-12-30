@@ -21,6 +21,8 @@ rustls-native-certs = "0.8"
 rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+# Sin features: el handshake lo hace hyper y el TLS, `tokio-rustls` con `ring`.
+tokio-tungstenite = { version = "0.30", default-features = false }
 webpki-roots = "1"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
 zeroize = "1"

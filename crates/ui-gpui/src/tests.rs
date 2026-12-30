@@ -263,6 +263,32 @@ fn comparison_needs_two_finished_responses() {
 }
 
 #[test]
+fn a_stream_is_not_compared_with_another_response() {
+    let stream = UiExchangeSummary {
+        stream: Some(StreamKind::ServerSentEvents),
+        ..completed(1, 200)
+    };
+    let mut state = Traffic::new(ROWS);
+    state.ingest(vec![completed(0, 500), stream]);
+    for id in [0, 1] {
+        state.select(id);
+        assert!(state.comparison().is_none());
+    }
+}
+
+#[tokio::test]
+async fn fixture_streams_have_messages_from_any_position() {
+    let mut fixture = Fixture::default();
+    for row in fixture.take_batch(40) {
+        let all = fixture.stream_messages(&row, 0).await.unwrap().messages;
+        assert_eq!(all.is_empty(), row.stream.is_none());
+        let from = all.len() as u64 / 2;
+        let rest = fixture.stream_messages(&row, from).await.unwrap().messages;
+        assert_eq!(rest, all[all.len() / 2..]);
+    }
+}
+
+#[test]
 fn totals_follow_updates_and_evictions() {
     let hook = |id, bytes, state| UiExchangeSummary {
         path: "/hooks/github".into(),

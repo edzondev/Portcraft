@@ -1,9 +1,10 @@
 //! Tráfico sintético determinista. Los cuerpos solo se generan al abrir el detalle.
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::traffic::{
-    BODY_LIMIT, DetailFuture, ExchangeState, TrafficSource, UiBody, UiExchangeDetail,
-    UiExchangeSummary, UiMessage,
+    BODY_LIMIT, DetailFuture, Direction, ExchangeState, MessageKind, MessagesFuture, StreamKind,
+    StreamMessage, StreamMessages, TrafficSource, UiBody, UiExchangeDetail, UiExchangeSummary,
+    UiMessage,
 };
 
 /// Filas iniciales, y también las que conserva la interfaz.
@@ -71,6 +72,20 @@ fn order(paid: bool) -> String {
     )
 }
 
+/// Respuesta de un modelo, palabra a palabra.
+fn completion(id: u64) -> String {
+    let answer = "A webhook is an HTTP request that a service sends to your server when \
+        something happens, so you do not have to keep asking for changes.";
+    let mut body = String::new();
+    for word in answer.split_inclusive(' ') {
+        body.push_str(&format!(
+            "data: {{\"id\":\"chatcmpl-{id:06}\",\"choices\":[{{\"delta\":{{\"content\":\"{word}\"}}}}]}}\n\n"
+        ));
+    }
+    body.push_str("data: [DONE]\n\n");
+    body
+}
+
 impl TrafficSource for Fixture {
     /// Todas las filas iniciales de una vez y después una por segundo.
     fn poll(&mut self) -> Vec<UiExchangeSummary> {
@@ -97,10 +112,82 @@ impl TrafficSource for Fixture {
         })
     }
 
+    fn stream_messages(&self, row: &UiExchangeSummary, from: u64) -> MessagesFuture {
+        let row = row.clone();
+        Box::pin(async move {
+            let mut messages = Fixture::stream(&row);
+            messages.retain(|message| message.index >= from);
+            Some(StreamMessages {
+                dropped: 0,
+                messages,
+            })
+        })
+    }
+
     fn clear(&mut self) {}
 }
 
 impl Fixture {
+    /// Lo que un servidor de desarrollo habla con la página, o los eventos de una respuesta.
+    fn stream(row: &UiExchangeSummary) -> Vec<StreamMessage> {
+        use Direction::{Received, Sent};
+        let messages: Vec<(Direction, MessageKind, String)> = match row.stream {
+            Some(StreamKind::WebSocket) => (0..12)
+                .flat_map(|build| {
+                    let hash = (row.id + build) * 2_654_435_761 % 0xffff_ffff;
+                    let latency = 40 + hash % 300;
+                    let built = format!(r#"{{"action":"built","hash":"{hash:08x}","errors":[]}}"#);
+                    let report = format!(r#"{{"event":"hmr-latency","latency":{latency}}}"#);
+                    [
+                        (
+                            Received,
+                            MessageKind::Text,
+                            r#"{"action":"building"}"#.to_owned(),
+                        ),
+                        (Received, MessageKind::Text, built),
+                        (Sent, MessageKind::Text, report),
+                        (Received, MessageKind::Ping, String::new()),
+                        (Sent, MessageKind::Pong, String::new()),
+                    ]
+                })
+                .chain([
+                    (
+                        Received,
+                        MessageKind::Close(Some(1001)),
+                        "restarting".to_owned(),
+                    ),
+                    (Sent, MessageKind::Close(Some(1001)), String::new()),
+                ])
+                .collect(),
+            Some(StreamKind::ServerSentEvents) => completion(row.id)
+                .split("\n\n")
+                .filter_map(|event| event.strip_prefix("data: "))
+                .map(|data| {
+                    let kind = MessageKind::Event {
+                        name: None,
+                        id: None,
+                    };
+                    (Received, kind, data.to_owned())
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        // Repartidos en lo que duró el intercambio.
+        let millis = row.millis.unwrap_or_default();
+        let count = messages.len() as u64;
+        (0..)
+            .zip(messages)
+            .map(|(index, (direction, kind, data))| StreamMessage {
+                index,
+                at: row.started_at + Duration::from_millis(millis * index / count),
+                direction,
+                kind,
+                size: data.len() as u64,
+                data: data.into(),
+            })
+            .collect()
+    }
+
     pub fn take_batch(&mut self, limit: usize) -> Vec<UiExchangeSummary> {
         (0..limit)
             .map(|_| {
@@ -113,8 +200,15 @@ impl Fixture {
                     }
                     _ => path.to_owned(),
                 };
+                let stream = match path.as_str() {
+                    "/_next/webpack-hmr" => Some(StreamKind::WebSocket),
+                    "/v1/chat/completions" => Some(StreamKind::ServerSentEvents),
+                    _ => None,
+                };
                 let bytes = if matches!(status, 101 | 304) {
                     0
+                } else if stream.is_some() {
+                    completion(id).len()
                 } else if id.is_multiple_of(97) {
                     2_097_152
                 } else if path == "/v1/orders" {
@@ -124,13 +218,10 @@ impl Fixture {
                 };
                 UiExchangeSummary {
                     id,
+                    started_at: SystemTime::UNIX_EPOCH,
                     status: Some(status),
                     bytes,
-                    stream: match path.as_str() {
-                        "/_next/webpack-hmr" => Some("WS"),
-                        "/v1/chat/completions" => Some("SSE"),
-                        _ => None,
-                    },
+                    stream,
                     path,
                     app: Some(
                         match id % 11 {
@@ -140,7 +231,9 @@ impl Fixture {
                         }
                         .into(),
                     ),
-                    scheme: if host.starts_with("localhost:") {
+                    scheme: if stream == Some(StreamKind::WebSocket) {
+                        "ws"
+                    } else if host.starts_with("localhost:") {
                         "http"
                     } else {
                         "https"
@@ -198,7 +291,11 @@ impl Fixture {
             _ => "success",
         };
         let mut body = String::new();
-        if row.path == "/v1/orders" && row.bytes < 1024 {
+        let mut content_type = "application/json";
+        if row.stream == Some(StreamKind::ServerSentEvents) {
+            content_type = "text/event-stream";
+            body = completion(id);
+        } else if row.path == "/v1/orders" && row.bytes < 1024 {
             body = order(status == 201);
         } else if row.bytes > 0 {
             body = format!(
@@ -230,7 +327,7 @@ impl Fixture {
         }
         let response = (
             format!(
-                "content-type: application/json\ncontent-length: {}\nserver: studio-fixture\nx-request-id: req_{id:06}\nx-runtime: {} ms\nconnection: keep-alive",
+                "content-type: {content_type}\ncontent-length: {}\nserver: studio-fixture\nx-request-id: req_{id:06}\nx-runtime: {} ms\nconnection: keep-alive",
                 row.bytes, millis
             ),
             body,
