@@ -2,7 +2,23 @@
 
 Proxy local nativo de Windows para inspeccionar tráfico HTTP/HTTPS, WebSocket, SSE y webhooks. Escrito en Rust con GPUI.
 
-En desarrollo inicial: la aplicación arranca el proxy en `127.0.0.1:9090` y muestra el tráfico HTTP/1.1 en claro que pasa por él, con los mensajes de cada WebSocket y los eventos de cada stream SSE según llegan. El interruptor «System proxy» lo configura en Windows mientras la aplicación está abierta; también se puede indicar en un solo cliente, por ejemplo con `curl.exe -x http://127.0.0.1:9090`. Falta activar HTTPS en la aplicación: `proxy-core` ya intercepta `https://` y `wss://`, pero de momento ese tráfico pasa cifrado y no se muestra.
+En desarrollo inicial: la aplicación arranca el proxy en `127.0.0.1:9090` y muestra el tráfico que pasa por él, con los mensajes de cada WebSocket y los eventos de cada stream SSE según llegan. El interruptor «System proxy» lo configura en Windows mientras la aplicación está abierta; también se puede indicar en un solo cliente, por ejemplo con `curl.exe -x http://127.0.0.1:9090`.
+
+## Qué se captura
+
+Para leer HTTPS, el proxy se hace pasar por cada servidor con certificados firmados por una CA propia, y Windows tiene que confiar en ella:
+
+| Tráfico | Sin la CA | Con la CA |
+| --- | --- | --- |
+| `http://` y `ws://`, con sus streams SSE | Se captura | Se captura |
+| `https://` y `wss://`, con sus streams SSE | Pasa cifrado y no se muestra | Se captura |
+
+La aplicación empieza sin la CA y nunca la instala por su cuenta. «Enable HTTPS…», en la barra lateral, la crea y pide a Windows que la añada a las raíces de confianza de tu usuario. Windows muestra su propio aviso; si lo rechazas, todo lo demás sigue funcionando.
+
+- **Dónde está la clave.** Cada usuario tiene la suya en `%LOCALAPPDATA%\Portcraft\portcraft-ca.dat`, cifrada con DPAPI para que solo pueda abrirla tu usuario de Windows.
+- **Cómo quitarla.** «Remove certificate…» la retira de Windows, borra la clave y deja de capturar HTTPS. También puedes quitarla con `certmgr.msc`, donde aparece como «Portcraft Local CA»: Portcraft lo comprueba cada vez que se abre.
+- **Qué se interrumpe.** Al activarla o quitarla se cierran las conexiones que pasan por el proxy. Las terminales de Proxy Shell que ya estén abiertas hay que volver a abrirlas.
+- **Qué puede fallar con ella.** Rechazan la conexión los programas que no usan las raíces de Windows y los que solo aceptan un certificado concreto (*certificate pinning*). Proxy Shell prepara Node, Python y OpenSSL; `curl.exe` necesita `--ssl-no-revoke`. Los túneles con otros protocolos, como SSH, dejan de pasar. El proxy sigue verificando a cada servidor: si su certificado no es válido, responde 502.
 
 ## Requisitos
 

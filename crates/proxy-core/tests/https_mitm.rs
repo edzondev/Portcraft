@@ -38,7 +38,7 @@ use rustls::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
+    net::{TcpListener, TcpSocket, TcpStream},
     sync::{broadcast, mpsc},
     time::{sleep, timeout},
 };
@@ -419,10 +419,10 @@ async fn bypassed_host_is_not_intercepted() {
 /// Un host excluido se puede escribir como en una URL, con mayúsculas o con el punto final.
 #[tokio::test]
 async fn bypass_hosts_match_however_they_are_written() {
-    let closed = {
-        let listener = TcpListener::bind(LOOPBACK).await.unwrap();
-        listener.local_addr().unwrap().port()
-    };
+    // Atado y sin escuchar: si solo se cerrara, el puerto podría acabar en el origen de otro test.
+    let reserved = TcpSocket::new_v4().unwrap();
+    reserved.bind(LOOPBACK.parse().unwrap()).unwrap();
+    let closed = reserved.local_addr().unwrap().port();
     let (proxy, _) = start_with("bypass_spelling", None, |config| {
         config.connect_timeout = Duration::from_millis(200);
         config.https.as_mut().unwrap().bypass_hosts =
@@ -568,10 +568,10 @@ async fn client_can_choose_the_host_header() {
 
 #[tokio::test]
 async fn invalid_tunnels_get_an_error_response() {
-    let closed = {
-        let listener = TcpListener::bind(LOOPBACK).await.unwrap();
-        listener.local_addr().unwrap()
-    };
+    // Atado y sin escuchar: si solo se cerrara, el puerto podría acabar en el origen de otro test.
+    let reserved = TcpSocket::new_v4().unwrap();
+    reserved.bind(LOOPBACK.parse().unwrap()).unwrap();
+    let closed = reserved.local_addr().unwrap();
     let (proxy, _) = start_with("invalid_tunnels", None, |config| {
         config.https.as_mut().unwrap().bypass_hosts = vec!["127.0.0.1".to_owned()];
     })

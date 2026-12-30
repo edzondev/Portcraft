@@ -68,14 +68,32 @@ impl CertificateAuthority {
     ///
     /// El archivo se cifra con DPAPI: solo lo puede abrir el mismo usuario en el mismo equipo. Si
     /// está dañado devuelve un error en vez de crear otra CA, que no sería la que instaló el
-    /// usuario; para empezar de cero hay que borrarlo y volver a instalar el certificado.
+    /// usuario; para empezar de cero hay que llamar a [`Self::delete`] y volver a instalar el
+    /// certificado.
     ///
     /// Necesita un runtime de Tokio activo.
     pub async fn load_or_create(directory: impl Into<PathBuf>) -> io::Result<Self> {
         let directory = directory.into();
-        tokio::task::spawn_blocking(move || load_or_create(&directory))
-            .await
-            .map_err(io::Error::other)?
+        blocking(move || load_or_create(&directory)).await
+    }
+
+    /// Carga la CA guardada en `directory`, o `None` si no hay ninguna. No crea nada.
+    ///
+    /// Si el archivo está dañado o lo cifró otro usuario, el error es
+    /// [`InvalidData`](io::ErrorKind::InvalidData): reintentarlo no sirve de nada.
+    ///
+    /// Necesita un runtime de Tokio activo.
+    pub async fn load(directory: impl Into<PathBuf>) -> io::Result<Option<Self>> {
+        let path = directory.into().join(FILE_NAME);
+        blocking(move || if_exists(load(&path))).await
+    }
+
+    /// Borra la CA guardada en `directory`, si la hay. No cambia en qué confía Windows.
+    ///
+    /// Necesita un runtime de Tokio activo.
+    pub async fn delete(directory: impl Into<PathBuf>) -> io::Result<()> {
+        let path = directory.into().join(FILE_NAME);
+        blocking(move || if_exists(fs::remove_file(path)).map(|_| ())).await
     }
 
     /// Certificado público en DER.
@@ -173,11 +191,25 @@ fn set_validity(params: &mut CertificateParams, days: u32) {
     params.not_after = start + DAY * days;
 }
 
+async fn blocking<T: Send + 'static>(
+    call: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
+    tokio::task::spawn_blocking(call)
+        .await
+        .map_err(io::Error::other)?
+}
+
+fn if_exists<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+    match result {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        result => result.map(Some),
+    }
+}
+
 fn load_or_create(directory: &Path) -> io::Result<CertificateAuthority> {
     let path = directory.join(FILE_NAME);
-    match load(&path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        loaded => return loaded,
+    if let Some(ca) = if_exists(load(&path))? {
+        return Ok(ca);
     }
     fs::create_dir_all(directory)?;
     let encrypted = protect(generate_pem()?.as_bytes())?;

@@ -5,7 +5,7 @@ use std::{net::SocketAddr, time::Duration};
 use proxy_core::{CaptureConfig, CaptureStore, Proxy, ProxyConfig};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
+    net::{TcpListener, TcpSocket, TcpStream},
     task::JoinHandle,
     time::{sleep, timeout},
 };
@@ -169,10 +169,10 @@ async fn truncated_response_does_not_look_complete() {
 
 #[tokio::test]
 async fn unforwardable_requests_get_an_error_response() {
-    let closed = {
-        let listener = TcpListener::bind(LOOPBACK).await.unwrap();
-        listener.local_addr().unwrap()
-    };
+    // Atado y sin escuchar: si solo se cerrara, el puerto podría acabar en el origen de otro test.
+    let reserved = TcpSocket::new_v4().unwrap();
+    reserved.bind(LOOPBACK.parse().unwrap()).unwrap();
+    let closed = reserved.local_addr().unwrap();
     let proxy = start_proxy().await;
 
     for (target, status) in [

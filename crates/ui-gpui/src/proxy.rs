@@ -15,6 +15,8 @@ use std::sync::{
 };
 use tokio::{runtime, sync::oneshot};
 
+use crate::https;
+
 pub const ADDRESS: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9090);
 
 // La restauración y el drenaje comparten un único plazo. Reservar tiempo para
@@ -33,7 +35,7 @@ fn proxy_budget(elapsed: Duration) -> Duration {
 pub struct Listening {
     pub address: SocketAddr,
     pub captures: CaptureStore,
-    pub bundle: Option<crate::shell::MitmBundle>,
+    pub https: https::Control,
     #[cfg(windows)]
     pub system: SystemControl,
 }
@@ -72,7 +74,12 @@ impl ProxyThread {
     }
 }
 
-pub fn start(address: SocketAddr, config: CaptureConfig) -> (ProxyThread, Startup) {
+/// Arranca sin interceptar HTTPS: de eso se encarga `Listening::https`.
+pub fn start(
+    address: SocketAddr,
+    config: CaptureConfig,
+    setup: https::Setup,
+) -> (ProxyThread, Startup) {
     let (stop, stopping) = oneshot::channel();
     let (finished, stopped) = oneshot::channel();
     let (started, startup) = oneshot::channel();
@@ -80,7 +87,7 @@ pub fn start(address: SocketAddr, config: CaptureConfig) -> (ProxyThread, Startu
     let _ = thread::Builder::new()
         .name("portcraft-proxy".to_owned())
         .spawn(move || {
-            let result = run(address, config, started, stopping);
+            let result = run(address, config, setup, started, stopping);
             let _ = finished.send(result);
         });
     (ProxyThread { stop, stopped }, startup)
@@ -89,6 +96,7 @@ pub fn start(address: SocketAddr, config: CaptureConfig) -> (ProxyThread, Startu
 fn run(
     address: SocketAddr,
     config: CaptureConfig,
+    setup: https::Setup,
     started: oneshot::Sender<io::Result<Listening>>,
     stopping: oneshot::Receiver<Instant>,
 ) -> io::Result<()> {
@@ -101,7 +109,7 @@ fn run(
     };
     let mut shutdown_start = None;
     let result = runtime.block_on(async {
-        let (proxy, bundle) = match listen(address, config).await {
+        let mut proxy = match listen(address, config).await {
             Ok(proxy) => proxy,
             Err(error) => {
                 let _ = started.send(Err(error));
@@ -118,15 +126,20 @@ fn run(
             let closing = closing.clone();
             tokio::task::spawn_blocking(move || serve_system_proxy(port, commands, &closing))
         };
+        let (https, requests) = https::channel();
         let _ = started.send(Ok(Listening {
             address: proxy.local_addr(),
             captures: proxy.captures().clone(),
-            bundle,
+            https,
             #[cfg(windows)]
             system: SystemControl(control.clone()),
         }));
 
-        let start = stopping.await.unwrap_or_else(|_| Instant::now());
+        // Al cerrar no se espera a que el usuario conteste a Windows.
+        let start = tokio::select! {
+            start = stopping => start.unwrap_or_else(|_| Instant::now()),
+            never = https::serve(&mut proxy, setup, requests) => match never {},
+        };
         shutdown_start = Some(start);
         #[cfg(windows)]
         let restored = {
@@ -199,21 +212,9 @@ fn serve_system_proxy(
     Ok(())
 }
 
-async fn listen(
-    address: SocketAddr,
-    config: CaptureConfig,
-) -> io::Result<(Proxy, Option<crate::shell::MitmBundle>)> {
+async fn listen(address: SocketAddr, config: CaptureConfig) -> io::Result<Proxy> {
     let captures = CaptureStore::open(config).await?;
-    let config = ProxyConfig::default();
-    let ca = config.https.as_ref().map(|https| https.ca.clone());
-    let proxy = Proxy::start_with(address, config, captures).await?;
-    let bundle = match ca {
-        Some(ca) => tokio::task::spawn_blocking(move || crate::shell::mitm_bundle(&ca))
-            .await
-            .map_err(io::Error::other)??,
-        None => None,
-    };
-    Ok((proxy, bundle))
+    Proxy::start_with(address, ProxyConfig::default(), captures).await
 }
 
 #[cfg(test)]

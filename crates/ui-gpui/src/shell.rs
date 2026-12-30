@@ -7,7 +7,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-fn directory() -> Option<PathBuf> {
+/// Donde guarda sus datos la aplicación.
+pub fn directory() -> Option<PathBuf> {
     env::var_os("LOCALAPPDATA")
         .filter(|s| !s.is_empty())
         .map(|path| PathBuf::from(path).join("Portcraft"))
@@ -15,13 +16,25 @@ fn directory() -> Option<PathBuf> {
 
 /// Solo se crea para la CA de la sesión MITM actual. Un archivo abandonado
 /// en el directorio de Portcraft no basta para cambiar la confianza de Python.
+#[derive(Clone, Debug, PartialEq)]
 pub struct MitmBundle(PathBuf);
 
-pub fn mitm_bundle(ca: &proxy_core::CertificateAuthority) -> io::Result<Option<MitmBundle>> {
-    let Some(dir) = directory() else {
-        return Ok(None);
-    };
-    combined_bundle(&dir, ca.certificate_der())
+/// Exporta el certificado de la CA para que confíen en ella las terminales que se abran ahora.
+pub fn mitm_bundle(
+    dir: &Path,
+    ca: &proxy_core::CertificateAuthority,
+) -> io::Result<Option<MitmBundle>> {
+    ca.export_certificate(dir.join("ca.crt"))?;
+    combined_bundle(dir, ca.certificate_der())
+}
+
+/// Las terminales nuevas dejan de confiar en la CA. El bundle se conserva: las que siguen abiertas lo
+/// necesitan para verificar todos los demás certificados.
+pub fn remove_certificate(dir: &Path) -> io::Result<()> {
+    match fs::remove_file(dir.join("ca.crt")) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
 }
 
 fn combined_bundle(dir: &Path, ca: &[u8]) -> io::Result<Option<MitmBundle>> {
@@ -193,5 +206,22 @@ mod tests {
         let inactive = environment(9090, Some(dir.path()), None);
         assert!(!inactive.contains_key("SSL_CERT_FILE"));
         assert!(!inactive.contains_key("REQUESTS_CA_BUNDLE"));
+    }
+
+    #[test]
+    fn terminals_trust_the_ca_until_it_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        remove_certificate(dir.path()).unwrap();
+        // Sustituye el de una CA anterior.
+        for _ in 0..2 {
+            let ca = proxy_core::CertificateAuthority::generate().unwrap();
+            assert!(mitm_bundle(dir.path(), &ca).unwrap().is_some());
+        }
+        let bundle = MitmBundle(dir.path().join("ca-bundle.crt"));
+        assert_eq!(environment(9090, Some(dir.path()), Some(&bundle)).len(), 8);
+
+        remove_certificate(dir.path()).unwrap();
+        assert_eq!(environment(9090, Some(dir.path()), None).len(), 5);
+        assert!(bundle.0.is_file());
     }
 }

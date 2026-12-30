@@ -1,5 +1,8 @@
 use super::*;
-use crate::traffic::{Scope, local_port};
+use crate::{
+    https::{Action, State},
+    traffic::{Scope, local_port},
+};
 
 pub(super) const WIDTH: f32 = 232.;
 
@@ -20,6 +23,48 @@ fn service(host: &str) -> &'static str {
         "localhost:5173" => "Vite",
         "localhost:6006" => "Storybook",
         _ => "Local",
+    }
+}
+
+/// Qué se captura y qué puede hacer el usuario.
+struct HttpsSummary {
+    label: &'static str,
+    text: &'static str,
+    /// Falta mientras hay otra en curso.
+    action: Option<(Action, &'static str)>,
+}
+
+impl HttpsSummary {
+    fn new(state: &State, pending: Option<Action>) -> Self {
+        let enable = Some((Action::Enable, "Enable HTTPS…"));
+        let remove = Some((Action::Remove, "Remove certificate…"));
+        let (label, text, action) = match (pending, state) {
+            (Some(Action::Resume), _) => ("…", "Checking the certificate…", None),
+            (Some(_), _) => ("…", "Answer the Windows prompt to continue.", None),
+            (None, State::Off) => (
+                "Off",
+                "Only unencrypted HTTP, ws and SSE are captured. To add HTTPS, Windows will ask \
+                 you to trust a certificate created on this PC.",
+                enable,
+            ),
+            (None, State::Declined) => (
+                "Off",
+                "You did not trust the certificate. Only unencrypted HTTP, ws and SSE are captured.",
+                enable,
+            ),
+            (None, State::Damaged) => (
+                "Off",
+                "The saved certificate can't be opened. Only unencrypted HTTP, ws and SSE are \
+                 captured. Remove it to create a new one.",
+                remove,
+            ),
+            (None, State::On(_)) => ("On", "HTTPS and wss are captured too.", remove),
+        };
+        Self {
+            label,
+            text,
+            action,
+        }
     }
 }
 
@@ -121,6 +166,43 @@ impl Studio {
             }))
     }
 
+    fn https(&self, https: &Https, cx: &Context<Self>) -> Div {
+        let on = matches!(https.status.state, State::On(_));
+        let summary = HttpsSummary::new(&https.status.state, https.pending);
+        column()
+            .flex_shrink_0()
+            .border_t_1()
+            .border_color(rgb(BORDER))
+            .px(px(16.))
+            .py(px(12.))
+            .gap(px(7.))
+            .child(
+                line()
+                    .gap(px(8.))
+                    .child(glyph("lock"))
+                    .child(div().flex_1().child("HTTPS"))
+                    .child(
+                        div()
+                            .text_color(rgb(if on { GREEN } else { MUTED }))
+                            .child(summary.label),
+                    ),
+            )
+            .child(div().text_color(rgb(MUTED)).child(summary.text))
+            .children(summary.action.map(|(action, label)| {
+                line()
+                    .id("https")
+                    .h(px(28.))
+                    .justify_center()
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .bg(rgb(RAISED))
+                    .text_color(rgb(TEXT))
+                    .hover(|s| s.bg(rgb(BORDER)))
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, _, cx| this.request_https(action, cx)))
+            }))
+    }
+
     pub(super) fn sidebar(&self, cx: &Context<Self>) -> Div {
         let t = &self.traffic;
         let origin = match self.feed {
@@ -200,7 +282,7 @@ impl Studio {
                     .child(div().text_color(rgb(color)).child(label))
                     .tooltip(|window, cx| {
                         Tooltip::new(
-                            "Route Windows traffic through Portcraft. HTTPS requires MITM support.",
+                            "Route Windows traffic through Portcraft. HTTPS is enabled separately.",
                         )
                         .build(window, cx)
                     })
@@ -220,6 +302,7 @@ impl Studio {
             .border_r_1()
             .border_color(rgb(BORDER))
             .child(list)
+            .children(self.https.as_ref().map(|https| self.https(https, cx)))
             .child(
                 column()
                     .flex_shrink_0()
@@ -262,5 +345,38 @@ impl Studio {
                         )
                     }),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_https_state_says_what_is_captured_and_what_to_do() {
+        const UNENCRYPTED: &str = "Only unencrypted HTTP, ws and SSE are captured.";
+        for (state, action) in [
+            (State::Off, Action::Enable),
+            (State::Declined, Action::Enable),
+            (State::Damaged, Action::Remove),
+        ] {
+            let summary = HttpsSummary::new(&state, None);
+            assert_eq!(summary.label, "Off", "{state:?}");
+            assert!(summary.text.contains(UNENCRYPTED), "{state:?}");
+            assert_eq!(summary.action.unwrap().0, action, "{state:?}");
+        }
+        let on = HttpsSummary::new(&State::On(None), None);
+        assert_eq!(on.label, "On");
+        assert!(on.text.contains("HTTPS") && !on.text.contains(UNENCRYPTED));
+        assert_eq!(on.action.unwrap().0, Action::Remove);
+    }
+
+    /// Una segunda orden mientras Windows espera la respuesta mostraría otro aviso detrás.
+    #[test]
+    fn nothing_can_be_requested_while_waiting() {
+        for pending in [Action::Resume, Action::Enable, Action::Remove] {
+            let summary = HttpsSummary::new(&State::Off, Some(pending));
+            assert!(summary.action.is_none() && !summary.text.is_empty());
+        }
     }
 }

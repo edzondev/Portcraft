@@ -21,7 +21,7 @@ use proxy_core::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
+    net::{TcpListener, TcpSocket, TcpStream},
     sync::broadcast,
     task::JoinHandle,
     time::{sleep, timeout},
@@ -454,11 +454,10 @@ async fn interrupted_exchanges_are_reported_as_failed() {
     .await;
     let mut events = store.subscribe();
 
-    // No hay nadie escuchando en el origen.
-    let closed = {
-        let listener = TcpListener::bind(LOOPBACK).await.unwrap();
-        listener.local_addr().unwrap()
-    };
+    // Atado y sin escuchar: si solo se cerrara, el puerto podría acabar en el origen de otro test.
+    let reserved = TcpSocket::new_v4().unwrap();
+    reserved.bind(LOOPBACK.parse().unwrap()).unwrap();
+    let closed = reserved.local_addr().unwrap();
     get(&proxy, closed, "/rechazada").await;
     next(&mut events).await;
     let CaptureEvent::Failed(summary) = next(&mut events).await else {
