@@ -10,7 +10,7 @@ use std::{
 use proxy_core::{CaptureConfig, Direction};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
+    net::{TcpListener, TcpSocket, TcpStream},
     task::JoinHandle,
     time::{sleep, timeout},
 };
@@ -251,9 +251,10 @@ async fn failures_keep_the_reason_and_mark_the_body_as_incomplete() {
         ("hola", Extent::Incomplete)
     );
 
-    let closed = TcpListener::bind(LOOPBACK).await.unwrap();
-    let nobody = closed.local_addr().unwrap();
-    drop(closed);
+    // Atado y sin escuchar: si solo se cerrara, el puerto podría acabar en el origen de otro test.
+    let reserved = TcpSocket::new_v4().unwrap();
+    reserved.bind(LOOPBACK.parse().unwrap()).unwrap();
+    let nobody = reserved.local_addr().unwrap();
     get(app.address, nobody, "/nadie").await;
     app.poll_until(|traffic| traffic.len() == 2 && finished(traffic))
         .await;

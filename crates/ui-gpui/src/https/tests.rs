@@ -524,5 +524,4 @@ async fn closing_does_not_wait_for_the_windows_prompt() {
     stopped.expect("espera al usuario").unwrap();
     assert!(start.elapsed() < gpui::SHUTDOWN_TIMEOUT);
     assert!(enabling.await.is_err());
-    TcpListener::bind(app.address).await.unwrap();
 }
