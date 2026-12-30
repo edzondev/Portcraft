@@ -13,8 +13,9 @@ use hyper::{
 };
 
 use super::{
-    BodyPolicy, Exchange, Side,
+    BodyPolicy, Direction, Exchange, Side,
     redact::{self, BodyRedaction, Masker},
+    sse::EventParser,
     storage::{BLOCK_SIZE, BodyKey, Storage},
 };
 use crate::error_chain;
@@ -113,11 +114,14 @@ fn to_usize(value: u64) -> usize {
     usize::try_from(value).unwrap_or(usize::MAX)
 }
 
-/// Reenvía un cuerpo tal cual y guarda una copia al terminar.
+/// Reenvía un cuerpo tal cual y guarda una copia al terminar. Los eventos de una respuesta SSE se
+/// guardan además según llegan.
 #[derive(Debug)]
 pub(crate) struct Tap {
     inner: Incoming,
     recorder: Recorder,
+    /// Falta si no es SSE o si llega comprimido.
+    events: Option<EventParser>,
     side: Side,
     exchange: Arc<Exchange>,
 }
@@ -131,15 +135,23 @@ impl Tap {
         exchange: Arc<Exchange>,
     ) -> Self {
         let store = &exchange.store.0;
-        let (room, masker) = match store.bodies {
-            BodyPolicy::Full => (store.max_body_size, None),
-            BodyPolicy::Omit => (0, None),
-            BodyPolicy::RedactSecrets => match redact::body(headers) {
-                BodyRedaction::Unneeded => (store.max_body_size, None),
-                BodyRedaction::Mask(masker) => (store.max_body_size, Some(masker)),
-                BodyRedaction::Impossible => (0, None),
-            },
+        let redaction = match store.bodies {
+            BodyPolicy::Full => BodyRedaction::Unneeded,
+            BodyPolicy::Omit => BodyRedaction::Impossible,
+            BodyPolicy::RedactSecrets => redact::body(headers),
         };
+        let (room, max_event, mut masker) = match redaction {
+            BodyRedaction::Unneeded => (store.max_body_size, store.max_message_size(), None),
+            BodyRedaction::Mask(masker) => {
+                (store.max_body_size, store.max_message_size(), Some(masker))
+            }
+            BodyRedaction::Impossible => (0, 0, None),
+        };
+        let has_events = matches!(side, Side::Response)
+            && redact::is_event_stream(headers)
+            && !redact::is_compressed(headers);
+        // Quien separa los eventos tapa también la copia del cuerpo: sabe qué partes son JSON.
+        let events = has_events.then(|| EventParser::new(max_event, masker.take()));
         Self {
             inner,
             recorder: Recorder {
@@ -156,9 +168,23 @@ impl Tap {
                 preview: Bytes::new(),
                 ended: false,
             },
+            events,
             side,
             exchange,
         }
+    }
+
+    fn record(&mut self, data: &[u8]) {
+        self.exchange.grow(self.side, data.len() as u64);
+        let Some(events) = &mut self.events else {
+            return self.recorder.record(data);
+        };
+        let mut copy = data.to_vec();
+        events.feed(&mut copy, |event| {
+            self.exchange
+                .push_message(Direction::Received, event.kind, event.data, event.size);
+        });
+        self.recorder.record(&copy);
     }
 
     /// El intercambio acaba con la respuesta. Si falla la petición, ya lo dirá quien la reenvía.
@@ -181,7 +207,7 @@ impl Body for Tap {
         let frame = ready!(Pin::new(&mut self.inner).poll_frame(cx));
         match &frame {
             Some(Ok(frame)) => match frame.data_ref() {
-                Some(data) => self.recorder.record(data),
+                Some(data) => self.record(data),
                 // Son los trailers. hyper no vuelve a leer el cuerpo después de recibirlos.
                 None => self.ended(Ok(())),
             },

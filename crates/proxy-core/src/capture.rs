@@ -3,20 +3,27 @@
 //! Las entradas recientes viven en memoria; los cuerpos de más de 64 KB, en una base de datos
 //! SQLite temporal. Nada de esto sobrevive al cierre del store.
 //!
+//! Los mensajes de un WebSocket y los eventos SSE se guardan según llegan, solo en memoria.
+//!
 //! Solo se capturan las peticiones que el proxy ve y reenvía. No aparecen las que rechaza por su
 //! cuenta, los túneles `CONNECT` sin interceptar ni los clientes que no aceptan su certificado.
 //!
 //! Ningún método necesita un runtime de Tokio, así que se pueden llamar desde el ejecutor de GPUI.
 
 mod body;
+mod messages;
 mod redact;
+mod sse;
 mod storage;
 
 use std::{
     collections::VecDeque,
     env, fmt, io,
     path::PathBuf,
-    sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError},
+    sync::{
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Instant, SystemTime},
 };
 
@@ -25,6 +32,9 @@ use tokio::sync::broadcast;
 
 pub use body::CapturedBody;
 pub(crate) use body::Tap;
+use messages::MessageLog;
+pub use messages::{Direction, MessageKind, StreamMessage, StreamMessages};
+use redact::Masker;
 use storage::Storage;
 
 /// Texto que sustituye a lo que se tapa en las cabeceras y en las URL.
@@ -43,33 +53,49 @@ const SECRET_HEADERS: [&str; 6] = [
 /// Cabeceras con una URL, que puede llevar los mismos secretos que la de la petición.
 const URL_HEADERS: [&str; 3] = ["location", "content-location", "referer"];
 
+/// Subprotocolos de un WebSocket, entre los que puede viajar un token.
+const SUBPROTOCOL_HEADER: &str = "sec-websocket-protocol";
+
 /// Eventos que puede acumular un suscriptor antes de empezar a perder los más antiguos.
 const EVENT_CAPACITY: usize = 1024;
+
+/// Un solo stream ocupa como mucho esta parte de [`CaptureConfig::max_stream_memory`], para que uno
+/// con mucho tráfico no deje sin mensajes a los demás.
+const STREAM_SHARE: usize = 8;
 
 /// Límites de la captura.
 #[derive(Clone, Debug)]
 pub struct CaptureConfig {
     /// Intercambios que se conservan; al llegar uno más se descarta el más antiguo.
     ///
-    /// Cada uno retiene en memoria sus cabeceras y como máximo 128 KB de cuerpos.
+    /// Cada uno retiene en memoria sus cabeceras y como máximo 128 KB de cuerpos. Los mensajes de
+    /// los streams van aparte.
     pub max_entries: usize,
     /// Bytes que se guardan de cada cuerpo. El resto se reenvía igual, pero no se copia.
     pub max_body_size: u64,
+    /// Memoria para los mensajes de WebSocket y los eventos SSE de todos los intercambios juntos.
+    /// Con 0 no se guarda ninguno.
+    ///
+    /// Un stream puede ocupar hasta la octava parte; después descarta sus mensajes más antiguos.
+    /// Si entre todos llegan al límite, se vacían los intercambios más antiguos.
+    pub max_stream_memory: usize,
     /// Carpeta de la base de datos temporal. Se crea si no existe.
     pub directory: PathBuf,
-    /// Sustituye por [`REDACTED`] los valores de las cabeceras con credenciales y, en las URL, los
-    /// de los parámetros sensibles (`access_token`, `code`, `password`…) y el `usuario:clave` que
-    /// puede ir antes del host.
+    /// Sustituye por [`REDACTED`] los valores de las cabeceras con credenciales, los tokens que
+    /// van en la lista de subprotocolos de un WebSocket y, en las URL, los parámetros sensibles
+    /// (`access_token`, `code`, `password`…) y el `usuario:clave` que puede ir antes del host.
     pub redact_secrets: bool,
-    /// Qué se guarda de los cuerpos. Es independiente de `redact_secrets`.
+    /// Qué se guarda de los cuerpos y de los mensajes. Es independiente de `redact_secrets`.
     pub bodies: BodyPolicy,
 }
 
-/// Qué se guarda de los cuerpos. El tráfico se reenvía intacto en todos los casos.
+/// Qué se guarda de los cuerpos, los mensajes de WebSocket y los eventos SSE. El tráfico se reenvía
+/// intacto en todos los casos.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BodyPolicy {
     /// Tapa con `*`, sin cambiar la longitud, los textos y números de los campos sensibles en JSON
-    /// y en formularios `application/x-www-form-urlencoded`.
+    /// y en formularios `application/x-www-form-urlencoded`. En los mensajes y en los eventos busca
+    /// siempre JSON.
     ///
     /// Reconoce los campos por su nombre: contraseñas, tokens, claves de API y secretos y, solo en
     /// formularios, también `code`, `key`, `sig` y `signature`. Si está comprimido, o si las
@@ -77,7 +103,7 @@ pub enum BodyPolicy {
     /// contenido. Cualquier otro formato, incluido `multipart/form-data`, se guarda tal cual.
     #[default]
     RedactSecrets,
-    /// Guarda los cuerpos tal cual, con los secretos que lleven.
+    /// Guarda el contenido tal cual, con los secretos que lleve.
     Full,
     /// Guarda solo el tamaño.
     Omit,
@@ -88,6 +114,7 @@ impl Default for CaptureConfig {
         Self {
             max_entries: 1000,
             max_body_size: 10 * 1024 * 1024,
+            max_stream_memory: 64 * 1024 * 1024,
             directory: env::temp_dir(),
             redact_secrets: true,
             bodies: BodyPolicy::default(),
@@ -115,6 +142,14 @@ impl fmt::Display for Scheme {
     }
 }
 
+/// Intercambio que sigue abierto y va recibiendo mensajes. Están en [`CaptureStore::get_messages`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamKind {
+    WebSocket,
+    /// Respuesta `text/event-stream`. Si llega comprimida no se pueden separar sus eventos.
+    ServerSentEvents,
+}
+
 /// Versión de HTTP que usó el cliente con el proxy. Con el origen siempre es HTTP/1.1.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Protocol {
@@ -136,7 +171,8 @@ impl fmt::Display for Protocol {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExchangeState {
     InProgress,
-    /// La respuesta terminó. Un 404 o un 500 del origen también son intercambios completos.
+    /// La respuesta terminó. Un 404 o un 500 del origen también son intercambios completos, y un
+    /// stream SSE que el cliente deja de escuchar: no tiene otro final.
     Completed,
     /// El origen o el cliente fallaron antes de terminar. Contiene el motivo.
     Failed(String),
@@ -148,19 +184,25 @@ pub struct ExchangeSummary {
     pub id: ExchangeId,
     pub started_at: SystemTime,
     pub method: String,
+    /// En un WebSocket también es `Http` o `Https`, que equivalen a `ws` y `wss`.
     pub scheme: Scheme,
-    /// Host de la URL, sin credenciales y con el puerto si lo lleva. En HTTPS se omite el 443.
+    /// Host de la URL, sin credenciales y con el puerto si lo lleva. Dentro de un túnel se omite el
+    /// puerto habitual del esquema.
     pub host: String,
     /// Ruta con la query, con los parámetros sensibles tapados.
     pub path: String,
     pub protocol: Protocol,
+    /// Falta si no es un stream y mientras no hay respuesta.
+    pub stream: Option<StreamKind>,
     /// Status que recibió el cliente. Falta mientras no hay respuesta.
     pub status: Option<u16>,
     /// Duración hasta el último byte. Falta mientras está en curso.
     pub duration_ms: Option<u64>,
-    /// Bytes de cuerpo leídos del cliente. Es 0 hasta que termina el envío.
+    /// Bytes de cuerpo leídos del cliente. Es 0 hasta que termina el envío, salvo en un WebSocket:
+    /// ahí es el contenido de los mensajes enviados hasta el momento.
     pub request_size: u64,
-    /// Bytes de cuerpo recibidos del origen. Es 0 hasta que termina la respuesta.
+    /// Bytes de cuerpo recibidos del origen. Es 0 hasta que termina la respuesta, salvo en los
+    /// streams, donde crece con cada mensaje.
     pub response_size: u64,
     pub state: ExchangeState,
 }
@@ -176,6 +218,9 @@ pub struct Header {
 ///
 /// Las cabeceras son las que llegaron al proxy, antes de quitar las que son de cada conexión.
 /// Los cuerpos están vacíos hasta que terminan de pasar. Los trailers se reenvían sin capturarse.
+///
+/// Los mensajes de un stream se piden con [`CaptureStore::get_messages`]. Un WebSocket no tiene
+/// cuerpos; un stream SSE sí, y al terminar contiene el texto original de los eventos.
 #[derive(Clone, Debug)]
 pub struct ExchangeDetail {
     pub summary: ExchangeSummary,
@@ -187,6 +232,10 @@ pub struct ExchangeDetail {
 
 /// Cambio en un intercambio. Cada `Started` va seguido de un `Completed` o un `Failed`, aunque
 /// entretanto la entrada haya salido del store.
+///
+/// Los mensajes de un stream no generan eventos: uno con mucho tráfico expulsaría a los demás de la
+/// cola. Quien muestre un stream abierto consulta [`CaptureStore::get_summary`] y
+/// [`CaptureStore::get_messages`] a su ritmo.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CaptureEvent {
     Started(ExchangeSummary),
@@ -207,6 +256,9 @@ pub struct CaptureStore(Arc<Inner>);
 struct Inner {
     max_entries: usize,
     max_body_size: u64,
+    max_stream_memory: usize,
+    /// Memoria que ocupan los mensajes de todos los streams. Solo cambia con la entrada bloqueada.
+    stream_memory: AtomicUsize,
     redact_secrets: bool,
     bodies: BodyPolicy,
     storage: Storage,
@@ -215,10 +267,19 @@ struct Inner {
 }
 
 /// Entradas ordenadas por id: se añaden al final y se expulsan por el principio.
+///
+/// Para no bloquearse, quien necesite esto y una entrada bloquea primero esto.
 #[derive(Debug)]
 struct Recent {
     next_id: u64,
-    entries: VecDeque<(ExchangeId, Arc<Mutex<ExchangeDetail>>)>,
+    entries: VecDeque<(ExchangeId, Arc<Mutex<Entry>>)>,
+}
+
+#[derive(Debug)]
+struct Entry {
+    detail: ExchangeDetail,
+    /// `None` cuando la entrada sale del store: nadie podría ver los mensajes que lleguen después.
+    messages: Option<MessageLog>,
 }
 
 impl CaptureStore {
@@ -227,6 +288,8 @@ impl CaptureStore {
         Ok(Self(Arc::new(Inner {
             max_entries: config.max_entries,
             max_body_size: config.max_body_size,
+            max_stream_memory: config.max_stream_memory,
+            stream_memory: AtomicUsize::new(0),
             redact_secrets: config.redact_secrets,
             bodies: config.bodies,
             storage: Storage::open(config.directory).await?,
@@ -256,25 +319,48 @@ impl CaptureStore {
         lock(&self.0.recent)
             .entries
             .iter()
-            .map(|(_, detail)| lock(detail).summary.clone())
+            .map(|(_, entry)| lock(entry).detail.summary.clone())
             .collect()
     }
 
     /// `None` si el intercambio ya se descartó.
     pub fn get_detail(&self, id: ExchangeId) -> Option<ExchangeDetail> {
+        self.entry(id).map(|entry| lock(&entry).detail.clone())
+    }
+
+    /// Como [`CaptureStore::get_detail`], pero solo con lo que necesita una fila. Sirve para seguir
+    /// un intercambio en curso.
+    pub fn get_summary(&self, id: ExchangeId) -> Option<ExchangeSummary> {
+        self.entry(id)
+            .map(|entry| lock(&entry).detail.summary.clone())
+    }
+
+    /// Mensajes que se conservan de un stream a partir de la posición `from`. Para recibir solo los
+    /// nuevos hay que pedir desde el siguiente al último que se tenga.
+    ///
+    /// `None` si el intercambio ya se descartó. Si no es un stream, no hay mensajes.
+    pub fn get_messages(&self, id: ExchangeId, from: u64) -> Option<StreamMessages> {
+        let entry = self.entry(id)?;
+        let messages = lock(&entry).messages.as_ref()?.since(from);
+        Some(messages)
+    }
+
+    fn entry(&self, id: ExchangeId) -> Option<Arc<Mutex<Entry>>> {
         let recent = lock(&self.0.recent);
         let index = recent
             .entries
             .binary_search_by_key(&id, |(id, _)| *id)
             .ok()?;
-        let (_, detail) = recent.entries.get(index)?;
-        Some(lock(detail).clone())
+        let (_, entry) = recent.entries.get(index)?;
+        Some(Arc::clone(entry))
     }
 
     /// Descarta todo lo capturado, incluidos los intercambios en curso.
     pub fn clear(&self) {
         let mut recent = lock(&self.0.recent);
-        recent.entries.clear();
+        for (_, entry) in recent.entries.drain(..) {
+            self.0.discard(&entry);
+        }
         self.0.storage.forget_before(ExchangeId(recent.next_id));
         self.0.storage.prune();
     }
@@ -305,23 +391,29 @@ impl CaptureStore {
                 Version::HTTP_2 => Protocol::Http2,
                 _ => Protocol::Http11,
             },
+            stream: None,
             status: None,
             duration_ms: None,
             request_size: 0,
             response_size: 0,
             state: ExchangeState::InProgress,
         };
-        let detail = Arc::new(Mutex::new(ExchangeDetail {
-            summary: summary.clone(),
-            request_headers: self.copy_headers(request.headers()),
-            response_headers: Vec::new(),
-            request_body: CapturedBody::default(),
-            response_body: CapturedBody::default(),
+        let entry = Arc::new(Mutex::new(Entry {
+            detail: ExchangeDetail {
+                summary: summary.clone(),
+                request_headers: self.copy_headers(request.headers()),
+                response_headers: Vec::new(),
+                request_body: CapturedBody::default(),
+                response_body: CapturedBody::default(),
+            },
+            messages: Some(MessageLog::default()),
         }));
 
-        recent.entries.push_back((id, Arc::clone(&detail)));
-        while recent.entries.len() > self.0.max_entries {
-            recent.entries.pop_front();
+        recent.entries.push_back((id, Arc::clone(&entry)));
+        while recent.entries.len() > self.0.max_entries
+            && let Some((_, oldest)) = recent.entries.pop_front()
+        {
+            self.0.discard(&oldest);
         }
         let oldest = recent
             .entries
@@ -335,12 +427,13 @@ impl CaptureStore {
             id,
             store: self.clone(),
             started: Instant::now(),
-            detail,
+            entry,
             outcome: OnceLock::new(),
         })
     }
 
     fn copy_headers(&self, headers: &HeaderMap) -> Vec<Header> {
+        let mut awaiting_token = false;
         headers
             .iter()
             .map(|(name, value)| {
@@ -350,6 +443,8 @@ impl CaptureStore {
                     name: name.to_owned(),
                     value: if self.0.redact_secrets && SECRET_HEADERS.contains(&name) {
                         REDACTED.to_owned()
+                    } else if self.0.redact_secrets && name == SUBPROTOCOL_HEADER {
+                        redact::subprotocols(&value, &mut awaiting_token)
                     } else if URL_HEADERS.contains(&name) {
                         self.copy_url(&value)
                     } else {
@@ -374,6 +469,51 @@ impl CaptureStore {
     }
 }
 
+impl Inner {
+    fn max_memory_per_stream(&self) -> usize {
+        self.max_stream_memory / STREAM_SHARE
+    }
+
+    /// Bytes que se copian de un mensaje, para que quepa siempre en la parte de su stream.
+    fn max_message_size(&self) -> usize {
+        self.max_memory_per_stream()
+            .saturating_sub(messages::OVERHEAD)
+            .min(messages::MAX_DATA)
+    }
+
+    /// Cambia los mensajes de un stream y devuelve la memoria que ocupan los de todos.
+    fn update_messages(&self, log: &mut MessageLog, change: impl FnOnce(&mut MessageLog)) -> usize {
+        let before = log.memory();
+        change(log);
+        let after = log.memory();
+        // `before` ya estaba sumado: la resta no puede pasar de cero. Va primero porque, al revés, otro
+        // hilo podría contar dos veces este stream y vaciar uno que cabe.
+        self.stream_memory.fetch_sub(before, Ordering::Relaxed);
+        self.stream_memory
+            .fetch_add(after, Ordering::Relaxed)
+            .saturating_add(after)
+    }
+
+    /// Libera los mensajes de una entrada que sale del store e impide que guarde más.
+    fn discard(&self, entry: &Mutex<Entry>) {
+        if let Some(mut log) = lock(entry).messages.take() {
+            self.update_messages(&mut log, MessageLog::clear);
+        }
+    }
+
+    /// Vacía los streams más antiguos hasta que los demás quepan en el límite.
+    fn free_stream_memory(&self) {
+        for (_, entry) in &lock(&self.recent).entries {
+            if self.stream_memory.load(Ordering::Relaxed) <= self.max_stream_memory {
+                return;
+            }
+            if let Some(log) = &mut lock(entry).messages {
+                self.update_messages(log, MessageLog::clear);
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Side {
     Request,
@@ -387,16 +527,35 @@ pub(crate) struct Exchange {
     id: ExchangeId,
     store: CaptureStore,
     started: Instant,
-    detail: Arc<Mutex<ExchangeDetail>>,
+    entry: Arc<Mutex<Entry>>,
     /// Cuenta el primer resultado; lo que ocurra después es consecuencia suya.
     outcome: OnceLock<Result<(), String>>,
 }
 
 impl Exchange {
+    /// Con un status 101, lo que sigue es un WebSocket.
     pub(crate) fn respond(&self, status: StatusCode, headers: &HeaderMap) {
-        let headers = self.store.copy_headers(headers);
-        let mut detail = lock(&self.detail);
+        let stream = if status == StatusCode::SWITCHING_PROTOCOLS {
+            Some(StreamKind::WebSocket)
+        } else {
+            redact::is_event_stream(headers).then_some(StreamKind::ServerSentEvents)
+        };
+        let mut headers = self.store.copy_headers(headers);
+        let mut entry = lock(&self.entry);
+        let detail = &mut entry.detail;
+        if self.store.0.redact_secrets {
+            let subprotocols = |header: &&mut Header| header.name == SUBPROTOCOL_HEADER;
+            for selected in headers.iter_mut().filter(subprotocols) {
+                let requested = detail
+                    .request_headers
+                    .iter()
+                    .filter(|header| header.name == SUBPROTOCOL_HEADER)
+                    .map(|header| header.value.as_str());
+                selected.value = redact::selected_subprotocol(requested, &selected.value);
+            }
+        }
         detail.summary.status = Some(status.as_u16());
+        detail.summary.stream = stream;
         detail.response_headers = headers;
     }
 
@@ -404,8 +563,66 @@ impl Exchange {
         let _ = self.outcome.set(outcome);
     }
 
+    /// Guarda un mensaje de un WebSocket.
+    pub(crate) fn record(&self, direction: Direction, kind: MessageKind, content: &[u8]) {
+        let store = &self.store.0;
+        let limit = match store.bodies {
+            BodyPolicy::RedactSecrets | BodyPolicy::Full => store.max_message_size(),
+            BodyPolicy::Omit => 0,
+        };
+        let mut data = content.get(..limit).unwrap_or(content).to_vec();
+        if store.bodies == BodyPolicy::RedactSecrets {
+            Masker::json_text().mask(&mut data);
+        }
+        let size = content.len() as u64;
+        self.grow(
+            match direction {
+                Direction::Sent => Side::Request,
+                Direction::Received => Side::Response,
+            },
+            size,
+        );
+        self.push_message(direction, kind, data, size);
+    }
+
+    /// Cuenta los bytes de un stream según pasan: puede tardar horas en terminar, o no hacerlo.
+    fn grow(&self, side: Side, bytes: u64) {
+        let summary = &mut lock(&self.entry).detail.summary;
+        if summary.stream.is_some() {
+            let size = match side {
+                Side::Request => &mut summary.request_size,
+                Side::Response => &mut summary.response_size,
+            };
+            *size = size.saturating_add(bytes);
+        }
+    }
+
+    /// No espera nunca a que haya sitio: para hacerlo, descarta los mensajes más antiguos.
+    fn push_message(&self, direction: Direction, kind: MessageKind, data: Vec<u8>, size: u64) {
+        let store = &self.store.0;
+        let total = {
+            let mut entry = lock(&self.entry);
+            let Some(log) = &mut entry.messages else {
+                return;
+            };
+            let message = StreamMessage {
+                index: log.next_index(),
+                at: SystemTime::now(),
+                direction,
+                kind,
+                size,
+                // `Bytes::from(Vec)` se quedaría también con lo reservado de más, que no se cuenta.
+                data: data.into_boxed_slice().into(),
+            };
+            store.update_messages(log, |log| log.push(message, store.max_memory_per_stream()))
+        };
+        if total > store.max_stream_memory {
+            store.free_stream_memory();
+        }
+    }
+
     fn set_body(&self, side: Side, body: CapturedBody) {
-        let mut detail = lock(&self.detail);
+        let detail = &mut lock(&self.entry).detail;
         match side {
             Side::Request => {
                 detail.summary.request_size = body.size();
@@ -422,20 +639,26 @@ impl Exchange {
 impl Drop for Exchange {
     fn drop(&mut self) {
         let duration = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let outcome = self.outcome.take().unwrap_or_else(|| {
-            Err("el cliente cerró la conexión o el proxy se detuvo antes de terminar".to_owned())
-        });
-        let mut detail = lock(&self.detail);
-        detail.summary.duration_ms = Some(duration);
-        detail.summary.state = match &outcome {
-            Ok(()) => ExchangeState::Completed,
-            Err(reason) => ExchangeState::Failed(reason.clone()),
+        let outcome = self.outcome.take();
+        let summary = {
+            let summary = &mut lock(&self.entry).detail.summary;
+            summary.duration_ms = Some(duration);
+            summary.state = match (outcome, summary.stream) {
+                // Los eventos duran hasta que el cliente deja de escuchar.
+                (Some(Ok(())), _) | (None, Some(StreamKind::ServerSentEvents)) => {
+                    ExchangeState::Completed
+                }
+                (Some(Err(reason)), _) => ExchangeState::Failed(reason),
+                (None, _) => ExchangeState::Failed(
+                    "el cliente cerró la conexión o el proxy se detuvo antes de terminar"
+                        .to_owned(),
+                ),
+            };
+            summary.clone()
         };
-        let summary = detail.summary.clone();
-        drop(detail);
-        self.store.emit(match outcome {
-            Ok(()) => CaptureEvent::Completed(summary),
-            Err(_) => CaptureEvent::Failed(summary),
+        self.store.emit(match summary.state {
+            ExchangeState::Failed(_) => CaptureEvent::Failed(summary),
+            _ => CaptureEvent::Completed(summary),
         });
     }
 }
@@ -443,4 +666,132 @@ impl Drop for Exchange {
 /// Los datos protegidos siguen siendo coherentes aunque otro hilo entrara en pánico.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::thread;
+
+    use super::*;
+
+    async fn store(max_stream_memory: usize) -> CaptureStore {
+        CaptureStore::open(CaptureConfig {
+            max_entries: STREAM_SHARE,
+            max_stream_memory,
+            ..CaptureConfig::default()
+        })
+        .await
+        .unwrap()
+    }
+
+    fn websocket(store: &CaptureStore) -> Arc<Exchange> {
+        let host = HeaderValue::from_static("a.example");
+        let exchange = store.begin(&Request::new(()), Scheme::Http, &host);
+        exchange.respond(StatusCode::SWITCHING_PROTOCOLS, &HeaderMap::new());
+        exchange
+    }
+
+    fn record(exchange: &Exchange, messages: usize) {
+        for _ in 0..messages {
+            exchange.record(Direction::Sent, MessageKind::Text, &[b'x'; 100]);
+        }
+    }
+
+    /// Memoria que el store cree que ocupan los mensajes, después de comprobar que es la real.
+    fn used(store: &CaptureStore) -> usize {
+        let counted = store.0.stream_memory.load(Ordering::Relaxed);
+        let real: usize = lock(&store.0.recent)
+            .entries
+            .iter()
+            .filter_map(|(_, entry)| lock(entry).messages.as_ref().map(MessageLog::memory))
+            .sum();
+        assert_eq!(counted, real);
+        counted
+    }
+
+    /// Si la cuenta se desviara, el store acabaría vaciando streams que caben.
+    #[tokio::test]
+    async fn stream_memory_is_counted_and_released() {
+        const LIMIT: usize = 64 * 1024;
+        let store = store(LIMIT).await;
+        let first = websocket(&store);
+        record(&first, 10);
+        let ten = used(&store);
+        assert!(ten > 1000);
+        record(&first, 1000);
+        assert!(used(&store) <= LIMIT / STREAM_SHARE);
+
+        // Al salir del store libera lo suyo y ya no guarda nada, aunque siga abierto.
+        let others = [(); STREAM_SHARE].map(|()| websocket(&store));
+        assert_eq!(used(&store), 0);
+        record(&first, 10);
+        assert_eq!(used(&store), 0);
+
+        for exchange in &others {
+            record(exchange, 10);
+        }
+        assert_eq!(used(&store), ten * STREAM_SHARE);
+        store.clear();
+        assert_eq!(used(&store), 0);
+        record(&others[0], 10);
+        assert_eq!(used(&store), 0);
+    }
+
+    /// Entre todos caben, cada uno en su parte: el que está quieto no pierde nada aunque los demás no
+    /// paren.
+    #[tokio::test]
+    async fn busy_streams_do_not_empty_a_quiet_one() {
+        let store = store(64 * 1024).await;
+        let quiet = websocket(&store);
+        record(&quiet, 1000);
+        let kept = store.get_messages(quiet.id, 0);
+        let busy = [(); STREAM_SHARE - 1].map(|()| websocket(&store));
+        thread::scope(|scope| {
+            for exchange in &busy {
+                scope.spawn(|| record(exchange, 20_000));
+            }
+        });
+        assert_eq!(store.get_messages(quiet.id, 0), kept);
+        used(&store);
+    }
+
+    /// Lo que no está en la cuenta no puede seguir ocupando memoria, y menos si se pidió omitirlo.
+    #[tokio::test]
+    async fn messages_reserve_only_what_they_show() {
+        for bodies in [BodyPolicy::Full, BodyPolicy::Omit] {
+            let config = CaptureConfig {
+                bodies,
+                ..CaptureConfig::default()
+            };
+            let store = CaptureStore::open(config).await.unwrap();
+            let exchange = websocket(&store);
+            record(&exchange, 1);
+            let mut roomy = Vec::with_capacity(1000);
+            roomy.push(b'a');
+            exchange.push_message(Direction::Received, MessageKind::Text, roomy, 1);
+
+            let kept = store.get_messages(exchange.id, 0).unwrap().messages;
+            // Al soltar el store su copia, la del test es la única y se puede ver lo que reserva.
+            store.clear();
+            for message in kept {
+                let shown = message.data.len();
+                let reserved = message
+                    .data
+                    .try_into_mut()
+                    .map_or(0, |data| data.capacity());
+                assert_eq!(reserved, shown, "{bodies:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn without_memory_only_the_count_remains() {
+        let store = store(0).await;
+        let exchange = websocket(&store);
+        record(&exchange, 3);
+        assert_eq!(used(&store), 0);
+        let messages = store.get_messages(exchange.id, 0).unwrap();
+        assert_eq!((messages.dropped, messages.messages), (3, Vec::new()));
+        assert_eq!(store.get_summary(exchange.id).unwrap().request_size, 300);
+    }
 }

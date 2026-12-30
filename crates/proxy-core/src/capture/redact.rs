@@ -1,6 +1,6 @@
-//! Tapa credenciales en las URL y en los cuerpos que se guardan.
+//! Tapa credenciales en las URL, en los handshakes de WebSocket y en los cuerpos que se guardan.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, mem};
 
 use hyper::{
     HeaderMap,
@@ -11,7 +11,7 @@ use super::REDACTED;
 
 /// Nombres que casi siempre llevan una credencial, en minúsculas y sin separadores. Las contraseñas
 /// van aparte porque su nombre varía mucho: `newPassword`, `password_confirmation`…
-const SECRETS: [&str; 7] = [
+const SECRETS: [&str; 11] = [
     "accesstoken",
     "refreshtoken",
     "idtoken",
@@ -19,11 +19,30 @@ const SECRETS: [&str; 7] = [
     "apikey",
     "secret",
     "clientsecret",
+    // Un navegador no deja poner cabeceras en un WebSocket: viajan en la URL o en un mensaje.
+    "authorization",
+    "authtoken",
+    "jwt",
+    "xapikey",
 ];
 
 /// Solo en URL y formularios: en JSON, `code` suele ser un código de error y `key`, una clave de
 /// lista, y taparlos dejaría inservible la mayoría de las respuestas.
-const FORM_SECRETS: [&str; 4] = ["code", "key", "sig", "signature"];
+const FORM_SECRETS: [&str; 6] = [
+    "code",
+    "key",
+    "sig",
+    "signature",
+    "xamzsignature",
+    "xamzsecuritytoken",
+];
+
+/// Así empieza `{"` en Base64, y con él los JWT y los objetos JSON que se codifican para meterlos en
+/// una URL.
+const BASE64_JSON: &str = "eyJ";
+
+/// Finales de los nombres tras los que va una credencial en la lista de subprotocolos.
+const TOKEN_LABELS: [&str; 6] = ["bearer", "authorization", "auth", "token", "jwt", "apikey"];
 
 /// Un nombre de más bytes no se examina. Sobra incluso para los anteriores codificados como `%XX`.
 const MAX_NAME: usize = 128;
@@ -91,11 +110,12 @@ pub(super) fn url(url: &str) -> String {
         let param = piece.trim_end_matches(['&', '#']);
         match param.split_once('=') {
             // Un fragmento puede llevar su propia ruta: `#/callback?token=…`.
-            Some((name, _))
-                if is_secret(
-                    name.rsplit('?').next().unwrap_or(name).as_bytes(),
-                    &FORM_SECRETS,
-                ) =>
+            Some((name, value))
+                if value.starts_with(BASE64_JSON)
+                    || is_secret(
+                        name.rsplit('?').next().unwrap_or(name).as_bytes(),
+                        &FORM_SECRETS,
+                    ) =>
             {
                 redacted.push_str(name);
                 redacted.push('=');
@@ -108,9 +128,81 @@ pub(super) fn url(url: &str) -> String {
     redacted
 }
 
+/// Tapa las credenciales de `Sec-WebSocket-Protocol`.
+///
+/// Es la única cabecera del handshake que un navegador deja elegir, así que muchos servicios piden
+/// el token ahí: detrás de un nombre (`bearer, eyJ…`) o pegado a él
+/// (`openai-insecure-api-key.sk-…`). `awaiting` indica que el elemento anterior era uno de esos
+/// nombres, porque la lista puede venir repartida en varias cabeceras.
+pub(super) fn subprotocols(list: &str, awaiting: &mut bool) -> String {
+    let mut redacted = String::new();
+    for item in list.split(',').map(str::trim) {
+        if !redacted.is_empty() {
+            redacted.push_str(", ");
+        }
+        let parts = split_credential(item);
+        let announced = mem::replace(awaiting, matches!(parts, Some((_, ""))));
+        let (visible, hidden) = match parts {
+            _ if announced => ("", true),
+            Some((label, credential)) => (label, !credential.is_empty()),
+            None if looks_like_a_protocol(item) => (item, false),
+            None => ("", true),
+        };
+        redacted.push_str(visible);
+        if hidden {
+            redacted.push_str(REDACTED);
+        }
+    }
+    redacted
+}
+
+/// Separa `api-key.sk-1` en `api-key.` y `sk-1`. `None` si nada anuncia una credencial.
+fn split_credential(item: &str) -> Option<(&str, &str)> {
+    let mut name = String::new();
+    let announces = |name: &str| TOKEN_LABELS.iter().any(|label| name.ends_with(label));
+    for (index, char) in item.char_indices() {
+        if char.is_ascii_alphanumeric() {
+            name.push(char.to_ascii_lowercase());
+        } else if announces(&name) {
+            return item.split_at_checked(index.saturating_add(char.len_utf8()));
+        }
+    }
+    announces(&name).then_some((item, ""))
+}
+
+/// Un subprotocolo es un nombre corto y casi sin cifras, como `graphql-transport-ws` u
+/// `ocpp2.0.1`. Un token suelto no lo parece.
+fn looks_like_a_protocol(item: &str) -> bool {
+    item.len() <= 40
+        && item.bytes().filter(u8::is_ascii_digit).count() < 6
+        && item
+            .split(|char: char| !char.is_ascii_alphanumeric())
+            .all(|word| word.len() < 20)
+}
+
+/// Tapa el subprotocolo que eligió el servidor si es una de las credenciales que envió el cliente.
+/// `requested` es la lista del cliente con las suyas ya tapadas.
+pub(super) fn selected_subprotocol<'a>(
+    requested: impl Iterator<Item = &'a str>,
+    selected: &str,
+) -> String {
+    let mut hidden = false;
+    for item in requested.flat_map(|list| list.split(',')).map(str::trim) {
+        if item == selected.trim() {
+            return selected.to_owned();
+        }
+        hidden |= item.ends_with(REDACTED);
+    }
+    if hidden {
+        REDACTED.to_owned()
+    } else {
+        subprotocols(selected, &mut false)
+    }
+}
+
 /// Qué hacer con un cuerpo cuando se tapan los secretos.
 pub(super) enum BodyRedaction {
-    /// No es JSON ni un formulario.
+    /// No es JSON, SSE ni un formulario.
     Unneeded,
     Mask(Masker),
     /// Está comprimido, o las cabeceras dicen que es JSON y también un formulario: no se puede saber
@@ -120,37 +212,54 @@ pub(super) enum BodyRedaction {
 
 pub(super) fn body(headers: &HeaderMap) -> BodyRedaction {
     let (mut json, mut form) = (false, false);
-    // Solo debería haber un tipo, pero pueden llegar varios, en cabeceras distintas o juntos en una,
-    // y cada programa hace caso a uno (RFC 9110 §8.3). Cuentan todos.
-    for content_type in headers
-        .get_all(CONTENT_TYPE)
-        .iter()
-        .flat_map(|value| value.as_bytes().split(|byte| *byte == b','))
-    {
-        let name = content_type
-            .split(|byte| *byte == b';')
-            .next()
-            .unwrap_or_default()
-            .trim_ascii()
-            .to_ascii_lowercase();
-        // También `application/problem+json` y `application/x-ndjson`.
-        json |= name.ends_with(b"json");
+    for name in content_types(headers) {
+        // También `application/problem+json` y `application/x-ndjson`. Los eventos SSE suelen
+        // llevar JSON.
+        json |= name.ends_with(b"json") || name == EVENT_STREAM;
         form |= name == b"application/x-www-form-urlencoded";
     }
-    let compressed = headers
-        .get_all(CONTENT_ENCODING)
-        .iter()
-        .any(|encoding| !encoding.as_bytes().eq_ignore_ascii_case(b"identity"));
     let state = match (json, form) {
         (false, false) => return BodyRedaction::Unneeded,
-        (true, false) if !compressed => State::Json(Json::Outside),
-        (false, true) if !compressed => State::Form(Form::Name),
+        (true, false) if !is_compressed(headers) => State::Json(Json::Outside),
+        (false, true) if !is_compressed(headers) => State::Form(Form::Name),
         _ => return BodyRedaction::Impossible,
     };
     BodyRedaction::Mask(Masker {
         state,
         name: Vec::new(),
     })
+}
+
+const EVENT_STREAM: &[u8] = b"text/event-stream";
+
+pub(super) fn is_event_stream(headers: &HeaderMap) -> bool {
+    content_types(headers).any(|name| name == EVENT_STREAM)
+}
+
+/// Tipos que anuncian las cabeceras, en minúsculas y sin parámetros.
+///
+/// Solo debería haber uno, pero pueden llegar varios, en cabeceras distintas o juntos en una, y cada
+/// programa hace caso a uno (RFC 9110 §8.3). Cuentan todos.
+fn content_types(headers: &HeaderMap) -> impl Iterator<Item = Vec<u8>> {
+    headers
+        .get_all(CONTENT_TYPE)
+        .iter()
+        .flat_map(|value| value.as_bytes().split(|byte| *byte == b','))
+        .map(|content_type| {
+            content_type
+                .split(|byte| *byte == b';')
+                .next()
+                .unwrap_or_default()
+                .trim_ascii()
+                .to_ascii_lowercase()
+        })
+}
+
+pub(super) fn is_compressed(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(CONTENT_ENCODING)
+        .iter()
+        .any(|encoding| !encoding.as_bytes().eq_ignore_ascii_case(b"identity"))
 }
 
 /// Tapa con `*` los valores sensibles de un cuerpo que llega a trozos.
@@ -195,6 +304,22 @@ enum Form {
 }
 
 impl Masker {
+    /// Para JSON, o para texto en el que puede aparecer.
+    pub(super) fn json_text() -> Self {
+        Self {
+            state: State::Json(Json::Outside),
+            name: Vec::new(),
+        }
+    }
+
+    /// Salto entre dos líneas `data` de un evento SSE. Una cadena de JSON no puede seguir en la
+    /// línea siguiente, así que unas comillas sin cerrar eran texto y no esconden lo que venga.
+    pub(super) fn next_line(&mut self) {
+        if matches!(self.state, State::Json(Json::Text { .. })) {
+            self.state = State::Json(Json::Outside);
+        }
+    }
+
     pub(super) fn mask(&mut self, data: &mut [u8]) {
         for byte in data {
             let (state, secret) = match self.state {
@@ -316,6 +441,11 @@ mod tests {
             (r#"{"code":"E1","key":"k"}"#, r#"{"code":"E1","key":"k"}"#),
             (r#"{"token":"ñ"}"#, r#"{"token":"**"}"#),
             (r#"{"newPassword": "x"}"#, r#"{"newPassword": "*"}"#),
+            // Lo que envían los clientes de GraphQL al abrir un WebSocket.
+            (
+                r#"{"Authorization":"a","authToken":"b","x-api-key":"c"}"#,
+                r#"{"Authorization":"*","authToken":"*","x-api-key":"*"}"#,
+            ),
             (r#"{"nextPageToken":"x"}"#, r#"{"nextPageToken":"x"}"#),
             (
                 "\"token\"\n{\"token\":\"x\"}",
@@ -333,6 +463,88 @@ mod tests {
         assert_eq!(
             masked("application/x-www-form-urlencoded; charset=utf-8", &body),
             format!("user%5Bpassword%5D=*****&{long}=1&token&key=***&b=token&token[]=*")
+        );
+    }
+
+    /// Los nombres se siguen viendo y los tokens no, con las formas de enviarlos de servicios reales.
+    #[test]
+    fn websocket_subprotocols() {
+        const HEX: &str = "0123456789abcdef0123456789abcdef";
+        for visible in [
+            "",
+            "chat",
+            "graphql-transport-ws, graphql-ws",
+            "ocpp2.0.1, ocpp1.6",
+            "v1.kernel.websocket.jupyter.org",
+            "protobuf.reliable.webpubsub.azure.v1",
+            "realtime, openai-beta.realtime-v1",
+        ] {
+            assert_eq!(subprotocols(visible, &mut false), visible);
+        }
+        for (list, expected) in [
+            ("graphql-ws,Bearer,a.b", "graphql-ws, Bearer, [REDACTADO]"),
+            ("access_token, a, chat", "access_token, [REDACTADO], chat"),
+            ("Bearer a", "Bearer [REDACTADO]"),
+            (
+                "authorization, bearer, a",
+                "authorization, [REDACTADO], [REDACTADO]",
+            ),
+            (
+                "realtime, openai-insecure-api-key.sk-1",
+                "realtime, openai-insecure-api-key.[REDACTADO]",
+            ),
+            (
+                "base64url.bearer.authorization.k8s.io.YQ, base64.binary.k8s.io",
+                "base64url.bearer.[REDACTADO], base64.binary.k8s.io",
+            ),
+            ("v1.token.websocket.jupyter.org.a", "v1.token.[REDACTADO]"),
+            // Sin nada que lo anuncie, un token se reconoce por su aspecto.
+            (HEX, "[REDACTADO]"),
+            ("550e8400-e29b-41d4-a716-446655440000", "[REDACTADO]"),
+            (
+                "graphql-ws, header-eyJBdXRob3JpemF0aW9uIjoiYSJ9",
+                "graphql-ws, [REDACTADO]",
+            ),
+        ] {
+            assert_eq!(subprotocols(list, &mut false), expected, "{list}");
+        }
+        // La lista puede llegar en dos cabeceras.
+        let mut awaiting = false;
+        assert_eq!(subprotocols("chat, bearer", &mut awaiting), "chat, bearer");
+        assert_eq!(subprotocols("a, chat", &mut awaiting), "[REDACTADO], chat");
+    }
+
+    #[test]
+    fn the_selected_subprotocol_is_compared_with_the_requested_ones() {
+        for (requested, selected, expected) in [
+            (&["chat, bearer, [REDACTADO]"][..], "chat", "chat"),
+            (&["chat, bearer, [REDACTADO]"], "a", "[REDACTADO]"),
+            (&["chat, bearer", "[REDACTADO]"], "a", "[REDACTADO]"),
+            (&["api-key.[REDACTADO]"], "api-key.a", "[REDACTADO]"),
+            // Uno que nadie pidió es un error del servidor que conviene ver.
+            (&["chat"], "otro", "otro"),
+            (&[], "otro", "otro"),
+        ] {
+            assert_eq!(
+                selected_subprotocol(requested.iter().copied(), selected),
+                expected,
+                "{requested:?}"
+            );
+        }
+    }
+
+    /// Un JWT se reconoce aunque el parámetro tenga cualquier nombre.
+    #[test]
+    fn url_tokens() {
+        assert_eq!(
+            url("/graphql?header=eyJBIjoxfQ==&payload=e30=&ticket=eyJhbGci.a.b"),
+            format!("/graphql?header={REDACTED}&payload=e30=&ticket={REDACTED}")
+        );
+        assert_eq!(
+            url("/mqtt?X-Amz-Date=1&X-Amz-Signature=a&X-Amz-Security-Token=b"),
+            format!(
+                "/mqtt?X-Amz-Date=1&X-Amz-Signature={REDACTED}&X-Amz-Security-Token={REDACTED}"
+            )
         );
     }
 
@@ -421,6 +633,8 @@ mod tests {
             (&[JSON, FORM], "descartar"),
             (&[FORM, "text/plain", JSON], "descartar"),
             (&["text/plain", "image/png"], "guardar"),
+            (&["Text/Event-Stream;charset=utf-8"], "json"),
+            (&["text/event-stream", FORM], "descartar"),
             // Un intermediario puede juntar las cabeceras en una.
             (&["application/json, text/plain"], "json"),
             (
