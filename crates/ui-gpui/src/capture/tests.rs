@@ -303,7 +303,7 @@ async fn stopping_does_not_wait_for_open_connections() {
     let (_stream, _) = listener.accept().await.unwrap();
     // El margen que da GPUI al cerrar la app.
     let start = std::time::Instant::now();
-    app.thread.stop().unwrap();
+    app.thread.stop().await.unwrap();
     assert!(start.elapsed() < gpui::SHUTDOWN_TIMEOUT);
     let _ = timeout(LIMIT, client.read_to_end(&mut Vec::new()))
         .await
@@ -360,17 +360,45 @@ async fn resuming_reads_captures_even_if_the_events_were_already_drained() {
     assert_eq!(app.paths(), ["/nueva"]);
 }
 
+fn summary(scheme: proxy_core::Scheme) -> ExchangeSummary {
+    ExchangeSummary {
+        id: ExchangeId(17),
+        started_at: std::time::SystemTime::UNIX_EPOCH,
+        method: "GET".into(),
+        scheme,
+        host: "example.com".into(),
+        path: "/orders".into(),
+        protocol: proxy_core::Protocol::Http11,
+        status: None,
+        duration_ms: None,
+        request_size: 0,
+        response_size: 0,
+        state: ExchangeState::InProgress,
+    }
+}
+
 #[test]
-fn protocol_supplies_the_scheme_when_available() {
-    assert_eq!(scheme("HTTPS/2"), "https");
-    assert_eq!(scheme("https"), "https");
-    assert_eq!(scheme("HTTP/1.1"), "http");
-    assert_eq!(scheme(""), "http");
+fn http_summary_uses_the_http_scheme() {
+    let request = row(summary(proxy_core::Scheme::Http));
+    assert_eq!(request.protocol(), "HTTP");
+    assert_eq!(request.url(), "http://example.com/orders");
+}
+
+#[test]
+fn https_is_preserved_for_both_http_versions() {
+    for protocol in [proxy_core::Protocol::Http11, proxy_core::Protocol::Http2] {
+        let request = row(ExchangeSummary {
+            protocol,
+            ..summary(proxy_core::Scheme::Https)
+        });
+        assert_eq!(request.protocol(), "HTTPS");
+        assert_eq!(request.url(), "https://example.com/orders");
+    }
 }
 
 #[tokio::test]
-async fn synchronous_shutdown_releases_the_port_before_returning() {
+async fn shutdown_releases_the_port_before_confirming_completion() {
     let app = App::start("released", 10).await;
-    app.thread.stop().unwrap();
+    app.thread.stop().await.unwrap();
     let _listener = TcpListener::bind(app.address).await.unwrap();
 }

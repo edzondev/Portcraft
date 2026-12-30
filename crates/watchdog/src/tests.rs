@@ -7,6 +7,7 @@ struct FakeWinInet {
     writes: usize,
     notifications: usize,
     fail_notify: bool,
+    fail_first_write: bool,
     snapshot: PathBuf,
 }
 
@@ -19,6 +20,11 @@ impl Backend for FakeWinInet {
         // Ninguna escritura, ni siquiera la primera, sin un JSON completo en disco.
         let _: Settings = serde_json::from_slice(&fs::read(&self.snapshot)?)?;
         self.writes += 1;
+        if self.fail_first_write && self.writes == 1 {
+            // Simula que Windows aceptó ProxyServer antes de fallar en el siguiente valor.
+            self.settings.proxy_server = settings.proxy_server.clone();
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
         self.settings = settings.clone();
         Ok(())
     }
@@ -129,4 +135,22 @@ fn failed_publication_never_touches_the_proxy() {
     fs::create_dir(dir.path().join(SNAPSHOT)).unwrap();
     assert!(session.enable(9090).is_err());
     assert_eq!(session.backend.writes, 0);
+}
+
+#[test]
+fn partial_write_rolls_back_before_removing_the_snapshot() {
+    let dir = tempdir().unwrap();
+    let mut fake = backend(dir.path());
+    fake.fail_first_write = true;
+    let before = fake.settings.clone();
+    let mut session = Session::open(dir.path(), fake).unwrap().unwrap();
+
+    assert_eq!(
+        session.enable(9090).unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(session.backend.settings, before);
+    assert_eq!(session.backend.writes, 2);
+    assert_eq!(session.backend.notifications, 2);
+    assert!(!dir.path().join(SNAPSHOT).exists());
 }

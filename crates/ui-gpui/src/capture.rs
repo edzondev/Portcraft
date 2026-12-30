@@ -90,21 +90,10 @@ impl TrafficSource for Capture {
     }
 }
 
-fn scheme(protocol: &str) -> &'static str {
-    let name = protocol.split('/').next().unwrap_or_default();
-    if name.eq_ignore_ascii_case("https") {
-        "https"
-    } else {
-        "http"
-    }
-}
-
 fn row(summary: ExchangeSummary) -> UiExchangeSummary {
     UiExchangeSummary {
         id: summary.id.0,
-        // Hoy protocol solo expresa la versión HTTP. Al integrar MITM usar
-        // summary.scheme.to_string() aquí: la versión por sí sola no indica TLS.
-        scheme: scheme(&summary.protocol.to_string()).to_owned(),
+        scheme: summary.scheme.to_string(),
         // El proxy no averigua qué programa hizo la petición ni distingue los streams.
         app: None,
         stream: None,

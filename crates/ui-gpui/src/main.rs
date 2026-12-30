@@ -56,12 +56,14 @@ fn main() {
             let (thread, startup) = proxy::start(proxy::ADDRESS, CaptureConfig::default());
             let mut thread = Some(thread);
             cx.on_app_quit(move |_| {
-                if let Some(thread) = thread.take()
-                    && let Err(error) = thread.stop()
-                {
-                    eprintln!("Proxy shutdown: {error}");
+                let done = thread.take().map(proxy::ProxyThread::stop);
+                async move {
+                    if let Some(done) = done
+                        && let Err(error) = done.await
+                    {
+                        eprintln!("Proxy shutdown: {error}");
+                    }
                 }
-                std::future::ready(())
             })
             .detach();
             startup

@@ -102,10 +102,19 @@ enum Feed {
         source: Box<dyn TrafficSource>,
         /// Dirección en la que escucha el proxy. Falta con los datos simulados.
         address: Option<SocketAddr>,
+        bundle: Option<crate::shell::MitmBundle>,
     },
 }
 
 impl Feed {
+    fn messages<'a>(&'a self, warning: Option<&'a str>) -> impl Iterator<Item = &'a str> {
+        let failure = match self {
+            Feed::Failed(message) => Some(message.as_str()),
+            _ => None,
+        };
+        failure.into_iter().chain(warning)
+    }
+
     /// Falta con los datos simulados. Sin proxy en marcha es la que se intenta usar.
     fn address(&self) -> Option<SocketAddr> {
         match self {
@@ -227,6 +236,7 @@ impl Studio {
             studio.feed = Feed::Live {
                 source: Box::<Fixture>::default(),
                 address: None,
+                bundle: None,
             };
             studio.poll(window, cx);
             let example = (0..studio.traffic.visible.len())
@@ -256,6 +266,7 @@ impl Studio {
                 Feed::Live {
                     source: Box::new(Capture::new(proxy.captures)),
                     address: Some(proxy.address),
+                    bundle: proxy.bundle,
                 }
             }
             Err(error) => Feed::Failed(startup_error(&error)),
@@ -521,10 +532,13 @@ impl Studio {
                                 Tooltip::new("Open a terminal using this proxy").build(window, cx)
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.warning = crate::shell::open(port)
-                                    .err()
-                                    .map(|error| format!("Could not open Proxy Shell: {error}"));
-                                cx.notify();
+                                if let Feed::Live { bundle, .. } = &this.feed {
+                                    this.warning =
+                                        crate::shell::open(port, bundle.as_ref()).err().map(
+                                            |error| format!("Could not open Proxy Shell: {error}"),
+                                        );
+                                    cx.notify();
+                                }
                             }))
                     })
                     .when(shell_port.is_none(), |button| {
@@ -639,25 +653,17 @@ impl Render for Studio {
                 }
             }))
             .child(self.toolbar(window, cx))
-            .when_some(
-                match &self.feed {
-                    Feed::Failed(message) => Some(message.clone()),
-                    _ => self.warning.clone(),
-                },
-                |view, message| {
-                    view.child(
-                        div()
-                            .flex_shrink_0()
-                            .px(px(15.))
-                            .py(px(8.))
-                            .bg(rgb(RAISED))
-                            .border_b_1()
-                            .border_color(rgb(BORDER))
-                            .text_color(rgb(CORAL))
-                            .child(message),
-                    )
-                },
-            )
+            .children(self.feed.messages(self.warning.as_deref()).map(|message| {
+                div()
+                    .flex_shrink_0()
+                    .px(px(15.))
+                    .py(px(8.))
+                    .bg(rgb(RAISED))
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .text_color(rgb(CORAL))
+                    .child(message.to_owned())
+            }))
             .child(
                 div()
                     .flex()
@@ -677,5 +683,25 @@ impl Render for Studio {
                     })
                     .child(div().flex_1().min_w_0().child(panels)),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_busy_port_does_not_hide_the_recovery_warning() {
+        let busy = startup_error(&io::Error::from(io::ErrorKind::AddrInUse));
+        let feed = Feed::Failed(busy.clone());
+        let warning = "Could not restore the Windows system proxy";
+        assert_eq!(
+            feed.messages(Some(warning)).collect::<Vec<_>>(),
+            [busy.as_str(), warning]
+        );
+        assert_eq!(
+            Feed::Starting.messages(Some(warning)).collect::<Vec<_>>(),
+            [warning]
+        );
     }
 }
