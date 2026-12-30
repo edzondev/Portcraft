@@ -13,9 +13,17 @@ publish = false
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1", "http2", "server"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
+# Sin las features por defecto: `rustls` y `tokio-rustls` activarían `aws-lc-rs` además de `ring`.
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
 # `bundled` compila SQLite: Windows no trae una con la que enlazar.
 rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
+zeroize = "1"
 
 # gpui-component fija una versión exacta de gpui: hay que subir las tres a la vez.
 gpui = "=0.3.0"

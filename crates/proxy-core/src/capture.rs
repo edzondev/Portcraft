@@ -3,12 +3,13 @@
 //! Las entradas recientes viven en memoria; los cuerpos de más de 64 KB, en una base de datos
 //! SQLite temporal. Nada de esto sobrevive al cierre del store.
 //!
-//! Solo se capturan las peticiones que se reenvían: las que el proxy rechaza por su cuenta
-//! (`CONNECT` o una URL que no es `http://`) no aparecen.
+//! Solo se capturan las peticiones que el proxy ve y reenvía. No aparecen las que rechaza por su
+//! cuenta, los túneles `CONNECT` sin interceptar ni los clientes que no aceptan su certificado.
 //!
 //! Ningún método necesita un runtime de Tokio, así que se pueden llamar desde el ejecutor de GPUI.
 
 mod body;
+mod redact;
 mod storage;
 
 use std::{
@@ -26,7 +27,7 @@ pub use body::CapturedBody;
 pub(crate) use body::Tap;
 use storage::Storage;
 
-/// Texto que sustituye al valor de una cabecera sensible.
+/// Texto que sustituye a lo que se tapa en las cabeceras y en las URL.
 pub const REDACTED: &str = "[REDACTADO]";
 
 /// Cabeceras cuyo valor da acceso a una cuenta. `HeaderName` siempre está en minúsculas.
@@ -38,6 +39,9 @@ const SECRET_HEADERS: [&str; 6] = [
     "x-api-key",
     "api-key",
 ];
+
+/// Cabeceras con una URL, que puede llevar los mismos secretos que la de la petición.
+const URL_HEADERS: [&str; 3] = ["location", "content-location", "referer"];
 
 /// Eventos que puede acumular un suscriptor antes de empezar a perder los más antiguos.
 const EVENT_CAPACITY: usize = 1024;
@@ -53,8 +57,30 @@ pub struct CaptureConfig {
     pub max_body_size: u64,
     /// Carpeta de la base de datos temporal. Se crea si no existe.
     pub directory: PathBuf,
-    /// Sustituye por [`REDACTED`] los valores de las cabeceras con credenciales.
+    /// Sustituye por [`REDACTED`] los valores de las cabeceras con credenciales y, en las URL, los
+    /// de los parámetros sensibles (`access_token`, `code`, `password`…) y el `usuario:clave` que
+    /// puede ir antes del host.
     pub redact_secrets: bool,
+    /// Qué se guarda de los cuerpos. Es independiente de `redact_secrets`.
+    pub bodies: BodyPolicy,
+}
+
+/// Qué se guarda de los cuerpos. El tráfico se reenvía intacto en todos los casos.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BodyPolicy {
+    /// Tapa con `*`, sin cambiar la longitud, los textos y números de los campos sensibles en JSON
+    /// y en formularios `application/x-www-form-urlencoded`.
+    ///
+    /// Reconoce los campos por su nombre: contraseñas, tokens, claves de API y secretos y, solo en
+    /// formularios, también `code`, `key`, `sig` y `signature`. Si está comprimido, o si las
+    /// cabeceras dicen que es las dos cosas, no se puede revisar: se guarda su tamaño pero no su
+    /// contenido. Cualquier otro formato, incluido `multipart/form-data`, se guarda tal cual.
+    #[default]
+    RedactSecrets,
+    /// Guarda los cuerpos tal cual, con los secretos que lleven.
+    Full,
+    /// Guarda solo el tamaño.
+    Omit,
 }
 
 impl Default for CaptureConfig {
@@ -64,6 +90,7 @@ impl Default for CaptureConfig {
             max_body_size: 10 * 1024 * 1024,
             directory: env::temp_dir(),
             redact_secrets: true,
+            bodies: BodyPolicy::default(),
         }
     }
 }
@@ -72,11 +99,28 @@ impl Default for CaptureConfig {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ExchangeId(pub u64);
 
-/// Versión de HTTP que usó el cliente con el proxy.
+/// Esquema de la URL que pidió el cliente.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scheme {
+    Http,
+    Https,
+}
+
+impl fmt::Display for Scheme {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Http => "http",
+            Self::Https => "https",
+        })
+    }
+}
+
+/// Versión de HTTP que usó el cliente con el proxy. Con el origen siempre es HTTP/1.1.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Protocol {
     Http10,
     Http11,
+    Http2,
 }
 
 impl fmt::Display for Protocol {
@@ -84,6 +128,7 @@ impl fmt::Display for Protocol {
         f.write_str(match self {
             Self::Http10 => "HTTP/1.0",
             Self::Http11 => "HTTP/1.1",
+            Self::Http2 => "HTTP/2",
         })
     }
 }
@@ -103,9 +148,10 @@ pub struct ExchangeSummary {
     pub id: ExchangeId,
     pub started_at: SystemTime,
     pub method: String,
-    /// Host de la URL, con el puerto si lo lleva y sin credenciales.
+    pub scheme: Scheme,
+    /// Host de la URL, sin credenciales y con el puerto si lo lleva. En HTTPS se omite el 443.
     pub host: String,
-    /// Ruta con la query.
+    /// Ruta con la query, con los parámetros sensibles tapados.
     pub path: String,
     pub protocol: Protocol,
     /// Status que recibió el cliente. Falta mientras no hay respuesta.
@@ -162,6 +208,7 @@ struct Inner {
     max_entries: usize,
     max_body_size: u64,
     redact_secrets: bool,
+    bodies: BodyPolicy,
     storage: Storage,
     recent: Mutex<Recent>,
     events: broadcast::Sender<CaptureEvent>,
@@ -181,6 +228,7 @@ impl CaptureStore {
             max_entries: config.max_entries,
             max_body_size: config.max_body_size,
             redact_secrets: config.redact_secrets,
+            bodies: config.bodies,
             storage: Storage::open(config.directory).await?,
             recent: Mutex::new(Recent {
                 next_id: 0,
@@ -232,8 +280,16 @@ impl CaptureStore {
     }
 
     /// Registra una petición recién llegada y avisa a los suscriptores.
-    pub(crate) fn begin<B>(&self, request: &Request<B>, host: &HeaderValue) -> Arc<Exchange> {
-        let uri = request.uri();
+    pub(crate) fn begin<B>(
+        &self,
+        request: &Request<B>,
+        scheme: Scheme,
+        host: &HeaderValue,
+    ) -> Arc<Exchange> {
+        let path = request
+            .uri()
+            .path_and_query()
+            .map_or("/", |path| path.as_str());
         let mut recent = lock(&self.0.recent);
         let id = ExchangeId(recent.next_id);
         recent.next_id = recent.next_id.saturating_add(1);
@@ -241,15 +297,13 @@ impl CaptureStore {
             id,
             started_at: SystemTime::now(),
             method: request.method().to_string(),
+            scheme,
             host: String::from_utf8_lossy(host.as_bytes()).into_owned(),
-            path: uri
-                .path_and_query()
-                .map_or("/", |path| path.as_str())
-                .to_owned(),
-            protocol: if request.version() == Version::HTTP_10 {
-                Protocol::Http10
-            } else {
-                Protocol::Http11
+            path: self.copy_url(path),
+            protocol: match request.version() {
+                Version::HTTP_10 => Protocol::Http10,
+                Version::HTTP_2 => Protocol::Http2,
+                _ => Protocol::Http11,
             },
             status: None,
             duration_ms: None,
@@ -289,15 +343,29 @@ impl CaptureStore {
     fn copy_headers(&self, headers: &HeaderMap) -> Vec<Header> {
         headers
             .iter()
-            .map(|(name, value)| Header {
-                name: name.as_str().to_owned(),
-                value: if self.0.redact_secrets && SECRET_HEADERS.contains(&name.as_str()) {
-                    REDACTED.to_owned()
-                } else {
-                    String::from_utf8_lossy(value.as_bytes()).into_owned()
-                },
+            .map(|(name, value)| {
+                let name = name.as_str();
+                let value = String::from_utf8_lossy(value.as_bytes());
+                Header {
+                    name: name.to_owned(),
+                    value: if self.0.redact_secrets && SECRET_HEADERS.contains(&name) {
+                        REDACTED.to_owned()
+                    } else if URL_HEADERS.contains(&name) {
+                        self.copy_url(&value)
+                    } else {
+                        value.into_owned()
+                    },
+                }
             })
             .collect()
+    }
+
+    fn copy_url(&self, url: &str) -> String {
+        if self.0.redact_secrets {
+            redact::url(url)
+        } else {
+            url.to_owned()
+        }
     }
 
     fn emit(&self, event: CaptureEvent) {

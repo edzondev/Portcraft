@@ -7,10 +7,14 @@ use std::{
     task::{Context, Poll, ready},
 };
 
-use hyper::body::{Body, Bytes, Frame, Incoming, SizeHint};
+use hyper::{
+    HeaderMap,
+    body::{Body, Bytes, Frame, Incoming, SizeHint},
+};
 
 use super::{
-    Exchange, Side,
+    BodyPolicy, Exchange, Side,
+    redact::{self, BodyRedaction, Masker},
     storage::{BLOCK_SIZE, BodyKey, Storage},
 };
 use crate::error_chain;
@@ -50,8 +54,8 @@ impl CapturedBody {
         self.size
     }
 
-    /// Falta el final: la transferencia se cortó, el cuerpo superó el límite de captura o SQLite no
-    /// daba abasto.
+    /// Falta el final: la transferencia se cortó, el cuerpo superó el límite de captura, SQLite no
+    /// daba abasto o [`BodyPolicy`] impidió guardarlo.
     pub fn is_truncated(&self) -> bool {
         self.interrupted || self.captured_len() < self.size
     }
@@ -119,8 +123,23 @@ pub(crate) struct Tap {
 }
 
 impl Tap {
-    pub(crate) fn new(inner: Incoming, side: Side, exchange: Arc<Exchange>) -> Self {
+    /// `headers` son las del mensaje: dicen si el cuerpo puede llevar secretos reconocibles.
+    pub(crate) fn new(
+        inner: Incoming,
+        side: Side,
+        headers: &HeaderMap,
+        exchange: Arc<Exchange>,
+    ) -> Self {
         let store = &exchange.store.0;
+        let (room, masker) = match store.bodies {
+            BodyPolicy::Full => (store.max_body_size, None),
+            BodyPolicy::Omit => (0, None),
+            BodyPolicy::RedactSecrets => match redact::body(headers) {
+                BodyRedaction::Unneeded => (store.max_body_size, None),
+                BodyRedaction::Mask(masker) => (store.max_body_size, Some(masker)),
+                BodyRedaction::Impossible => (0, None),
+            },
+        };
         Self {
             inner,
             recorder: Recorder {
@@ -130,7 +149,8 @@ impl Tap {
                 },
                 storage: store.storage.clone(),
                 size: 0,
-                room: store.max_body_size,
+                room,
+                masker,
                 buffer: Vec::new(),
                 blocks: 0,
                 preview: Bytes::new(),
@@ -198,6 +218,8 @@ struct Recorder {
     size: u64,
     /// Bytes que aún se pueden guardar. A 0, el resto del cuerpo pasa sin copiarse.
     room: u64,
+    /// Tapa los secretos antes de copiar nada, para que no lleguen tampoco a SQLite.
+    masker: Option<Masker>,
     buffer: Vec<u8>,
     blocks: u64,
     preview: Bytes,
@@ -209,6 +231,12 @@ impl Recorder {
     fn record(&mut self, data: &[u8]) {
         self.size = self.size.saturating_add(data.len() as u64);
         let mut data = data.get(..to_usize(self.room)).unwrap_or(data);
+        let mut masked;
+        if let Some(masker) = &mut self.masker {
+            masked = data.to_vec();
+            masker.mask(&mut masked);
+            data = &masked;
+        }
         while !data.is_empty() {
             if self.buffer.len() >= BLOCK_SIZE && !self.flush() {
                 // Se guarda un prefijo del cuerpo, nunca un cuerpo con huecos.
