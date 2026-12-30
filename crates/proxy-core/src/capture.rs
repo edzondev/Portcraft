@@ -27,7 +27,7 @@ pub use body::CapturedBody;
 pub(crate) use body::Tap;
 use storage::Storage;
 
-/// Texto que sustituye al valor de una cabecera o de un parámetro sensible.
+/// Texto que sustituye a lo que se tapa en las cabeceras y en las URL.
 pub const REDACTED: &str = "[REDACTADO]";
 
 /// Cabeceras cuyo valor da acceso a una cuenta. `HeaderName` siempre está en minúsculas.
@@ -40,7 +40,7 @@ const SECRET_HEADERS: [&str; 6] = [
     "api-key",
 ];
 
-/// Cabeceras con una URL, que puede llevar en la query los mismos secretos que la petición.
+/// Cabeceras con una URL, que puede llevar los mismos secretos que la de la petición.
 const URL_HEADERS: [&str; 3] = ["location", "content-location", "referer"];
 
 /// Eventos que puede acumular un suscriptor antes de empezar a perder los más antiguos.
@@ -57,8 +57,9 @@ pub struct CaptureConfig {
     pub max_body_size: u64,
     /// Carpeta de la base de datos temporal. Se crea si no existe.
     pub directory: PathBuf,
-    /// Sustituye por [`REDACTED`] los valores de las cabeceras con credenciales y de los parámetros
-    /// sensibles de las URL (`access_token`, `code`, `password`…).
+    /// Sustituye por [`REDACTED`] los valores de las cabeceras con credenciales y, en las URL, los
+    /// de los parámetros sensibles (`access_token`, `code`, `password`…) y el `usuario:clave` que
+    /// puede ir antes del host.
     pub redact_secrets: bool,
     /// Qué se guarda de los cuerpos. Es independiente de `redact_secrets`.
     pub bodies: BodyPolicy,
@@ -71,9 +72,9 @@ pub enum BodyPolicy {
     /// y en formularios `application/x-www-form-urlencoded`.
     ///
     /// Reconoce los campos por su nombre: contraseñas, tokens, claves de API y secretos y, solo en
-    /// formularios, también `code`, `key`, `sig` y `signature`. Un JSON o un formulario comprimido
-    /// no se puede revisar, así que se guarda su tamaño pero no su contenido. Cualquier otro
-    /// formato, incluido `multipart/form-data`, se guarda tal cual.
+    /// formularios, también `code`, `key`, `sig` y `signature`. Si está comprimido, o si las
+    /// cabeceras dicen que es las dos cosas, no se puede revisar: se guarda su tamaño pero no su
+    /// contenido. Cualquier otro formato, incluido `multipart/form-data`, se guarda tal cual.
     #[default]
     RedactSecrets,
     /// Guarda los cuerpos tal cual, con los secretos que lleven.

@@ -5,6 +5,7 @@ use std::{
     fs::{self, File},
     io::{self, Write},
     net::IpAddr,
+    ops::Deref,
     path::{Path, PathBuf},
     process, ptr, slice,
     sync::{
@@ -25,6 +26,7 @@ use windows_sys::Win32::{
         CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
     },
 };
+use zeroize::{Zeroize, Zeroizing};
 
 /// Certificado y clave privada juntos y cifrados: así no pueden quedar desparejados.
 const FILE_NAME: &str = "portcraft-ca.dat";
@@ -147,12 +149,18 @@ fn ca_params() -> CertificateParams {
     params
 }
 
-fn generate_pem() -> io::Result<String> {
+/// El texto se borra de la memoria al soltarlo. Las copias que hacen `rcgen` y `pem` por dentro, no.
+fn generate_pem() -> io::Result<Zeroizing<String>> {
     let key = KeyPair::generate().map_err(io::Error::other)?;
     let mut params = ca_params();
     set_validity(&mut params, CA_DAYS);
-    let certificate = params.self_signed(&key).map_err(io::Error::other)?;
-    Ok(format!("{}{}", certificate.pem(), key.serialize_pem()))
+    let certificate = params.self_signed(&key).map_err(io::Error::other)?.pem();
+    let key = Zeroizing::new(key.serialize_pem());
+    // Con sitio para todo desde el principio: si creciera, dejaría atrás una copia sin borrar.
+    let mut pem = Zeroizing::new(String::with_capacity(certificate.len() + key.len()));
+    pem.push_str(&certificate);
+    pem.push_str(&key);
+    Ok(pem)
 }
 
 /// Empieza un día antes por si el reloj de otro dispositivo va atrasado.
@@ -175,7 +183,8 @@ fn load_or_create(directory: &Path) -> io::Result<CertificateAuthority> {
     let encrypted = protect(generate_pem()?.as_bytes())?;
     let number = NEXT_TEMPORARY.fetch_add(1, Ordering::Relaxed);
     let temporary = directory.join(format!("{FILE_NAME}.{}-{number}.tmp", process::id()));
-    let mut file = File::create(&temporary)?;
+    // Si ya hay un archivo con ese nombre no es nuestro: mejor fallar que escribir en él.
+    let mut file = File::create_new(&temporary)?;
     let written = file.write_all(&encrypted).and_then(|()| file.sync_all());
     drop(file);
     // El enlace publica el archivo ya completo y, al contrario que `rename`, falla si otro Portcraft
@@ -192,11 +201,11 @@ fn load_or_create(directory: &Path) -> io::Result<CertificateAuthority> {
 fn load(path: &Path) -> io::Result<CertificateAuthority> {
     let pem = unprotect(&fs::read(path)?)
         .map_err(|error| invalid(format!("no se pudo descifrar {}: {error}", path.display())))?;
-    CertificateAuthority::from_pem(&String::from_utf8(pem).map_err(invalid)?)
+    CertificateAuthority::from_pem(str::from_utf8(&pem).map_err(invalid)?)
 }
 
 /// Cifra con la clave del usuario de Windows.
-fn protect(data: &[u8]) -> io::Result<Vec<u8>> {
+fn protect(data: &[u8]) -> io::Result<Output> {
     let input = blob(data)?;
     let mut output = CRYPT_INTEGER_BLOB::default();
     // SAFETY: `input` apunta a `data`, que sigue vivo y la función no modifica; los punteros nulos
@@ -215,7 +224,7 @@ fn protect(data: &[u8]) -> io::Result<Vec<u8>> {
     take_output(ok, &output)
 }
 
-fn unprotect(data: &[u8]) -> io::Result<Vec<u8>> {
+fn unprotect(data: &[u8]) -> io::Result<Output> {
     let input = blob(data)?;
     let mut output = CRYPT_INTEGER_BLOB::default();
     // SAFETY: como en `protect`.
@@ -240,17 +249,123 @@ fn blob(data: &[u8]) -> io::Result<CRYPT_INTEGER_BLOB> {
     })
 }
 
-/// Copia y libera el resultado de DPAPI. `ok` es lo que devolvió la función que lo rellenó.
-fn take_output(ok: i32, output: &CRYPT_INTEGER_BLOB) -> io::Result<Vec<u8>> {
+/// Se queda con el resultado de DPAPI. `ok` es lo que devolvió la función que lo rellenó.
+fn take_output(ok: i32, output: &CRYPT_INTEGER_BLOB) -> io::Result<Output> {
     if ok == 0 {
         return Err(io::Error::last_os_error());
     }
-    let len = usize::try_from(output.cbData).map_err(invalid)?;
-    // SAFETY: la función tuvo éxito, así que `pbData` apunta a `cbData` bytes reservados con
-    // `LocalAlloc` que ahora son nuestros. Se copian antes de liberarlos, una sola vez.
-    unsafe {
-        let data = slice::from_raw_parts(output.pbData, len).to_vec();
-        LocalFree(output.pbData.cast());
-        Ok(data)
+    Ok(Output {
+        data: output.pbData,
+        len: usize::try_from(output.cbData).map_err(invalid)?,
+    })
+}
+
+/// Memoria que reservó DPAPI. Puede tener la clave en claro, así que se borra antes de liberarla y se
+/// lee sin copiarla a otro sitio.
+struct Output {
+    data: *mut u8,
+    len: usize,
+}
+
+impl Deref for Output {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        // Sin datos puede no haber puntero, y un slice no admite uno nulo ni con longitud 0.
+        if self.len == 0 || self.data.is_null() {
+            return &[];
+        }
+        // SAFETY: `data` apunta a los `len` bytes que escribió DPAPI, que son de `self` y solo se
+        // liberan al soltarlo.
+        unsafe { slice::from_raw_parts(self.data, self.len) }
+    }
+}
+
+impl Drop for Output {
+    fn drop(&mut self) {
+        if !self.is_empty() {
+            // SAFETY: como en `deref`, que ya descartó el puntero nulo, y nadie más los está usando.
+            unsafe { slice::from_raw_parts_mut(self.data, self.len) }.zeroize();
+        }
+        // SAFETY: DPAPI reserva con `LocalAlloc` y esto solo se libera aquí. Con un puntero nulo no
+        // hace nada.
+        unsafe { LocalFree(self.data.cast()) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::env;
+
+    use windows_sys::Win32::System::{
+        Diagnostics::Debug::ReadProcessMemory, Threading::GetCurrentProcess,
+    };
+
+    use super::*;
+
+    /// Si el contenido de `secret` sigue en memoria después de soltarlo. Leer memoria liberada desde
+    /// Rust no es válido, así que la copia Windows.
+    fn survives(secret: impl Deref<Target: AsRef<[u8]>>) -> bool {
+        let original = (*secret).as_ref().to_vec();
+        let address = (*secret).as_ref().as_ptr();
+        // Se reserva antes de soltarlo para que no ocupe su sitio.
+        let mut found = vec![0; original.len()];
+        drop(secret);
+        // SAFETY: `found` tiene sitio para lo que se pide. Si `address` ya no se puede leer, la
+        // función falla y no copia nada.
+        unsafe {
+            ReadProcessMemory(
+                GetCurrentProcess(),
+                address.cast(),
+                found.as_mut_ptr().cast(),
+                found.len(),
+                ptr::null_mut(),
+            )
+        };
+        // El sistema usa el principio de los bloques libres para enlazarlos.
+        let half = original.len() / 2;
+        found[half..] == original[half..]
+    }
+
+    #[test]
+    fn secrets_are_wiped_before_being_freed() {
+        let secret = [b'x'; 512];
+        let decrypted = unprotect(&protect(&secret).unwrap()).unwrap();
+        assert_eq!(*decrypted, secret);
+        assert!(!survives(decrypted), "queda el resultado de DPAPI");
+        assert!(
+            !survives(generate_pem().unwrap()),
+            "queda el PEM con la clave"
+        );
+    }
+
+    /// Sin datos no tiene por qué haber puntero, y un slice no admite uno nulo.
+    #[test]
+    fn output_without_data_is_empty() {
+        for len in [0, 4] {
+            let output = CRYPT_INTEGER_BLOB {
+                cbData: len,
+                pbData: ptr::null_mut(),
+            };
+            assert!(take_output(1, &output).unwrap().is_empty());
+        }
+        assert!(unprotect(&protect(b"").unwrap()).unwrap().is_empty());
+    }
+
+    /// Un archivo que ya estaba ahí lo puso otro: ni se pisa ni se usa para guardar la CA.
+    #[test]
+    fn existing_temporary_file_is_not_reused() {
+        let directory = env::temp_dir().join(format!("portcraft-ca-{}", process::id()));
+        fs::create_dir_all(&directory).unwrap();
+        let number = NEXT_TEMPORARY.load(Ordering::Relaxed);
+        let temporary = directory.join(format!("{FILE_NAME}.{}-{number}.tmp", process::id()));
+        fs::write(&temporary, "ajeno").unwrap();
+
+        let created = load_or_create(&directory);
+        let files = fs::read_dir(&directory).unwrap().count();
+        let content = fs::read(&temporary);
+        fs::remove_dir_all(&directory).unwrap();
+        assert_eq!(created.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!((files, content.unwrap()), (1, b"ajeno".to_vec()));
     }
 }

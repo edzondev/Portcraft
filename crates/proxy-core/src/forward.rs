@@ -36,7 +36,7 @@ use crate::{
     capture::{CaptureStore, Exchange, Scheme, Side, Tap},
     error_chain,
     origin::OriginConnector,
-    tls::Interceptor,
+    tls::{Interceptor, normalize_host},
 };
 
 pub(crate) type ResponseBody = Either<Tap, Full<Bytes>>;
@@ -151,11 +151,7 @@ impl Forwarder {
                 )
             })?;
         // `example.com.` es el mismo host, pero un certificado no puede llevar el punto final.
-        let host = authority
-            .host()
-            .trim_matches(['[', ']'])
-            .trim_end_matches('.')
-            .to_ascii_lowercase();
+        let host = normalize_host(authority.host());
         if let Some(interceptor) = &self.interceptor
             && interceptor.intercepts(&host)
         {

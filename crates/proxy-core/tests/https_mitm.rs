@@ -416,6 +416,27 @@ async fn bypassed_host_is_not_intercepted() {
     assert!(handshake(stream, "127.0.0.1", &root, &[]).await.is_err());
 }
 
+/// Un host excluido se puede escribir como en una URL, con mayúsculas o con el punto final.
+#[tokio::test]
+async fn bypass_hosts_match_however_they_are_written() {
+    let closed = {
+        let listener = TcpListener::bind(LOOPBACK).await.unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let (proxy, _) = start_with("bypass_spelling", None, |config| {
+        config.connect_timeout = Duration::from_millis(200);
+        config.https.as_mut().unwrap().bypass_hosts =
+            vec!["[::1]".to_owned(), "LocalHost.".to_owned()];
+    })
+    .await;
+
+    for host in ["[::1]", "localhost"] {
+        let (head, _) = connect(&proxy, &format!("{host}:{closed}")).await;
+        // Un host excluido se conecta antes de responder y aquí falla. Uno interceptado, no.
+        assert!(head.starts_with("HTTP/1.1 50"), "{host}: {head}");
+    }
+}
+
 /// Sin una CA que el cliente conozca, interceptar solo rompería las conexiones.
 #[tokio::test]
 async fn without_https_config_connect_is_a_plain_tunnel() {
@@ -629,6 +650,58 @@ async fn http2_client_that_leaves_ends_its_exchanges() {
     assert!(matches!(next(&mut events).await, CaptureEvent::Started(_)));
     connection.abort();
     assert!(matches!(next(&mut events).await, CaptureEvent::Failed(_)));
+}
+
+/// Cada petición puede abrir su propia conexión con el origen. El límite tiene que valer también para
+/// un cliente que no haga caso del que anuncia el proxy, y por eso este escribe los frames a mano.
+#[tokio::test]
+async fn http2_streams_per_connection_are_limited() {
+    const MAX_STREAMS: u32 = 128;
+    const RST_STREAM: u8 = 3;
+    const REFUSED_STREAM: u32 = 7;
+    // Nadie acepta sus conexiones: las peticiones siguen en curso durante todo el test.
+    let origin = TcpListener::bind(LOOPBACK).await.unwrap();
+    let host = origin.local_addr().unwrap().to_string();
+    let (proxy, root) = start("http2_streams", None).await;
+    let mut events = proxy.captures().subscribe();
+    let mut stream = open(&proxy, &host, &root, &["h2"]).await;
+
+    // El saludo de HTTP/2 con un SETTINGS vacío y, por cada petición, un HEADERS que la termina.
+    let mut sent = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0".to_vec();
+    let length = u8::try_from(host.len()).unwrap();
+    // GET, https y `/` por su índice en la tabla de HPACK, y `:authority` sin comprimir.
+    let headers = [&[0x82, 0x87, 0x84, 0x01, length], host.as_bytes()].concat();
+    for n in 0..=MAX_STREAMS {
+        sent.extend([0, 0, length + 5, 0x01, 0x05]);
+        sent.extend((2 * n + 1).to_be_bytes());
+        sent.extend(&headers);
+    }
+    stream.write_all(&sent).await.unwrap();
+
+    let refused = timeout(LIMIT, async {
+        loop {
+            // Longitud (3 bytes), tipo, flags y número de stream (4 bytes).
+            let mut head = [0; 9];
+            stream.read_exact(&mut head).await.unwrap();
+            let [_, high, low, kind, _, id @ ..] = head;
+            let mut payload = vec![0; usize::from(u16::from_be_bytes([high, low]))];
+            stream.read_exact(&mut payload).await.unwrap();
+            if kind == RST_STREAM {
+                return (u32::from_be_bytes(id), payload);
+            }
+        }
+    })
+    .await
+    .expect("el proxy aceptó todas las peticiones");
+    // Solo se rechaza la última.
+    assert_eq!(
+        refused,
+        (2 * MAX_STREAMS + 1, REFUSED_STREAM.to_be_bytes().to_vec())
+    );
+    for _ in 0..MAX_STREAMS {
+        assert!(matches!(next(&mut events).await, CaptureEvent::Started(_)));
+    }
+    assert!(events.try_recv().is_err());
 }
 
 /// El TLS guarda datos pendientes de enviar: el plazo de escritura tiene que contar también esos.

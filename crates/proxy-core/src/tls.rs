@@ -25,7 +25,8 @@ pub struct HttpsConfig {
     /// Hosts que atraviesan el proxy sin interceptarse ni capturarse, por ejemplo porque su
     /// aplicación solo acepta un certificado concreto (*certificate pinning*).
     ///
-    /// `example.com` excluye solo ese host y `*.example.com`, todos sus subdominios.
+    /// `example.com` excluye solo ese host y `*.example.com`, todos sus subdominios. No importan las
+    /// mayúsculas, el punto final ni los corchetes de una IPv6.
     pub bypass_hosts: Vec<String>,
     /// Certificados raíz en DER que se aceptan de los orígenes, además de los de Windows y los de
     /// Mozilla. El certificado del origen se verifica siempre.
@@ -75,11 +76,20 @@ pub(crate) fn origin_config(extra_roots: &[Vec<u8>]) -> io::Result<ClientConfig>
     Ok(config)
 }
 
+/// `EXAMPLE.com.` y `example.com` son el mismo host, igual que `[::1]` y `::1`. El destino de un
+/// túnel y los hosts excluidos pasan por aquí: si no, una exclusión podría no aplicarse.
+pub(crate) fn normalize_host(host: &str) -> String {
+    host.trim()
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
 /// Decide qué se intercepta y prepara el TLS con el cliente.
 #[derive(Debug)]
 pub(crate) struct Interceptor {
     ca: CertificateAuthority,
-    /// En minúsculas, como los hosts con los que se compara.
+    /// Normalizados, como los hosts con los que se comparan.
     bypass_hosts: Vec<String>,
     leaves: Mutex<LeafCache>,
 }
@@ -91,13 +101,13 @@ impl Interceptor {
             bypass_hosts: config
                 .bypass_hosts
                 .iter()
-                .map(|host| host.to_ascii_lowercase())
+                .map(|host| normalize_host(host))
                 .collect(),
             leaves: Mutex::default(),
         }
     }
 
-    /// `host` va en minúsculas y sin corchetes.
+    /// `host` ya pasó por [`normalize_host`].
     pub(crate) fn intercepts(&self, host: &str) -> bool {
         !self
             .bypass_hosts
@@ -213,6 +223,20 @@ mod tests {
             ("a.b.pinned.dev", false),
             ("pinned.dev", true),
             ("notpinned.dev", true),
+        ] {
+            assert_eq!(interceptor.intercepts(host), intercepted, "{host}");
+        }
+    }
+
+    /// Se escriben como en una URL o como salgan al copiarlos de otro sitio.
+    #[test]
+    fn bypass_hosts_are_normalized() {
+        let interceptor = interceptor(&["example.com.", "[::1]", " *.Pinned.dev. "]);
+        for (host, intercepted) in [
+            ("example.com", false),
+            ("www.example.com", true),
+            ("::1", false),
+            ("a.pinned.dev", false),
         ] {
             assert_eq!(interceptor.intercepts(host), intercepted, "{host}");
         }

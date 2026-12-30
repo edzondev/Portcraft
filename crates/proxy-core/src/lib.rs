@@ -68,11 +68,15 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 const CLOSE_GRACE: Duration = Duration::from_secs(2);
 /// Evita consumir una CPU entera si `accept` falla de forma continuada.
 const ACCEPT_RETRY: Duration = Duration::from_millis(50);
+/// Peticiones a la vez en una conexión HTTP/2. Cada una puede abrir su propia conexión con el
+/// origen. Es explícito porque el límite por defecto de hyper puede cambiar entre versiones.
+const MAX_HTTP2_STREAMS: u32 = 128;
 
 /// Límites del proxy y tratamiento de HTTPS.
 #[derive(Clone, Debug)]
 pub struct ProxyConfig {
-    /// Conexiones de clientes atendidas a la vez (al menos una). Las demás esperan su turno.
+    /// Conexiones de clientes atendidas a la vez (al menos una). Las demás esperan su turno. Una
+    /// conexión HTTP/2 admite hasta 128 peticiones a la vez.
     pub max_connections: usize,
     /// Plazo para conectar con el origen, y otro igual para el handshake si es HTTPS. Al agotarse,
     /// el cliente recibe un 504. También limita el handshake del cliente con el proxy.
@@ -327,6 +331,7 @@ where
             .auto_date_header(false)
             // Los 16 KB por defecto no dan para algunas cookies que HTTP/1.1 sí deja pasar.
             .max_header_list_size(256 * 1024)
+            .max_concurrent_streams(MAX_HTTP2_STREAMS)
             .serve_connection(TokioIo::new(stream), service)
     );
     select! {

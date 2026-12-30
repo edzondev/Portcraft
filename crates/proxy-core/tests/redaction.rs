@@ -128,6 +128,28 @@ async fn sensitive_query_parameters_are_redacted() {
     }
 }
 
+/// Un `%` que no forma un escape válido no puede esconder el nombre que lo sigue.
+#[tokio::test]
+async fn invalid_percent_escapes_do_not_hide_secrets() {
+    let form = "%token=secreto&a%gpassword=secreto&%%74oken=secreto&b%=1";
+    let detail = capture(
+        "invalid_escapes",
+        |_| {},
+        &format!("/?{form}"),
+        (FORM.0, form.as_bytes()),
+        ("", b""),
+    )
+    .await;
+    assert_eq!(
+        detail.summary.path,
+        "/?%token=[REDACTADO]&a%gpassword=[REDACTADO]&%%74oken=[REDACTADO]&b%=1"
+    );
+    assert_eq!(
+        detail.request_body.preview(),
+        b"%token=*******&a%gpassword=*******&%%74oken=*******&b%=1"
+    );
+}
+
 /// El código de un callback OAuth viaja antes en `Location` y después en `Referer`.
 #[tokio::test]
 async fn urls_in_headers_are_redacted() {
@@ -150,6 +172,31 @@ async fn urls_in_headers_are_redacted() {
         name: "location".into(),
         value: "https://app.example/cb?state=1#access_token=[REDACTADO]&x=1".into(),
     }));
+}
+
+/// `https://usuario:clave@host/` es una credencial aunque no haya nada que tapar en la query.
+#[tokio::test]
+async fn credentials_in_header_urls_are_redacted() {
+    let detail = capture(
+        "url_credentials",
+        |_| {},
+        "/",
+        (
+            "Referer: https://ana:s3creto@app.example/cb?code=abc&state=1\r\n",
+            b"",
+        ),
+        ("Location: https://ana:s3creto@app.example:8443/\r\n", b""),
+    )
+    .await;
+    assert!(detail.request_headers.contains(&Header {
+        name: "referer".into(),
+        value: "https://[REDACTADO]@app.example/cb?code=[REDACTADO]&state=1".into(),
+    }));
+    assert!(detail.response_headers.contains(&Header {
+        name: "location".into(),
+        value: "https://[REDACTADO]@app.example:8443/".into(),
+    }));
+    assert!(!format!("{detail:?}").contains("s3creto"), "{detail:?}");
 }
 
 #[tokio::test]
@@ -229,6 +276,44 @@ async fn compressed_json_is_not_stored_when_redacting() {
     let full = |config: &mut CaptureConfig| config.bodies = BodyPolicy::Full;
     let detail = capture("body_gzip_full", full, "/", ("", b""), gzip).await;
     assert_eq!(detail.response_body.preview(), gzip.1);
+}
+
+/// Con varios `Content-Type` cada programa hace caso a uno distinto, así que cuentan todos.
+#[tokio::test]
+async fn repeated_content_types_do_not_hide_secrets() {
+    let form = format!("Content-Type: text/plain\r\n{}", FORM.0);
+    let json = format!("Content-Type: text/plain\r\n{}", JSON.0);
+    let detail = capture(
+        "body_repeated_type",
+        |_| {},
+        "/",
+        (&form, FORM.1),
+        (&json, JSON.1),
+    )
+    .await;
+    assert_eq!(
+        detail.request_body.preview(),
+        b"user=ana&password=***&code=****"
+    );
+    assert_eq!(
+        detail.response_body.preview(),
+        br#"{"accessToken" : "****", "code": "E1", "id": 7}"#
+    );
+
+    // Si puede ser las dos cosas, no se sabe qué tapar.
+    let both = format!("{}{}", JSON.0, FORM.0);
+    let detail = capture(
+        "body_conflicting_type",
+        |_| {},
+        "/",
+        (&both, FORM.1),
+        (&both, JSON.1),
+    )
+    .await;
+    for (body, sent) in [(detail.request_body, FORM), (detail.response_body, JSON)] {
+        assert_eq!(body.size(), sent.1.len() as u64);
+        assert!(body.preview().is_empty() && body.is_truncated());
+    }
 }
 
 #[tokio::test]

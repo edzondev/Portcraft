@@ -1,5 +1,7 @@
 //! Tapa credenciales en las URL y en los cuerpos que se guardan.
 
+use std::borrow::Cow;
+
 use hyper::{
     HeaderMap,
     header::{CONTENT_ENCODING, CONTENT_TYPE},
@@ -43,27 +45,45 @@ fn is_secret(name: &[u8], more: &[&str]) -> bool {
         })
 }
 
-fn percent_decode(text: &[u8]) -> Vec<u8> {
+/// Un `%` sin dos dígitos hexadecimales detrás se queda como está y no se lleva lo que lo sigue.
+fn percent_decode(mut text: &[u8]) -> Vec<u8> {
+    let digit = |byte: u8| char::from(byte).to_digit(16);
     let mut decoded = Vec::with_capacity(text.len());
-    let mut bytes = text.iter().copied();
-    while let Some(byte) = bytes.next() {
-        let mut digit = || char::from(bytes.next()?).to_digit(16);
-        decoded.push(if byte == b'%' {
-            digit()
-                .zip(digit())
+    while let [byte, rest @ ..] = text {
+        let escape = match text {
+            [b'%', high, low, rest @ ..] => digit(*high)
+                .zip(digit(*low))
                 .and_then(|(high, low)| u8::try_from(high * 16 + low).ok())
-                .unwrap_or(byte)
-        } else {
-            byte
-        });
+                .map(|byte| (byte, rest)),
+            _ => None,
+        };
+        let (byte, rest) = escape.unwrap_or((*byte, rest));
+        decoded.push(byte);
+        text = rest;
     }
     decoded
 }
 
-/// Sustituye los valores sensibles de la query y del fragmento; el resto queda igual.
+/// Cambia `https://usuario:clave@host/…` por `https://[REDACTADO]@host/…`. `None` si no hay
+/// credenciales.
+fn without_userinfo(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    // Más adelante sería de otra URL, que viaja en la ruta o en un parámetro.
+    if scheme.contains(['/', '?', '#']) {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let (userinfo, _) = authority.rsplit_once('@')?;
+    let host_onwards = rest.strip_prefix(userinfo)?;
+    Some(format!("{scheme}://{REDACTED}{host_onwards}"))
+}
+
+/// Sustituye las credenciales que van antes del host y los valores sensibles de la query y del
+/// fragmento; el resto queda igual.
 pub(super) fn url(url: &str) -> String {
+    let url = without_userinfo(url).map_or(Cow::Borrowed(url), Cow::Owned);
     let Some(start) = url.find(['?', '#']) else {
-        return url.to_owned();
+        return url.into_owned();
     };
     let (base, params) = url.split_at(start.saturating_add(1));
     let mut redacted = base.to_owned();
@@ -93,38 +113,44 @@ pub(super) enum BodyRedaction {
     /// No es JSON ni un formulario.
     Unneeded,
     Mask(Masker),
-    /// Es JSON o un formulario, pero comprimido: no se puede saber qué contiene.
+    /// Está comprimido, o las cabeceras dicen que es JSON y también un formulario: no se puede saber
+    /// qué hay que tapar.
     Impossible,
 }
 
 pub(super) fn body(headers: &HeaderMap) -> BodyRedaction {
-    let content_type = headers
-        .get(CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(';').next())
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase();
-    // También `application/problem+json` y `application/x-ndjson`.
-    let state = if content_type.ends_with("json") {
-        State::Json(Json::Outside)
-    } else if content_type == "application/x-www-form-urlencoded" {
-        State::Form(Form::Name)
-    } else {
-        return BodyRedaction::Unneeded;
-    };
+    let (mut json, mut form) = (false, false);
+    // Solo debería haber un tipo, pero pueden llegar varios, en cabeceras distintas o juntos en una,
+    // y cada programa hace caso a uno (RFC 9110 §8.3). Cuentan todos.
+    for content_type in headers
+        .get_all(CONTENT_TYPE)
+        .iter()
+        .flat_map(|value| value.as_bytes().split(|byte| *byte == b','))
+    {
+        let name = content_type
+            .split(|byte| *byte == b';')
+            .next()
+            .unwrap_or_default()
+            .trim_ascii()
+            .to_ascii_lowercase();
+        // También `application/problem+json` y `application/x-ndjson`.
+        json |= name.ends_with(b"json");
+        form |= name == b"application/x-www-form-urlencoded";
+    }
     let compressed = headers
         .get_all(CONTENT_ENCODING)
         .iter()
         .any(|encoding| !encoding.as_bytes().eq_ignore_ascii_case(b"identity"));
-    if compressed {
-        BodyRedaction::Impossible
-    } else {
-        BodyRedaction::Mask(Masker {
-            state,
-            name: Vec::new(),
-        })
-    }
+    let state = match (json, form) {
+        (false, false) => return BodyRedaction::Unneeded,
+        (true, false) if !compressed => State::Json(Json::Outside),
+        (false, true) if !compressed => State::Form(Form::Name),
+        _ => return BodyRedaction::Impossible,
+    };
+    BodyRedaction::Mask(Masker {
+        state,
+        name: Vec::new(),
+    })
 }
 
 /// Tapa con `*` los valores sensibles de un cuerpo que llega a trozos.
@@ -318,5 +344,93 @@ mod tests {
         );
         assert_eq!(url("/a=token/%zz"), "/a=token/%zz");
         assert_eq!(url("/?%zz=1&%=2&%4"), "/?%zz=1&%=2&%4");
+    }
+
+    /// Un `%` suelto no puede esconder las letras que lo siguen.
+    #[test]
+    fn invalid_percent_escapes_do_not_hide_names() {
+        for name in ["%token", "a%gpassword", "%%74oken"] {
+            assert_eq!(
+                url(&format!("/?{name}=secreto&b=1")),
+                format!("/?{name}={REDACTED}&b=1")
+            );
+            assert_eq!(
+                masked(
+                    "application/x-www-form-urlencoded",
+                    &format!("{name}=secreto&b=1")
+                ),
+                format!("{name}=*******&b=1")
+            );
+        }
+    }
+
+    #[test]
+    fn url_credentials() {
+        for (original, expected) in [
+            (
+                "https://ana:clave@a.example:8443/x?y=1",
+                "https://[REDACTADO]@a.example:8443/x?y=1",
+            ),
+            ("ftp://ana@a.example", "ftp://[REDACTADO]@a.example"),
+            // La contraseña puede llevar arrobas sin codificar: el host va tras la última.
+            (
+                "https://ana:cl@ve@a.example?token=x#code=y",
+                "https://[REDACTADO]@a.example?token=[REDACTADO]#code=[REDACTADO]",
+            ),
+        ] {
+            assert_eq!(url(original), expected);
+        }
+        // Estas arrobas no separan credenciales.
+        for same in [
+            "https://a.example/@ana",
+            "https://a.example?correo=ana@b.example",
+            "https://a.example#ana@b.example",
+            "/salir?a=https://b.example&correo=ana@c.example",
+            "mailto:ana@a.example",
+        ] {
+            assert_eq!(url(same), same);
+        }
+    }
+
+    #[test]
+    fn repeated_content_types() {
+        const JSON: &str = "application/json";
+        const FORM: &str = "application/x-www-form-urlencoded";
+        let redaction = |types: &[&str], encoding: Option<&str>| {
+            let mut headers = HeaderMap::new();
+            for value in types {
+                headers.append(CONTENT_TYPE, value.parse().unwrap());
+            }
+            if let Some(encoding) = encoding {
+                headers.insert(CONTENT_ENCODING, encoding.parse().unwrap());
+            }
+            match super::body(&headers) {
+                BodyRedaction::Unneeded => "guardar",
+                BodyRedaction::Impossible => "descartar",
+                BodyRedaction::Mask(masker) => match masker.state {
+                    State::Json(_) => "json",
+                    State::Form(_) => "formulario",
+                },
+            }
+        };
+        for (types, expected) in [
+            (&["text/plain", JSON][..], "json"),
+            (&[JSON, "text/plain"], "json"),
+            (&["text/plain", FORM], "formulario"),
+            (&[JSON, "application/problem+json; charset=utf-8"], "json"),
+            (&[JSON, FORM], "descartar"),
+            (&[FORM, "text/plain", JSON], "descartar"),
+            (&["text/plain", "image/png"], "guardar"),
+            // Un intermediario puede juntar las cabeceras en una.
+            (&["application/json, text/plain"], "json"),
+            (
+                &["application/json, application/x-www-form-urlencoded"],
+                "descartar",
+            ),
+        ] {
+            assert_eq!(redaction(types, None), expected, "{types:?}");
+        }
+        assert_eq!(redaction(&["text/plain", JSON], Some("br")), "descartar");
+        assert_eq!(redaction(&["text/plain"], Some("br")), "guardar");
     }
 }
