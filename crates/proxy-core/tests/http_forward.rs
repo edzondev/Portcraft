@@ -178,7 +178,8 @@ async fn unforwardable_requests_get_an_error_response() {
     for (target, status) in [
         ("GET /sin-origen".to_owned(), 400),
         ("GET https://example.com/".to_owned(), 400),
-        ("CONNECT example.com:443".to_owned(), 501),
+        ("CONNECT sin-puerto".to_owned(), 400),
+        (format!("CONNECT {closed}"), 502),
         (format!("GET http://{closed}/"), 502),
     ] {
         let request = format!("{target} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");

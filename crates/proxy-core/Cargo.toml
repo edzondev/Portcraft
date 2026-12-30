@@ -10,10 +10,16 @@ publish.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
+rcgen.workspace = true
 rusqlite.workspace = true
+rustls.workspace = true
+rustls-native-certs.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
 # Solo el trait que hyper-util exige a un conector propio; hyper-util ya lo trae.
 tower-service = "0.3"
+webpki-roots.workspace = true
+windows-sys.workspace = true
 
 [lints]
 workspace = true
