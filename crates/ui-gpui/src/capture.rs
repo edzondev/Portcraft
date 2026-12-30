@@ -34,7 +34,9 @@ impl Capture {
         capture.resync();
         capture
     }
+}
 
+impl TrafficSource for Capture {
     /// Vuelve a empezar desde el contenido del store. Se suscribe antes de leerlo: un cambio
     /// entre los dos pasos llega repetido, pero no se pierde.
     fn resync(&mut self) {
@@ -44,9 +46,7 @@ impl Capture {
             self.next_id = self.next_id.max(last.id.saturating_add(1));
         }
     }
-}
 
-impl TrafficSource for Capture {
     fn poll(&mut self) -> Vec<UiExchangeSummary> {
         let mut rows = mem::take(&mut self.snapshot);
         for _ in 0..BATCH {
@@ -90,11 +90,21 @@ impl TrafficSource for Capture {
     }
 }
 
+fn scheme(protocol: &str) -> &'static str {
+    let name = protocol.split('/').next().unwrap_or_default();
+    if name.eq_ignore_ascii_case("https") {
+        "https"
+    } else {
+        "http"
+    }
+}
+
 fn row(summary: ExchangeSummary) -> UiExchangeSummary {
     UiExchangeSummary {
         id: summary.id.0,
-        // El proxy todavía no admite HTTPS.
-        scheme: "http".to_owned(),
+        // Hoy protocol solo expresa la versión HTTP. Al integrar MITM usar
+        // summary.scheme.to_string() aquí: la versión por sí sola no indica TLS.
+        scheme: scheme(&summary.protocol.to_string()).to_owned(),
         // El proxy no averigua qué programa hizo la petición ni distingue los streams.
         app: None,
         stream: None,

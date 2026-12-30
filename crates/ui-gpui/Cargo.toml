@@ -13,5 +13,12 @@ gpui_platform.workspace = true
 proxy-core = { path = "../proxy-core" }
 tokio.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+watchdog = { path = "../watchdog" }
+windows-sys = { version = "0.61", features = ["Win32_System_Threading"] }
+
+[dev-dependencies]
+tempfile = "3"
+
 [lints]
 workspace = true

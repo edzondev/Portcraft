@@ -1,4 +1,8 @@
-//! Proceso de respaldo que restaurará la configuración de proxy WinINet si la aplicación
-//! principal termina de golpe. Todavía no hace nada.
+//! Uso: watchdog.exe <pid de Portcraft>.
+#[cfg(windows)]
+fn main() -> std::io::Result<()> {
+    watchdog::watch_parent(&std::env::args().nth(1).unwrap_or_default())
+}
 
+#[cfg(not(windows))]
 fn main() {}

@@ -5929,7 +5929,10 @@ dependencies = [
  "gpui-component",
  "gpui_platform",
  "proxy-core",
+ "tempfile",
  "tokio",
+ "watchdog",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6228,6 +6231,12 @@ dependencies = [
 [[package]]
 name = "watchdog"
 version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "wayland-sys"

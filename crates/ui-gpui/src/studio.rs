@@ -123,7 +123,17 @@ enum Panel {
     Gone,
 }
 
+#[cfg(windows)]
+struct SystemToggle {
+    control: proxy::SystemControl,
+    active: bool,
+    pending: bool,
+}
+
 pub struct Studio {
+    #[cfg(windows)]
+    system: Option<SystemToggle>,
+    warning: Option<String>,
     feed: Feed,
     traffic: Traffic,
     search: Entity<InputState>,
@@ -143,7 +153,12 @@ pub struct Studio {
 
 impl Studio {
     /// Sin `startup` muestra datos simulados.
-    pub fn new(startup: Option<Startup>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        startup: Option<Startup>,
+        warning: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search traffic"));
@@ -190,6 +205,9 @@ impl Studio {
         let scroll = UniformListScrollHandle::new();
         let viewport = table::Viewport::new(&scroll, cx);
         let mut studio = Self {
+            #[cfg(windows)]
+            system: None,
+            warning,
             feed: Feed::Starting,
             traffic: Traffic::new(0),
             search,
@@ -226,6 +244,14 @@ impl Studio {
     fn started(&mut self, started: io::Result<proxy::Listening>, cx: &mut Context<Self>) {
         self.feed = match started {
             Ok(proxy) => {
+                #[cfg(windows)]
+                {
+                    self.system = Some(SystemToggle {
+                        control: proxy.system,
+                        active: false,
+                        pending: false,
+                    });
+                }
                 self.traffic.limit = proxy.captures.max_entries();
                 Feed::Live {
                     source: Box::new(Capture::new(proxy.captures)),
@@ -339,7 +365,45 @@ impl Studio {
         });
     }
 
+    #[cfg(windows)]
+    fn toggle_system(&mut self, cx: &mut Context<Self>) {
+        let Some(system) = self.system.as_mut().filter(|s| !s.pending) else {
+            return;
+        };
+        system.pending = true;
+        let result = system.control.toggle();
+        cx.notify();
+        cx.spawn(async move |view, cx| {
+            let result = result
+                .await
+                .unwrap_or_else(|_| Err(io::Error::other("proxy stopped")));
+            let _ = view.update(cx, |this, cx| {
+                if let Some(system) = &mut this.system {
+                    system.pending = false;
+                    this.warning = match result {
+                        Ok(active) => {
+                            system.active = active;
+                            None
+                        }
+                        Err(error) => Some(format!(
+                            "Could not change the Windows system proxy: {error}"
+                        )),
+                    };
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     fn toolbar(&self, window: &Window, cx: &Context<Self>) -> Div {
+        let shell_port = match self.feed {
+            Feed::Live {
+                address: Some(address),
+                ..
+            } if cfg!(windows) => Some(address.port()),
+            _ => None,
+        };
         let paused = self.traffic.paused;
         let active = matches!(self.feed, Feed::Live { .. });
         let (label, color) = match self.feed {
@@ -380,9 +444,12 @@ impl Studio {
                         if paused { "play" } else { "pause" },
                         if paused { "Resume" } else { "Pause" },
                     )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.traffic.toggle_pause();
-                        cx.notify();
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if let Feed::Live { source, .. } = &mut this.feed {
+                            this.traffic.toggle_pause(source.as_mut());
+                            this.poll(window, cx);
+                            cx.notify();
+                        }
                     })),
                 )
                 .child(
@@ -446,8 +513,25 @@ impl Studio {
                     .text_color(rgb(BASE))
                     .child(glyph("shell"))
                     .child("Proxy Shell")
-                    .tooltip(|window, cx| {
-                        Tooltip::new("Coming with terminal support").build(window, cx)
+                    .when_some(shell_port, |button, port| {
+                        button
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(0xffffff)))
+                            .tooltip(|window, cx| {
+                                Tooltip::new("Open a terminal using this proxy").build(window, cx)
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.warning = crate::shell::open(port)
+                                    .err()
+                                    .map(|error| format!("Could not open Proxy Shell: {error}"));
+                                cx.notify();
+                            }))
+                    })
+                    .when(shell_port.is_none(), |button| {
+                        button.opacity(0.5).tooltip(|window, cx| {
+                            Tooltip::new("Proxy Shell requires a running local proxy on Windows")
+                                .build(window, cx)
+                        })
                     }),
             )
             .child(
@@ -558,7 +642,7 @@ impl Render for Studio {
             .when_some(
                 match &self.feed {
                     Feed::Failed(message) => Some(message.clone()),
-                    _ => None,
+                    _ => self.warning.clone(),
                 },
                 |view, message| {
                     view.child(
