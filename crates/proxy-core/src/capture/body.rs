@@ -151,8 +151,8 @@ pub(crate) type Source = Either<Incoming, Chunks>;
 /// Reenvía un cuerpo tal cual y guarda una copia al terminar. Los eventos de una respuesta SSE se
 /// guardan además según llegan.
 #[derive(Debug)]
-pub(crate) struct Tap {
-    inner: Source,
+pub(crate) struct Tap<B: Body = Source> {
+    inner: B,
     recorder: Recorder,
     /// Falta si no es SSE o si llega comprimido.
     events: Option<EventParser>,
@@ -160,14 +160,9 @@ pub(crate) struct Tap {
     exchange: Arc<Exchange>,
 }
 
-impl Tap {
+impl<B: Body> Tap<B> {
     /// `headers` son las del mensaje: dicen si el cuerpo puede llevar secretos reconocibles.
-    pub(crate) fn new(
-        inner: Source,
-        side: Side,
-        headers: &HeaderMap,
-        exchange: Arc<Exchange>,
-    ) -> Self {
+    pub(crate) fn new(inner: B, side: Side, headers: &HeaderMap, exchange: Arc<Exchange>) -> Self {
         let store = &exchange.store.0;
         let redaction = match store.bodies {
             // Nadie va a ver la copia.
@@ -238,7 +233,10 @@ impl Tap {
     }
 }
 
-impl Body for Tap {
+impl<B> Body for Tap<B>
+where
+    B: Body<Data = Bytes, Error = Box<dyn Error + Send + Sync>> + Unpin,
+{
     type Data = Bytes;
     type Error = Box<dyn Error + Send + Sync>;
 
@@ -268,7 +266,7 @@ impl Body for Tap {
     }
 }
 
-impl Drop for Tap {
+impl<B: Body> Drop for Tap<B> {
     fn drop(&mut self) {
         // Si se conoce la longitud, hyper suelta el cuerpo sin esperar al `None` final. En HTTP/2, el
         // aviso de que no hay más puede venir en otro frame, y ni siquiera haber llegado.

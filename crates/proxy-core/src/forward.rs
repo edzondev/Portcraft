@@ -476,7 +476,7 @@ pub(crate) fn host_header(authority: &Authority) -> Option<HeaderValue> {
     HeaderValue::from_str(host).ok()
 }
 
-fn remove_hop_by_hop(headers: &mut HeaderMap) {
+pub(crate) fn remove_hop_by_hop(headers: &mut HeaderMap) {
     let named_by_connection: Vec<HeaderName> = items(headers, CONNECTION)
         .filter_map(|name| name.parse().ok())
         .collect();
