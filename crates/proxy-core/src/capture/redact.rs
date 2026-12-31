@@ -56,18 +56,21 @@ const MAX_HIDDEN: usize = 256;
 /// `access_token`, `accessToken` y `access%5Ftoken` son el mismo nombre. En `user[password]` y
 /// `token[]` cuenta cada parte por separado.
 fn is_secret(name: &[u8], more: &[&str]) -> bool {
-    percent_decode(name)
-        .split(|byte| matches!(byte, b'[' | b']'))
-        .any(|part| {
-            let part: String = part
-                .iter()
-                .filter(|byte| byte.is_ascii_alphanumeric())
-                .map(|byte| char::from(byte.to_ascii_lowercase()))
-                .collect();
-            part.contains("password")
-                || SECRETS.contains(&part.as_str())
-                || more.contains(&part.as_str())
-        })
+    is_decoded_secret(&percent_decode(name), more)
+}
+
+/// Como [`is_secret`], con un nombre al que ya se le deshicieron los escapes.
+fn is_decoded_secret(name: &[u8], more: &[&str]) -> bool {
+    name.split(|byte| matches!(byte, b'[' | b']')).any(|part| {
+        let part: String = part
+            .iter()
+            .filter(|byte| byte.is_ascii_alphanumeric())
+            .map(|byte| char::from(byte.to_ascii_lowercase()))
+            .collect();
+        part.contains("password")
+            || SECRETS.contains(&part.as_str())
+            || more.contains(&part.as_str())
+    })
 }
 
 /// Deshace los escapes `%XX`.
@@ -489,7 +492,8 @@ impl Masker {
 
     fn name_is_secret(&self, more: &[&str]) -> bool {
         // Un escape que se quedó a medias es parte del nombre tal cual.
-        self.name.len() <= MAX_NAME && is_secret(&[&*self.name, &*self.escape].concat(), more)
+        self.name.len() <= MAX_NAME
+            && is_decoded_secret(&[&*self.name, &*self.escape].concat(), more)
     }
 }
 
@@ -628,12 +632,12 @@ mod tests {
     fn form_fields() {
         let long = "x".repeat(MAX_NAME * 2);
         let body = format!(
-            "user%5Bpassword%5D=a%20b&{long}=1&token&key=k=v&b=token&token[]=x&%toke%6e=y&%%6bey=z&toke%6=x&cod%e=y"
+            "user%5Bpassword%5D=a%20b&{long}=1&token&key=k=v&b=token&token[]=x&%toke%6e=y&%%6bey=z&toke%6=x&cod%e=y&%25ACCESS_TOKEN%25=secreto"
         );
         assert_eq!(
             masked("application/x-www-form-urlencoded; charset=utf-8", &body),
             format!(
-                "user%5Bpassword%5D=*****&{long}=1&token&key=***&b=token&token[]=*&%toke%6e=*&%%6bey=*&toke%6=x&cod%e=*"
+                "user%5Bpassword%5D=*****&{long}=1&token&key=***&b=token&token[]=*&%toke%6e=*&%%6bey=*&toke%6=x&cod%e=*&%25ACCESS_TOKEN%25=*******"
             )
         );
     }
