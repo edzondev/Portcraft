@@ -1,50 +1,70 @@
-# Portcraft
+<p align="center">
+  <img src="icon.svg" width="104" alt="Portcraft" />
+</p>
 
-Proxy local nativo de Windows para inspeccionar tráfico HTTP/HTTPS, WebSocket, SSE y webhooks. Escrito en Rust con GPUI.
+<h1 align="center">Portcraft</h1>
 
-En desarrollo inicial: la aplicación arranca el proxy en `127.0.0.1:9090` y muestra el tráfico que pasa por él, con los mensajes de cada WebSocket y los eventos de cada stream SSE según llegan. El interruptor «System proxy» lo configura en Windows mientras la aplicación está abierta; también se puede indicar en un solo cliente, por ejemplo con `curl.exe -x http://127.0.0.1:9090`.
+<p align="center">
+  <strong>See why one request worked and another failed.</strong><br>
+  A native HTTP debugging proxy for Windows, built with Rust and GPUI.
+</p>
 
-## Qué se captura
+<p align="center">
+  <a href="crates/ui-gpui/src/fixture.rs">Sample traffic</a> ·
+  <a href="#build-from-source">Build from source</a> ·
+  <a href="README.es.md">Leer en español</a>
+</p>
 
-Para leer HTTPS, el proxy se hace pasar por cada servidor con certificados firmados por una CA propia, y Windows tiene que confiar en ella:
+<p align="center">
+  <img src="demo.svg" width="1000" alt="Illustration based on the built-in sample orders. A quantity of zero explains the 422." /><br>
+  <sub>Illustration based on the built-in sample orders. A quantity of zero explains the 422.</sub>
+</p>
 
-| Tráfico | Sin la CA | Con la CA |
-| --- | --- | --- |
-| `http://` y `ws://`, con sus streams SSE | Se captura | Se captura |
-| `https://` y `wss://`, con sus streams SSE | Pasa cifrado y no se muestra | Se captura |
+Open the sample session, find two `POST /v1/orders` requests and choose **Compare**. Both orders use the same plan. One asks for zero units and gets `422 invalid_quantity`. The other asks for one and gets `201`. You can try this without starting a proxy or changing any Windows settings.
 
-La aplicación empieza sin la CA y nunca la instala por su cuenta. «Enable HTTPS…», en la barra lateral, la crea y pide a Windows que la añada a las raíces de confianza de tu usuario. Windows muestra su propio aviso; si lo rechazas, todo lo demás sigue funcionando.
+## What you can inspect
 
-- **Dónde está la clave.** Cada usuario tiene la suya en `%LOCALAPPDATA%\Portcraft\portcraft-ca.dat`, cifrada con DPAPI para que solo pueda abrirla tu usuario de Windows.
-- **Cómo quitarla.** «Remove certificate…» la retira de Windows, borra la clave y deja de capturar HTTPS. También puedes quitarla con `certmgr.msc`, donde aparece como «Portcraft Local CA»: Portcraft lo comprueba cada vez que se abre.
-- **Qué se interrumpe.** Al activarla o quitarla se cierran las conexiones que pasan por el proxy. Las terminales de Proxy Shell que ya estén abiertas hay que volver a abrirlas.
-- **Qué puede fallar con ella.** Rechazan la conexión los programas que no usan las raíces de Windows y los que solo aceptan un certificado concreto (*certificate pinning*). Proxy Shell prepara Node, Python y OpenSSL; `curl.exe` necesita `--ssl-no-revoke`. Los túneles con otros protocolos, como SSH, dejan de pasar. El proxy sigue verificando a cada servidor: si su certificado no es válido, responde 502.
+- Read HTTP request and response headers and bodies side by side.
+- Follow WebSocket messages in both directions and inspect server-sent events as they arrive.
+- Replay a request against your own test server and compare the result with the original. Portcraft records the replay as a separate, linked exchange.
+- The [webhook receiver](crates/proxy-core/src/webhook.rs) in the Rust core can accept a delivery and forward it to a local service. The sample session uses simulated traffic.
 
-## Repetir y comparar
+## Build from source
 
-«Replay» vuelve a enviar una petición capturada, tal cual o con los cambios que hagas. La respuesta se guarda como un intercambio nuevo, enlazado al original.
-
-- **Qué pasa con los secretos.** La captura no los guarda. En la petición que vas a repetir aparece `[REDACTADO]` donde había una contraseña o un token, y no se envía hasta que lo completes o lo quites. Lo que escribas no llega al disco, y en la captura de la repetición vuelve a salir tapado.
-- **A dónde se envía.** Al origen de la captura, salvo que escribas otro en la URL. Las redirecciones se siguen solo dentro del mismo origen. Si una lleva a otro, Portcraft espera a que la confirmes y le quita las cabeceras con credenciales. El cuerpo sí va entero cuando la redirección pide repetirlo (307 o 308).
-- **Cuánto espera.** 10 segundos para conectar y 120 sin noticias del servidor. Los streams SSE y los WebSocket siguen abiertos hasta que pulses «Stop».
-
-«Compare» enseña las diferencias entre las cabeceras y los cuerpos de dos peticiones cualesquiera: elige cada una con un clic en la tabla.
-
-## Requisitos
-
-- Windows 10/11 x64
-- Rust estable con el toolchain `x86_64-pc-windows-msvc`
-- Visual Studio 2022 (o Build Tools) con «Desarrollo para el escritorio con C++» y el SDK de Windows
-
-## Comandos
+Portcraft is in early development. Use Windows 10 or 11 x64, stable Rust with `x86_64-pc-windows-msvc`, Visual Studio 2022 or Build Tools with **Desktop development with C++**, and a Windows SDK.
 
 ```powershell
-cargo build --workspace       # compilar
-cargo run -p ui-gpui          # abrir la aplicación
-cargo run -p ui-gpui -- --fixture   # con tráfico simulado, sin proxy
-pwsh scripts/check.ps1        # formato, lints y tests (lo mismo que CI)
+git clone https://github.com/edzondev/portcraft.git
+cd portcraft
+cargo build --workspace --locked
+cargo run -p ui-gpui -- --fixture
 ```
 
-## Licencia
+The [fixture](crates/ui-gpui/src/fixture.rs) starts with 10,000 simulated exchanges and adds one per second. Run `pwsh scripts/check.ps1` for the same format, lint and test checks as CI.
 
-[MIT](LICENSE)
+## Using your own app
+
+Run `cargo run -p ui-gpui` to start the local proxy on `127.0.0.1:9090`. Point just your development client at it to limit the scope. **System proxy** changes the Windows proxy for the current user while Portcraft is open. Only inspect traffic you have permission to debug.
+
+| Traffic | Default | With the optional local CA |
+| --- | --- | --- |
+| HTTP, WS and SSE over HTTP | Visible | Visible |
+| HTTPS, WSS and SSE over HTTPS | Encrypted, hidden | Visible for clients that trust the CA |
+
+### HTTPS and trust
+
+**Enable HTTPS…** asks Windows to trust a per-user certificate authority. Portcraft starts without it. You can decline the Windows prompt and continue using HTTP. The private key is protected by DPAPI in `%LOCALAPPDATA%\Portcraft\portcraft-ca.dat`.
+
+**Remove certificate…** removes trust and deletes the key. You can also remove **Portcraft Local CA** in `certmgr.msc`. Portcraft checks trust at startup. Changing trust closes active proxy connections. Reopen any Proxy Shell windows afterwards.
+
+Clients that use their own trust store or pin a certificate can reject the connection. Non-HTTP tunnels such as SSH may stop working in this mode. Portcraft still verifies the upstream certificate and returns `502` if it is invalid.
+
+### Before replaying
+
+A replay sends a real request and can repeat a write. Use test data. Review the destination and body before sending. Fill in or remove any `[REDACTADO]` placeholders. Values supplied for those fields are masked again in the new capture.
+
+Portcraft follows same-origin redirects automatically. It asks before changing origin and strips credential headers. **A 307 or 308 can still forward the entire body.** The connection timeout is 10 seconds and the inactivity timeout is 120 seconds. Use **Stop** to end a live WebSocket or SSE replay.
+
+## License
+
+[MIT](LICENSE).

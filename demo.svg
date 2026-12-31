@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 336">
+  <title>Compare two POST requests to /v1/orders from the built-in fixture</title>
+  <rect width="1000" height="336" rx="14" fill="#101114"/>
+  <g font-family="Segoe UI,sans-serif" fill="#eaecef" font-size="22">
+    <text x="32" y="44" font-weight="bold">Portcraft</text>
+    <text x="156" y="44" fill="#8ea8ff">Compare</text>
+    <text x="968" y="44" text-anchor="end" fill="#a9adb6" font-size="19">localhost:8787</text>
+    <path stroke="#353840" d="M0 66H1000M500 66V336M0 135H1000"/>
+    <rect x="16" y="193" width="467" height="40" rx="5" fill="#402528"/>
+    <rect x="517" y="193" width="467" height="40" rx="5" fill="#14362e"/>
+    <g font-family="Consolas,monospace">
+      <text x="32" y="110"><tspan fill="#f1bb68">POST</tspan> /v1/orders</text>
+      <text x="532" y="110"><tspan fill="#f1bb68">POST</tspan> /v1/orders</text>
+      <text x="458" y="110" text-anchor="end" fill="#ff9999">422</text>
+      <text x="958" y="110" text-anchor="end" fill="#7dd6a0">201</text>
+      <text x="32" y="176">  "sku": <tspan fill="#a8d69b">"plan-pro"</tspan>,</text>
+      <text x="532" y="176">  "sku": <tspan fill="#a8d69b">"plan-pro"</tspan>,</text>
+      <text x="32" y="220" fill="#ffb4ae">− "quantity": 0,</text>
+      <text x="532" y="220" fill="#93efb8">+ "quantity": 1,</text>
+      <text x="32" y="262">"unit_price": <tspan fill="#ffba86">2400</tspan></text>
+      <text x="532" y="262">"unit_price": <tspan fill="#ffba86">2400</tspan></text>
+      <text x="32" y="308" fill="#ff9999">invalid_quantity</text>
+      <text x="532" y="308" fill="#7dd6a0">paid</text>
+    </g>
+  </g>
+</svg>
