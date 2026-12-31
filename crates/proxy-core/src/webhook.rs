@@ -1,4 +1,7 @@
-//! Receptor local de webhooks: los captura como el proxy y responde 200, sin reenviarlos.
+//! Receptor local de webhooks: los captura como el proxy y los reenvía a un servidor de este equipo. Sin
+//! él, responde 200.
+
+mod target;
 
 use std::{
     convert::Infallible,
@@ -13,8 +16,8 @@ use std::{
 
 use http_body_util::{BodyExt, Either};
 use hyper::{
-    Method, Request, Response, StatusCode,
-    body::{Body, Bytes, Incoming},
+    Method, Request, Response, StatusCode, Version,
+    body::{Body, Bytes, Frame, Incoming, SizeHint},
     header::{ALLOW, CONNECTION, CONTENT_TYPE, HeaderValue},
     http::request,
     service::service_fn,
@@ -32,13 +35,16 @@ use tokio::{
 
 use crate::{
     ACCEPT_RETRY, SHUTDOWN_GRACE,
-    capture::{CaptureStore, Scheme, Side, Tap},
+    capture::{CaptureStore, Exchange, Scheme, Side, Tap},
     close, error_chain,
-    forward::ResponseBody,
+    forward::remove_hop_by_hop,
     http1_server,
     replay::Chunks,
     serve_http1,
 };
+
+use target::{Delivery, Undelivered};
+pub use target::{InvalidWebhookTarget, WebhookTarget};
 
 /// Puertos que se prueban si se pide uno libre: el que elige Windows para `127.0.0.1` puede estar
 /// ocupado en `::1`.
@@ -59,6 +65,9 @@ pub struct WebhookConfig {
     ///
     /// Si es mayor que [`CaptureConfig::max_body_size`](crate::CaptureConfig::max_body_size), lo que
     /// pase de ahí se acepta sin guardarse.
+    ///
+    /// Con [`WebhookConfig::forward_to`], cada cuerpo ocupa memoria hasta que se entrega: no se envía
+    /// nada al destino hasta tenerlo entero.
     pub max_body_size: u64,
     /// Conexiones atendidas a la vez (al menos una). Las demás esperan su turno.
     pub max_connections: usize,
@@ -66,6 +75,12 @@ pub struct WebhookConfig {
     /// peticiones se cierra también al agotarse, y una en la que el cliente pase ese tiempo sin leer
     /// las respuestas. Como mucho, 24 horas.
     pub read_timeout: Duration,
+    /// Único servidor al que se reenvían los webhooks, sea cual sea la URL o el `Host` que lleven. Con
+    /// `None`, el valor por defecto, se capturan sin más.
+    pub forward_to: Option<WebhookTarget>,
+    /// Plazo para que el destino reciba un webhook y termine de contestarlo. Si se agota antes de que
+    /// empiece la respuesta, el remitente recibe un 504; si es después, se le corta la conexión.
+    pub forward_timeout: Duration,
 }
 
 impl Default for WebhookConfig {
@@ -76,6 +91,8 @@ impl Default for WebhookConfig {
             max_body_size: 10 * 1024 * 1024,
             max_connections: 512,
             read_timeout: Duration::from_secs(30),
+            forward_to: None,
+            forward_timeout: Duration::from_secs(30),
         }
     }
 }
@@ -88,6 +105,16 @@ impl Default for WebhookConfig {
 /// capturadas. Las demás reciben un 405, un 415 o, si el cuerpo no cabe, un 413, y también se
 /// capturan, sin el cuerpo o con lo que llegara de él: así se ve por qué falla un webhook. No se
 /// captura lo que no llega a ser una petición HTTP.
+///
+/// Con [`WebhookConfig::forward_to`], lo que se acepta se entrega a ese servidor con el cuerpo y las
+/// cabeceras intactos, para que pueda comprobar su firma. Solo cambian `Host`, la ruta, que es siempre
+/// la configurada, y lo que es de cada conexión; los parámetros de la URL se conservan y los trailers se
+/// descartan. El remitente recibe su respuesta, que queda en la misma captura que la petición. Si no se
+/// puede conectar o contesta algo que no es HTTP, recibe un 502; si no contesta a tiempo, un 504. El
+/// webhook está entonces entero en la captura y se puede repetir. Aquí no se reintenta: eso lo decide el
+/// remitente.
+///
+/// Que el remitente se vaya no cancela la entrega.
 ///
 /// Como en el proxy, un 200 no garantiza que la copia del cuerpo esté entera. De uno comprimido se
 /// guarda solo el tamaño, porque no se pueden tapar sus secretos, y si SQLite no da abasto con muchos
@@ -108,7 +135,8 @@ impl WebhookReceiver {
     /// No se puede pedir otra dirección: no hay autenticación, así que cualquiera de la red podría
     /// llenar la captura. Si el puerto está ocupado, falla con `AddrInUse`, o con
     /// `PermissionDenied` si está reservado o en uso exclusivo, y un mensaje que se puede mostrar al
-    /// usuario. Con un `read_timeout` de más de 24 horas falla con `InvalidInput`.
+    /// usuario. Falla con `InvalidInput` si `read_timeout` pasa de 24 horas o si el destino es el propio
+    /// receptor.
     ///
     /// Necesita un runtime de Tokio activo.
     pub async fn start(config: WebhookConfig, captures: CaptureStore) -> io::Result<Self> {
@@ -123,6 +151,15 @@ impl WebhookReceiver {
             .iter()
             .map(TcpListener::local_addr)
             .collect::<io::Result<Vec<_>>>()?;
+        // Cada webhook se reenviaría a sí mismo hasta ocupar todas las conexiones.
+        if let Some(target) = &config.forward_to
+            && local_addrs.iter().any(|addr| target.includes(addr))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "el destino de los webhooks no puede ser el propio receptor",
+            ));
+        }
         let (stop, stopping) = watch::channel(());
         Ok(Self {
             local_addrs,
@@ -342,7 +379,7 @@ async fn serve(
         .timer(TokioTimer::new())
         .header_read_timeout(config.read_timeout)
         // Hay clientes que cierran su mitad de la conexión tras enviar la petición y esperan la
-        // respuesta. Aquí no hace falta enterarse de que se han ido: se contesta enseguida.
+        // respuesta. Por eso no se nota que uno se ha ido del todo: la entrega sigue hasta el final.
         .half_close(true);
     let stream = WriteTimeout {
         inner: stream,
@@ -429,73 +466,132 @@ impl<I: AsyncWrite + Unpin> AsyncWrite for WriteTimeout<I> {
     }
 }
 
-/// Captura una petición y la responde. `host` es la dirección en la que se recibió y no el `Host` que
-/// lleva, que elige quien la envía: una repetición va a donde diga la captura.
+/// Captura una petición y la responde, con lo que conteste el destino si lo hay. `host` es la dirección
+/// en la que se recibió y no el `Host` que lleva, que elige quien la envía: una repetición va a donde
+/// diga la captura.
 async fn receive(
     request: Request<Incoming>,
     host: &HeaderValue,
     config: &WebhookConfig,
     captures: &CaptureStore,
-) -> Result<Response<ResponseBody>, Infallible> {
+) -> Result<Response<Reply>, Infallible> {
     let exchange = captures.begin(&request, Scheme::Http, host, None);
-    let (mut parts, body) = request.into_parts();
+    let (parts, body) = request.into_parts();
     let format = webhook_format(&parts);
+    // La captura ya tiene las cabeceras originales, que son también las que recibe el destino.
+    let mut headers = parts.headers.clone();
     if let Ok(format) = &format {
-        // La captura ya tiene la cabecera original. Quien tapa los secretos la leería a su manera, y
-        // podría ver otro formato en lo que dicen los parámetros.
-        parts.headers.insert(CONTENT_TYPE, format.clone());
+        // Quien tapa los secretos leería la original a su manera, y podría ver otro formato en lo que
+        // dicen los parámetros.
+        headers.insert(CONTENT_TYPE, format.clone());
     }
     let body = Tap::new(
         Either::Left(body),
         Side::Request,
-        &parts.headers,
+        &headers,
         Arc::clone(&exchange),
     );
-    // Al volver ya se ha soltado el cuerpo: está en la captura antes de responder.
+    // Al volver ya se ha soltado el cuerpo: está en la captura antes de entregarlo y de responder.
     let received = match format {
-        Ok(_) => timeout(config.read_timeout, read(body, config.max_body_size))
-            .await
-            .unwrap_or(Err(Rejection::TooSlow(config.read_timeout))),
+        Ok(_) => {
+            let body = read(body, config.max_body_size, config.forward_to.is_some());
+            timeout(config.read_timeout, body)
+                .await
+                .unwrap_or(Err(Rejection::TooSlow(config.read_timeout)))
+        }
         Err(rejection) => {
             drop(body);
             Err(rejection)
         }
     };
 
-    let mut response = Response::new(Bytes::new());
-    if let Err(rejection) = received {
+    let is_head = parts.method == Method::HEAD;
+    let answered = match (received, &config.forward_to) {
+        (Ok(_), None) => Ok((Response::new(Either::Right(Chunks::default())), None)),
+        (Ok(body), Some(target)) => target
+            .deliver(parts, body, config.forward_timeout)
+            .await
+            .map(|(response, delivery)| (response.map(Either::Left), Some(delivery)))
+            .map_err(Rejection::Undelivered),
+        (Err(rejection), _) => Err(rejection),
+    };
+    let (mut response, delivery) = answered.unwrap_or_else(|rejection| {
         let (status, message) = rejection.describe(config.max_body_size);
-        if matches!(rejection, Rejection::TooSlow(_) | Rejection::Broken(_)) {
+        if rejection.is_failure() {
             exchange.finish(Err(message.clone()));
         }
+        let mut response = Response::new(Either::Right(Chunks::default()));
         *response.status_mut() = status;
         let headers = response.headers_mut();
-        // Puede quedar cuerpo sin leer, y detrás no se encontraría la siguiente petición.
-        headers.insert(CONNECTION, HeaderValue::from_static("close"));
+        if !matches!(rejection, Rejection::Undelivered(_)) {
+            // Puede quedar cuerpo sin leer, y detrás no se encontraría la siguiente petición.
+            headers.insert(CONNECTION, HeaderValue::from_static("close"));
+        }
         if status == StatusCode::METHOD_NOT_ALLOWED {
             headers.insert(ALLOW, HeaderValue::from_static("POST"));
         }
         // La respuesta a un HEAD no lleva cuerpo.
-        if parts.method != Method::HEAD {
+        if !is_head {
             headers.insert(
                 CONTENT_TYPE,
                 HeaderValue::from_static("text/plain; charset=utf-8"),
             );
-            *response.body_mut() = format!("{message}\n").into();
+            *response.body_mut() = Either::Right(Chunks(format!("{message}\n").into()));
         }
-    }
+        (response, None)
+    });
     exchange.respond(response.status(), response.headers());
+    if delivery.is_some() {
+        remove_hop_by_hop(response.headers_mut());
+        *response.version_mut() = Version::HTTP_11;
+    }
     let (parts, body) = response.into_parts();
-    let body = Tap::new(
-        Either::Right(Chunks(body)),
-        Side::Response,
-        &parts.headers,
+    let body = Tap::new(body, Side::Response, &parts.headers, Arc::clone(&exchange));
+    let reply = Reply {
+        body,
+        delivery,
         exchange,
-    );
-    Ok(Response::from_parts(parts, Either::Left(body)))
+    };
+    Ok(Response::from_parts(parts, reply))
 }
 
-/// Por qué no se acepta una petición.
+/// Cuerpo de una respuesta, propia o del destino.
+#[derive(Debug)]
+struct Reply {
+    body: Tap,
+    /// Falta si la respuesta no viene del destino.
+    delivery: Option<Delivery>,
+    exchange: Arc<Exchange>,
+}
+
+impl Body for Reply {
+    type Data = Bytes;
+    type Error = <Tap as Body>::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        // Se mira antes que el cuerpo: si no, uno que no parara de llegar no se cortaría nunca.
+        if let Some(delivery) = &mut self.delivery
+            && let Poll::Ready(reason) = delivery.poll_expired(cx)
+        {
+            self.exchange.finish(Err(reason.clone()));
+            return Poll::Ready(Some(Err(reason.into())));
+        }
+        Pin::new(&mut self.body).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
+}
+
+/// Por qué no se acepta una petición, o por qué no se pudo entregar.
 #[derive(Debug)]
 enum Rejection {
     Method,
@@ -504,9 +600,18 @@ enum Rejection {
     TooSlow(Duration),
     /// La conexión se cortó o el cuerpo no es HTTP válido. Contiene el motivo.
     Broken(String),
+    Undelivered(Undelivered),
 }
 
 impl Rejection {
+    /// Si algo falló a medias. En los demás casos, el rechazo es una respuesta como otra cualquiera.
+    fn is_failure(&self) -> bool {
+        matches!(
+            self,
+            Self::TooSlow(_) | Self::Broken(_) | Self::Undelivered(_)
+        )
+    }
+
     fn describe(&self, max_body_size: u64) -> (StatusCode, String) {
         match self {
             Self::Method => (
@@ -530,6 +635,10 @@ impl Rejection {
             Self::Broken(reason) => (
                 StatusCode::BAD_REQUEST,
                 format!("No se pudo leer el cuerpo del webhook: {reason}"),
+            ),
+            Self::Undelivered(Undelivered { status, reason }) => (
+                *status,
+                format!("Portcraft no pudo entregar el webhook: {reason}"),
             ),
         }
     }
@@ -603,20 +712,31 @@ fn after_quotes(mut text: &[u8]) -> Option<&[u8]> {
     }
 }
 
-/// Lee el cuerpo entero, que se captura al pasar, sin acumularlo aquí.
-async fn read(mut body: Tap, max_size: u64) -> Result<(), Rejection> {
+/// Lee el cuerpo entero, que se captura al pasar. Solo lo devuelve si `keep`, para entregarlo.
+///
+/// Entregarlo según llega ahorraría esa memoria, pero el destino recibiría a medias lo que luego se rechace
+/// y, con el destino caído, la captura no tendría nada que repetir.
+async fn read(mut body: Tap, max_size: u64, keep: bool) -> Result<Bytes, Rejection> {
     // Es lo que dice `Content-Length`, o cero.
     if body.size_hint().lower() > max_size {
         return Err(Rejection::TooLarge);
     }
     let mut room = max_size;
+    let mut whole = Vec::new();
     while let Some(frame) = body.frame().await {
         let frame = frame.map_err(|error| Rejection::Broken(error_chain(&*error)))?;
         // Si no son datos, son los trailers.
-        let size = frame.data_ref().map_or(0, Bytes::len) as u64;
-        room = room.checked_sub(size).ok_or(Rejection::TooLarge)?;
+        let Ok(data) = frame.into_data() else {
+            continue;
+        };
+        room = room
+            .checked_sub(data.len() as u64)
+            .ok_or(Rejection::TooLarge)?;
+        if keep {
+            whole.extend_from_slice(&data);
+        }
     }
-    Ok(())
+    Ok(whole.into())
 }
 
 #[cfg(test)]

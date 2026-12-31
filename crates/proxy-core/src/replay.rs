@@ -693,7 +693,7 @@ impl fmt::Display for Destination {
     }
 }
 
-/// Cuerpo de una repetición. Se entrega por partes para que el plazo del origen cuente desde la
+/// Cuerpo que ya está en memoria. Se entrega por partes para que el plazo del origen cuente desde la
 /// última que aceptó, y no desde el principio.
 #[derive(Debug, Default)]
 pub(crate) struct Chunks(pub(crate) Bytes);

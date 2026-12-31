@@ -9,7 +9,8 @@
 //! la conexión.
 //!
 //! Una petición capturada se puede volver a enviar con [`replay()`]. Un [`WebhookReceiver`] captura
-//! además los webhooks que se envíen a este equipo.
+//! además los webhooks que se envíen a este equipo y los entrega a un servidor local, el
+//! [`WebhookTarget`].
 
 // Un panic provocado por datos de red corta la conexión sin un error que mostrar al usuario.
 #![cfg_attr(
@@ -48,7 +49,7 @@ use std::{
 
 use hyper::{
     Request, Response,
-    body::{Bytes, Incoming},
+    body::{Body, Bytes, Incoming},
     http::uri::Authority,
     server::conn::{http1, http2},
     service::{Service, service_fn},
@@ -75,7 +76,7 @@ use forward::{Forwarder, ResponseBody, Target, Tunnel};
 pub use replay::{ReplayBody, ReplayConfig, ReplayError, ReplayRequest, Replayed, replay};
 pub use tls::HttpsConfig;
 pub use trust::{install_ca, is_ca_installed, uninstall_all_cas, uninstall_ca, user_declined};
-pub use webhook::{WebhookConfig, WebhookReceiver};
+pub use webhook::{InvalidWebhookTarget, WebhookConfig, WebhookReceiver, WebhookTarget};
 
 /// Tiempo que tienen las respuestas en curso para terminar al cerrar. Un stream SSE no acaba nunca.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
@@ -477,7 +478,7 @@ fn http1_server() -> http1::Builder {
 
 /// Atiende peticiones hasta que la conexión no admite más. La devuelve sin cerrar, con los bytes
 /// que sobraron, salvo que el cliente se haya ido o el proxy se esté cerrando.
-async fn serve_http1<I, S>(
+async fn serve_http1<I, S, B>(
     server: &http1::Builder,
     stream: I,
     service: S,
@@ -485,8 +486,10 @@ async fn serve_http1<I, S>(
 ) -> Option<(I, Bytes)>
 where
     I: AsyncRead + AsyncWrite + Unpin,
-    S: Service<Request<Incoming>, Response = Response<ResponseBody>, Error = Infallible> + Unpin,
+    S: Service<Request<Incoming>, Response = Response<B>, Error = Infallible> + Unpin,
     S::Future: Unpin,
+    B: Body<Data = Bytes> + 'static,
+    B::Error: Into<Box<dyn Error + Send + Sync>>,
 {
     let mut connection = server.serve_connection(TokioIo::new(stream), service);
     let served = select! {

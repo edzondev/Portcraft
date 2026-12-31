@@ -229,8 +229,8 @@ pub struct Header {
 /// Copia de un intercambio en el momento de pedirla.
 ///
 /// Las cabeceras son las que llegaron al proxy, antes de quitar las que son de cada conexión. La
-/// excepción es `host`, que es siempre el que recibe el origen. Los cuerpos están vacíos hasta que
-/// terminan de pasar. Los trailers se reenvían sin capturarse.
+/// excepción es `host`, que es siempre el que recibe el origen, salvo en un webhook: ahí es el que envió
+/// el remitente. Los cuerpos están vacíos hasta que terminan de pasar. Los trailers no se capturan.
 ///
 /// Los mensajes de un stream se piden con [`CaptureStore::get_messages`]. Un WebSocket no tiene
 /// cuerpos; un stream SSE sí, y al terminar contiene el texto original de los eventos.
