@@ -1,5 +1,5 @@
 //! Modelo de presentación. Las filas se identifican por el id del intercambio: las posiciones
-//! cambian al expulsar las más antiguas.
+//! cambian cuando la captura descarta alguno.
 use std::{
     borrow::Cow,
     cmp::Reverse,
@@ -9,7 +9,7 @@ use std::{
 };
 
 pub use proxy_core::{
-    Direction, ExchangeState, MessageKind, StreamKind, StreamMessage, StreamMessages,
+    Direction, Discarded, ExchangeState, MessageKind, StreamKind, StreamMessage, StreamMessages,
 };
 
 /// `None` si el intercambio ya no se conserva.
@@ -30,10 +30,18 @@ pub enum Scope {
     Hook(String),
 }
 
+/// Lo que ha cambiado desde la última vez que se preguntó.
+#[derive(Default)]
+pub struct Changes {
+    /// Filas nuevas, por orden de id, y las que han cambiado.
+    pub rows: Vec<UiExchangeSummary>,
+    /// Ids de los intercambios que la captura ha descartado, que pueden no haberse entregado nunca.
+    pub gone: Vec<u64>,
+}
+
 pub trait TrafficSource {
-    /// Filas nuevas o que han cambiado desde la última llamada, sin bloquear el hilo de UI.
-    /// Las nuevas llegan por orden de id.
-    fn poll(&mut self) -> Vec<UiExchangeSummary>;
+    /// No bloquea el hilo de UI.
+    fn poll(&mut self) -> Changes;
     /// Se ejecuta fuera del hilo de UI.
     fn detail(&self, row: &UiExchangeSummary) -> DetailFuture;
     /// Todo lo que hay de un intercambio, que pueden ser muchos megabytes, y su fila en ese momento:
@@ -43,6 +51,12 @@ pub trait TrafficSource {
     fn stream_messages(&self, row: &UiExchangeSummary, from: u64) -> MessagesFuture;
     /// Vuelve a entregar los intercambios conservados en el próximo poll.
     fn resync(&mut self) {}
+    /// El usuario está mirando estos intercambios: no se descartan hasta que se indiquen otros.
+    fn protect(&self, _ids: &[u64]) {}
+    /// Cuántos intercambios se han descartado desde la última limpieza.
+    fn discarded(&self) -> Discarded {
+        Discarded::default()
+    }
     /// Descarta lo capturado hasta ahora.
     fn clear(&mut self);
 }
@@ -254,6 +268,7 @@ fn decrement(counts: &mut BTreeMap<String, usize>, key: &str) {
     }
 }
 
+#[derive(Default)]
 pub struct Traffic {
     /// Ordenadas por id.
     rows: VecDeque<UiExchangeSummary>,
@@ -271,44 +286,24 @@ pub struct Traffic {
     pub quick: String,
     pub errors: bool,
     pub paused: bool,
-    /// Filas que se conservan, las mismas que en el origen de los datos.
-    pub limit: usize,
     query: String,
     selected: Option<u64>,
-    /// Las filas anteriores ya se incorporaron, se limpiaron o se expulsaron.
+    /// Las filas anteriores ya se incorporaron, se limpiaron o se descartaron.
     next_id: u64,
 }
 
 impl Traffic {
-    pub fn new(limit: usize) -> Self {
-        Self {
-            rows: VecDeque::new(),
-            visible: VecDeque::new(),
-            hosts: BTreeMap::new(),
-            scope: Scope::All,
-            apps: BTreeMap::new(),
-            domains: BTreeMap::new(),
-            hooks: BTreeMap::new(),
-            disabled: BTreeSet::new(),
-            protocol: None,
-            only_hooks: false,
-            visible_bytes: 0,
-            quick: String::new(),
-            errors: false,
-            paused: false,
-            limit,
-            query: String::new(),
-            selected: None,
-            next_id: 0,
-        }
-    }
-
     pub fn len(&self) -> usize {
         self.rows.len()
     }
 
     pub fn row(&self, position: usize) -> Option<&UiExchangeSummary> {
         self.get(*self.visible.get(position)?)
+    }
+
+    #[cfg(test)]
+    pub fn rows(&self) -> impl DoubleEndedIterator<Item = &UiExchangeSummary> {
+        self.rows.iter()
     }
 
     #[cfg(test)]
@@ -345,9 +340,8 @@ impl Traffic {
     }
 
     /// Añade las filas nuevas y actualiza las conocidas. En pausa solo hace lo segundo, para que
-    /// los intercambios en curso no se queden así. Devuelve cuántas filas visibles ha expulsado.
-    pub fn ingest(&mut self, rows: Vec<UiExchangeSummary>) -> usize {
-        let mut evicted = 0;
+    /// los intercambios en curso no se queden así.
+    pub fn ingest(&mut self, rows: Vec<UiExchangeSummary>) {
         for row in rows {
             if row.id < self.next_id {
                 self.update(row);
@@ -371,9 +365,7 @@ impl Traffic {
                 self.visible.push_back(row.id);
             }
             self.rows.push_back(row);
-            evicted += self.evict();
         }
-        evicted
     }
 
     /// Un intercambio terminado ya no cambia. Tras volver a pedir la lista pueden llegar eventos
@@ -419,13 +411,14 @@ impl Traffic {
         (hooks, hidden)
     }
 
-    /// Descarta las más antiguas, igual que el store. Hay que contarlas: los ids se saltan los de las
-    /// repeticiones que siguieron en marcha después de limpiar o que recibió el receptor de webhooks.
-    fn evict(&mut self) -> usize {
-        let mut evicted = 0;
-        while self.rows.len() > self.limit
-            && let Some(row) = self.rows.pop_front()
-        {
+    /// Quita las filas de los intercambios que ya no se conservan, también en pausa. Devuelve cuántas
+    /// estaban por encima de `top`, la primera posición que se ve en la tabla.
+    pub fn forget(&mut self, gone: &[u64], top: usize) -> usize {
+        let mut above = 0;
+        for &id in gone {
+            let Some(row) = self.index(id).and_then(|index| self.rows.remove(index)) else {
+                continue;
+            };
             self.selected = self.selected.filter(|&id| id != row.id);
             decrement(&mut self.hosts, &row.host_key());
             decrement(&mut self.domains, row.domain());
@@ -435,13 +428,16 @@ impl Traffic {
             if let Some(hook) = row.webhook() {
                 decrement(&mut self.hooks, hook);
             }
-            if self.visible.front() == Some(&row.id) {
-                self.visible.pop_front();
+            if let Ok(position) = self.visible.binary_search(&id) {
+                self.visible.remove(position);
                 self.visible_bytes -= row.bytes;
-                evicted += 1;
+                // Las anteriores que ya se han quitado la han acercado al principio.
+                if position + above < top {
+                    above += 1;
+                }
             }
         }
-        evicted
+        above
     }
 
     fn index(&self, id: u64) -> Option<usize> {

@@ -86,6 +86,10 @@ pub struct App<'a> {
 
 impl<'a> App<'a> {
     pub fn open(cx: &'a mut TestAppContext) -> Self {
+        Self::open_with(cx, CaptureConfig::default())
+    }
+
+    pub fn open_with(cx: &'a mut TestAppContext, config: CaptureConfig) -> Self {
         // El proxy y los replays despiertan a Studio desde sus hilos.
         cx.executor().allow_parking();
         cx.update(gpui_component::init);
@@ -94,7 +98,7 @@ impl<'a> App<'a> {
             ..https::Setup::default()
         };
         let address = LOOPBACK.parse().unwrap();
-        let (proxy, startup) = proxy::start(address, CaptureConfig::default(), setup);
+        let (proxy, startup) = proxy::start(address, config, setup);
         let (root, cx) = cx.add_window_view(|window, cx| {
             let studio = cx.new(|cx| Studio::new(Some(startup), None, window, cx));
             Root::new(studio, window, cx)
@@ -174,14 +178,19 @@ impl<'a> App<'a> {
         self.wait(stream.write_all(response.as_bytes())).unwrap();
     }
 
-    /// Envía una petición por el proxy. Devuelve la conexión del cliente.
-    pub fn send(&mut self, url: &str, headers: &str) -> TcpStream {
-        let proxy = self.until("el proxy", |app| {
+    /// Dónde escucha el proxy, en cuanto arranca.
+    pub fn address(&mut self) -> SocketAddr {
+        self.until("el proxy", |app| {
             app.read(|studio| match studio.feed {
                 Feed::Live { address, .. } => address,
                 _ => None,
             })
-        });
+        })
+    }
+
+    /// Envía una petición por el proxy. Devuelve la conexión del cliente.
+    pub fn send(&mut self, url: &str, headers: &str) -> TcpStream {
+        let proxy = self.address();
         let request = format!(
             "POST {url}/ HTTP/1.1\r\nHost: localhost\r\n{headers}Content-Length: 4\r\nConnection: close\r\n\r\nhola"
         );
@@ -222,7 +231,7 @@ impl<'a> App<'a> {
     }
 
     /// Cómo están los dos lados del Diff, en cuanto son como dice `ready`, y todo lo que enseña.
-    fn compared(
+    pub fn compared(
         &mut self,
         ready: impl Fn(&[ExchangeState; 2]) -> bool,
     ) -> ([ExchangeState; 2], String) {

@@ -2,6 +2,8 @@ mod compare;
 mod diff;
 mod icons;
 mod inspector;
+#[cfg(test)]
+mod long_session;
 mod motion;
 mod replay;
 mod sidebar;
@@ -28,11 +30,13 @@ use std::{io, net::SocketAddr, time::Duration};
 use crate::proxy::SystemState;
 use crate::{
     capture::Capture,
-    fixture::{self, Fixture},
+    fixture::Fixture,
     https,
     proxy::{self, Startup},
     replay::Replays,
-    traffic::{BODY_LIMIT, ExchangeState, Traffic, TrafficSource, UiExchangeSummary},
+    traffic::{
+        BODY_LIMIT, Changes, Discarded, ExchangeState, Traffic, TrafficSource, UiExchangeSummary,
+    },
 };
 use diff::Comparison;
 use inspector::{Inspector, Messages, Tab, Tabs};
@@ -207,6 +211,28 @@ fn system_notice(state: SystemState) -> Option<&'static str> {
     )
 }
 
+/// Lo que se dice de las peticiones que se han ido de la tabla sin que nadie la vaciara.
+fn discard_notices(discarded: Discarded) -> impl Iterator<Item = String> {
+    let notice = |count: u64, reason: &str| {
+        let requests = match count {
+            0 => return None,
+            1 => "1 request was".to_owned(),
+            _ => format!("{count} requests were"),
+        };
+        Some(format!("{requests} discarded {reason}"))
+    };
+    let over_limit = notice(
+        discarded.over_limit,
+        "because the capture is full. The oldest ones go first. Clear the traffic to make room.",
+    );
+    let unwritten = notice(
+        discarded.unwritten,
+        "because they could not be saved to the temporary folder. Free up disk space to keep the \
+         next ones.",
+    );
+    over_limit.into_iter().chain(unwritten)
+}
+
 /// Interceptación de HTTPS, según la última respuesta del proxy.
 struct Https {
     control: https::Control,
@@ -227,6 +253,9 @@ pub struct Studio {
     warning: Option<String>,
     feed: Feed,
     traffic: Traffic,
+    /// Las que se han pedido a la captura que no descarte.
+    protected: Vec<u64>,
+    discarded: Discarded,
     search: Entity<InputState>,
     focus: FocusHandle,
     scroll: UniformListScrollHandle,
@@ -310,7 +339,9 @@ impl Studio {
             replays: None,
             warning,
             feed: Feed::Starting,
-            traffic: Traffic::new(0),
+            traffic: Traffic::default(),
+            protected: Vec::new(),
+            discarded: Discarded::default(),
             search,
             focus,
             scroll,
@@ -328,7 +359,6 @@ impl Studio {
             replay: None,
         };
         if simulated {
-            studio.traffic.limit = fixture::ROWS;
             studio.feed = Feed::Live {
                 source: Box::<Fixture>::default(),
                 address: None,
@@ -369,7 +399,6 @@ impl Studio {
                 });
                 self.webhooks = Some(Webhooks::new(proxy.webhooks, window, cx));
                 self.replays = Some(proxy.replays);
-                self.traffic.limit = proxy.captures.max_entries();
                 Feed::Live {
                     source: Box::new(Capture::new(proxy.captures)),
                     address: Some(proxy.address),
@@ -386,19 +415,40 @@ impl Studio {
         let Feed::Live { source, .. } = &mut self.feed else {
             return;
         };
-        let rows = source.poll();
-        if !rows.is_empty() {
-            self.ingest(rows, window, cx);
+        let changes = source.poll();
+        let discarded = source.discarded();
+        if discarded != self.discarded {
+            self.discarded = discarded;
+            cx.notify();
         }
+        if !changes.rows.is_empty() || !changes.gone.is_empty() {
+            self.ingest(changes, window, cx);
+        }
+        self.protect(cx);
         self.refresh_messages(cx);
     }
 
-    fn ingest(
-        &mut self,
-        rows: Vec<UiExchangeSummary>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    /// Pide a la captura que no descarte lo que se está mirando: la fila seleccionada y las del Diff.
+    fn protect(&mut self, cx: &App) {
+        let mut ids: Vec<_> = self
+            .traffic
+            .selected()
+            .map(|row| row.id)
+            .into_iter()
+            .collect();
+        if let Some(Tool::Diff(diff)) = &self.tool {
+            ids.extend(diff.read(cx).ids());
+        }
+        if let Feed::Live { source, .. } = &self.feed
+            && ids != self.protected
+        {
+            source.protect(&ids);
+            self.protected = ids;
+        }
+    }
+
+    fn ingest(&mut self, changes: Changes, window: &mut Window, cx: &mut Context<Self>) {
+        let Changes { rows, gone } = changes;
         let follow = at_end(&self.scroll);
         // No incluye el tamaño, que en un stream cambia con cada mensaje: volver a cargar el detalle
         // cada vez no dejaría usarlo.
@@ -410,12 +460,13 @@ impl Studio {
         if let (Some(Tool::Diff(diff)), Feed::Live { source, .. }) = (&self.tool, &self.feed) {
             diff.update(cx, |diff, cx| diff.refresh(&rows, source.as_ref(), cx));
         }
-        let evicted = self.traffic.ingest(rows);
+        self.traffic.ingest(rows);
+        let above = self.traffic.forget(&gone, table::first_shown(&self.scroll));
         self.viewport.update(cx, |view, cx| {
             if follow && !view.moving() {
                 self.scroll.scroll_to_bottom();
-            } else if evicted > 0 {
-                view.shift(table::ROW_HEIGHT * evicted as f32);
+            } else if above > 0 {
+                view.shift(table::ROW_HEIGHT * above as f32);
             }
             cx.notify();
         });
@@ -449,6 +500,7 @@ impl Studio {
             source.clear();
         }
         self.traffic.clear();
+        self.discarded = Discarded::default();
         // También lo que se completó para repetir una petición.
         self.draft = None;
         self.forget_replay();
@@ -458,6 +510,7 @@ impl Studio {
 
     fn set_tool(&mut self, tool: Option<Tool>, cx: &mut Context<Self>) {
         self.tool = tool;
+        self.protect(cx);
         // Las filas resaltadas son las del panel.
         self.viewport.update(cx, |_, cx| cx.notify());
         cx.notify();
@@ -469,6 +522,7 @@ impl Studio {
             (&self.tool, &self.feed, self.traffic.get(id))
         {
             diff.update(cx, |diff, cx| diff.choose(row.clone(), source.as_ref(), cx));
+            self.protect(cx);
             self.viewport.update(cx, table::Viewport::reset);
         } else {
             self.inspect(id, window, cx);
@@ -477,7 +531,7 @@ impl Studio {
 
     fn highlighted(&self, id: u64, cx: &App) -> bool {
         match &self.tool {
-            Some(Tool::Diff(diff)) => diff.read(cx).contains(id),
+            Some(Tool::Diff(diff)) => diff.read(cx).ids().any(|side| side == id),
             _ => self.traffic.selected().is_some_and(|row| row.id == id),
         }
     }
@@ -520,6 +574,7 @@ impl Studio {
         self.viewport.update(cx, table::Viewport::reset);
         self.tool = None;
         self.traffic.select(id);
+        self.protect(cx);
         self.set_panel(Panel::Loading, cx);
         self.load_detail(window, cx);
         window.focus(&self.focus, cx);
@@ -851,7 +906,9 @@ impl Render for Studio {
             .feed
             .messages(self.warning.as_deref())
             .chain(notice)
-            .chain(problem);
+            .chain(problem)
+            .map(str::to_owned)
+            .chain(discard_notices(self.discarded));
         column()
             .size_full()
             .font_family(SANS)
@@ -882,7 +939,8 @@ impl Render for Studio {
                     .border_b_1()
                     .border_color(rgb(BORDER))
                     .text_color(rgb(CORAL))
-                    .child(message.to_owned())
+                    .debug_selector(|| message.clone())
+                    .child(message.clone())
             }))
             .children(self.replay_band(cx))
             .child(
@@ -918,6 +976,23 @@ mod tests {
         assert_eq!(system_notice(SystemState::On), None);
         let notice = system_notice(SystemState::Unprotected).unwrap();
         assert!(notice.contains("System proxy is on") && notice.contains("open Portcraft again"));
+    }
+
+    #[test]
+    fn what_was_discarded_is_counted_by_its_reason() {
+        let notices = |over_limit, unwritten| {
+            let discarded = Discarded {
+                over_limit,
+                unwritten,
+            };
+            discard_notices(discarded).collect::<Vec<_>>()
+        };
+        assert_eq!(notices(0, 0), [""; 0]);
+        let [full, disk] = &notices(1, 1200)[..] else {
+            panic!("faltan avisos");
+        };
+        assert!(full.starts_with("1 request was discarded because the capture is full."));
+        assert!(disk.starts_with("1200 requests were discarded because they could not be saved"));
     }
 
     #[test]

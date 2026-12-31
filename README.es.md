@@ -59,6 +59,10 @@ Ejecuta `cargo run -p ui-gpui` para abrir el proxy local en `127.0.0.1:9090`. Pu
 
 Los clientes con almacén de confianza propio o certificado fijo pueden rechazar la conexión. Los túneles de otros protocolos, como SSH, pueden dejar de funcionar. Portcraft verifica el certificado del servidor y responde `502` si es inválido.
 
+### Sesiones largas
+
+Las últimas 1000 peticiones están en memoria. Las anteriores pasan a un archivo temporal, hasta 1 GB, y se abren y comparan igual. El archivo se borra al cerrar Portcraft. Las repeticiones nunca se escriben en él. Si la captura se llena o el disco se queda sin espacio, Portcraft descarta las más antiguas y dice cuántas. Conserva la seleccionada y las de un Diff abierto.
+
 ### Recibir webhooks
 
 **Receive webhooks**, en la barra lateral, abre un receptor en el puerto que elijas, 9091 por defecto. Solo escucha en este equipo, en `127.0.0.1` y `::1`: los webhooks de Internet necesitan un túnel. Acepta peticiones `POST` con JSON o un formulario, las captura y responde `200`. Si indicas un destino local, como `localhost:3000/api/webhooks`, las entrega ahí y devuelve su respuesta. Si los webhooks pendientes de entregar suman 64 MB, los nuevos reciben un `503` hasta que haya sitio.

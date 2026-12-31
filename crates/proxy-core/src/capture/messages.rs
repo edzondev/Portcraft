@@ -59,7 +59,7 @@ impl StreamMessage {
         (self.data.len() as u64) < self.size
     }
 
-    fn memory(&self) -> usize {
+    pub(super) fn memory(&self) -> usize {
         let fields = match &self.kind {
             MessageKind::Event { name, id } => {
                 let len = |field: &Option<String>| field.as_ref().map_or(0, String::len);

@@ -1,9 +1,10 @@
 //! Copia del tráfico que cruza el proxy, para mostrarla en la interfaz.
 //!
 //! Las entradas recientes viven en memoria; los cuerpos de más de 64 KB, en una base de datos
-//! SQLite temporal. Nada de esto sobrevive al cierre del store.
+//! SQLite temporal, a la que pasan enteras las entradas que ya no caben en memoria. Nada de esto
+//! sobrevive al cierre del store.
 //!
-//! Los mensajes de un WebSocket y los eventos SSE se guardan según llegan, solo en memoria.
+//! Los mensajes de un WebSocket y los eventos SSE se guardan según llegan, en memoria mientras dure.
 //!
 //! Solo se capturan las peticiones que el proxy ve y reenvía, y las que se repiten desde la captura.
 //! No aparecen las que rechaza por su cuenta, los túneles `CONNECT` sin interceptar ni los clientes
@@ -15,11 +16,12 @@
 mod body;
 mod messages;
 mod redact;
+mod spill;
 mod sse;
 mod storage;
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     env, fmt, io,
     net::SocketAddr,
     path::PathBuf,
@@ -42,6 +44,8 @@ use messages::MessageLog;
 pub use messages::{Direction, MessageKind, StreamMessage, StreamMessages};
 use redact::Masker;
 pub(crate) use redact::{BodyFormat, media_type};
+pub use spill::Discarded;
+use spill::{Slot, Spilled, WeakStore};
 use storage::Storage;
 
 /// Texto que sustituye a lo que se tapa en las cabeceras y en las URL.
@@ -79,7 +83,11 @@ const REPLAY_BODIES: u64 = 8;
 /// Límites de la captura.
 #[derive(Clone, Debug)]
 pub struct CaptureConfig {
-    /// Intercambios que se conservan; al llegar uno más se descarta el más antiguo.
+    /// Intercambios que se conservan en memoria. Al llegar uno más, el más antiguo de los que han
+    /// terminado pasa a la base de datos temporal, salvo que sea una repetición: esas se quedan, y solo
+    /// se descarta alguna si no queda otra cosa que pasar.
+    ///
+    /// Se puede superar con los que siguen en curso y, mientras el disco no dé abasto, hasta el doble.
     ///
     /// Cada uno retiene en memoria sus cabeceras y como máximo 128 KB de cuerpos. Los mensajes de
     /// los streams van aparte. También los cuerpos de las repeticiones, que nunca se escriben en
@@ -94,6 +102,16 @@ pub struct CaptureConfig {
     /// Un stream puede ocupar hasta la octava parte; después descarta sus mensajes más antiguos.
     /// Si entre todos llegan al límite, se vacían los intercambios más antiguos.
     pub max_stream_memory: usize,
+    /// Bytes que se guardan en la base de datos temporal, que ocupa algo más por su propia estructura.
+    /// Al pasar de ahí se descartan los intercambios más antiguos de los que ya no están en memoria.
+    ///
+    /// Cuenta también los cuerpos grandes de los que siguen en memoria, pero no los que se están
+    /// recibiendo. Los que están en memoria no se descartan por esto, así que sus cuerpos pueden
+    /// superarlo. Con 0 no pasa ninguno a disco: al salir de la memoria se descartan.
+    pub max_disk_size: u64,
+    /// Memoria para la lista de los intercambios que están en disco, de los que solo se conserva su
+    /// fila. Al llenarse se descartan los más antiguos.
+    pub max_index_memory: usize,
     /// Carpeta de la base de datos temporal. Se crea si no existe.
     pub directory: PathBuf,
     /// Sustituye por [`REDACTED`] los valores de las cabeceras con credenciales, los tokens que
@@ -130,6 +148,9 @@ impl Default for CaptureConfig {
             max_entries: 1000,
             max_body_size: 10 * 1024 * 1024,
             max_stream_memory: 64 * 1024 * 1024,
+            max_disk_size: 1024 * 1024 * 1024,
+            // Unas 40 000 filas.
+            max_index_memory: 16 * 1024 * 1024,
             directory: env::temp_dir(),
             redact_secrets: true,
             bodies: BodyPolicy::default(),
@@ -263,6 +284,9 @@ pub enum CaptureEvent {
     Started(ExchangeSummary),
     Completed(ExchangeSummary),
     Failed(ExchangeSummary),
+    /// Han salido de la captura sin que nadie la vaciara: ver [`CaptureStore::discarded`]. Todos habían
+    /// terminado.
+    Discarded(Vec<ExchangeId>),
 }
 
 /// Tráfico capturado. Clonarlo da otro acceso al mismo store.
@@ -279,6 +303,8 @@ struct Inner {
     max_entries: usize,
     max_body_size: u64,
     max_stream_memory: usize,
+    max_disk_size: u64,
+    max_index_memory: usize,
     /// Memoria que ocupan los mensajes de todos los streams. Solo cambia con la entrada bloqueada.
     stream_memory: AtomicUsize,
     redact_secrets: bool,
@@ -290,7 +316,7 @@ struct Inner {
     receivers: Mutex<Vec<Receiver>>,
 }
 
-/// Entradas ordenadas por id: se añaden al final y se expulsan por el principio.
+/// La lista de intercambios.
 ///
 /// Para no bloquearse, quien necesite esto y una entrada bloquea primero esto.
 #[derive(Debug)]
@@ -298,7 +324,17 @@ struct Recent {
     next_id: u64,
     /// Los anteriores se descartaron al vaciar la captura.
     first_id: ExchangeId,
-    entries: VecDeque<(ExchangeId, Arc<Mutex<Entry>>)>,
+    /// Los que están en memoria, ordenados por id.
+    entries: VecDeque<Slot>,
+    /// Los que están en SQLite.
+    spilled: BTreeMap<ExchangeId, Box<Spilled>>,
+    /// Bytes que ocupan en SQLite los que han terminado, estén donde estén.
+    disk: u64,
+    /// Memoria que ocupa `spilled`.
+    index_memory: usize,
+    /// Los que no se pueden descartar: ver [`CaptureStore::protect`].
+    protected: Vec<ExchangeId>,
+    discarded: Discarded,
 }
 
 #[derive(Debug)]
@@ -421,6 +457,8 @@ impl CaptureStore {
             max_entries: config.max_entries,
             max_body_size: config.max_body_size,
             max_stream_memory: config.max_stream_memory,
+            max_disk_size: config.max_disk_size,
+            max_index_memory: config.max_index_memory,
             stream_memory: AtomicUsize::new(0),
             redact_secrets: config.redact_secrets,
             bodies: config.bodies,
@@ -429,6 +467,11 @@ impl CaptureStore {
                 next_id: 0,
                 first_id: ExchangeId(0),
                 entries: VecDeque::new(),
+                spilled: BTreeMap::new(),
+                disk: 0,
+                index_memory: 0,
+                protected: Vec::new(),
+                discarded: Discarded::default(),
             }),
             events: broadcast::Sender::new(EVENT_CAPACITY),
             receivers: Mutex::default(),
@@ -443,36 +486,40 @@ impl CaptureStore {
         self.0.events.subscribe()
     }
 
-    /// Límite de [`CaptureConfig::max_entries`] con el que se abrió.
-    pub fn max_entries(&self) -> usize {
-        self.0.max_entries
-    }
-
-    /// Intercambios conservados, del más antiguo al más reciente.
+    /// Intercambios conservados, en memoria o en disco, del más antiguo al más reciente.
     pub fn list_summaries(&self) -> Vec<ExchangeSummary> {
-        lock(&self.0.recent)
-            .entries
-            .iter()
-            .map(|(_, entry)| lock(entry).detail.summary.clone())
-            .collect()
+        let recent = lock(&self.0.recent);
+        let on_disk = recent.spilled.values();
+        let mut summaries: Vec<_> = on_disk.map(|spilled| spilled.summary.clone()).collect();
+        let in_memory = recent.entries.iter();
+        summaries.extend(in_memory.map(|slot| lock(&slot.entry).detail.summary.clone()));
+        drop(recent);
+        summaries.sort_by_key(|summary| summary.id);
+        summaries
     }
 
-    /// `None` si el intercambio ya se descartó.
+    /// Solo de los que están en memoria: `None` también si ha pasado a disco, donde lo busca
+    /// [`CaptureStore::load_detail`].
     pub fn get_detail(&self, id: ExchangeId) -> Option<ExchangeDetail> {
         self.entry(id).map(|entry| lock(&entry).detail.clone())
     }
 
-    /// Como [`CaptureStore::get_detail`], pero solo con lo que necesita una fila. Sirve para seguir
-    /// un intercambio en curso.
+    /// Lo que necesita la fila de un intercambio, esté en memoria o en disco. Sirve para seguir uno en
+    /// curso. `None` si ya se descartó.
     pub fn get_summary(&self, id: ExchangeId) -> Option<ExchangeSummary> {
-        self.entry(id)
-            .map(|entry| lock(&entry).detail.summary.clone())
+        lock(&self.0.recent).read(
+            id,
+            |entry| entry.detail.summary.clone(),
+            |spilled| spilled.summary.clone(),
+        )
     }
 
     /// Mensajes que se conservan de un stream a partir de la posición `from`. Para recibir solo los
-    /// nuevos hay que pedir desde el siguiente al último que se tenga.
+    /// nuevos hay que pedir desde el siguiente al último que se tenga. Si no es un stream, no hay
+    /// mensajes.
     ///
-    /// `None` si el intercambio ya se descartó. Si no es un stream, no hay mensajes.
+    /// Solo de los que están en memoria: `None` también si ha pasado a disco, donde los busca
+    /// [`CaptureStore::load_messages`].
     pub fn get_messages(&self, id: ExchangeId, from: u64) -> Option<StreamMessages> {
         let entry = self.entry(id)?;
         let messages = lock(&entry).messages.as_ref()?.since(from);
@@ -515,34 +562,37 @@ impl CaptureStore {
 
     /// Si un intercambio era para un receptor de webhooks. `None` si ya se descartó.
     pub(crate) fn went_to_receiver(&self, id: ExchangeId) -> Option<bool> {
-        self.entry(id).map(|entry| lock(&entry).to_receiver)
+        lock(&self.0.recent).read(id, |entry| entry.to_receiver, |spilled| spilled.to_receiver)
     }
 
     /// Formato con el que se capturó el cuerpo de una petición. `None` si ya se descartó.
     pub(crate) fn request_format(&self, id: ExchangeId) -> Option<BodyFormat> {
-        self.entry(id).map(|entry| lock(&entry).request_format)
+        lock(&self.0.recent).read(
+            id,
+            |entry| entry.request_format,
+            |spilled| spilled.request_format,
+        )
     }
 
     fn entry(&self, id: ExchangeId) -> Option<Arc<Mutex<Entry>>> {
-        let recent = lock(&self.0.recent);
-        let index = recent
-            .entries
-            .binary_search_by_key(&id, |(id, _)| *id)
-            .ok()?;
-        let (_, entry) = recent.entries.get(index)?;
-        Some(Arc::clone(entry))
+        lock(&self.0.recent).entry(id)
     }
 
     /// Descarta todo lo capturado, incluidos los intercambios en curso y lo que les quede por hacer a
     /// las repeticiones en marcha, que siguen sin dejar más rastro aquí.
     ///
     /// Devuelve el primer id que puede tener lo que se capture después. Los suscriptores todavía
-    /// reciben el final de los anteriores que estuvieran en curso.
+    /// reciben el final de los anteriores que estuvieran en curso. La cuenta de
+    /// [`CaptureStore::discarded`] vuelve a empezar.
     pub fn clear(&self) -> ExchangeId {
         let mut recent = lock(&self.0.recent);
-        for (_, entry) in recent.entries.drain(..) {
-            self.0.discard(&entry);
+        for slot in recent.entries.drain(..) {
+            self.0.discard(&slot.entry);
         }
+        recent.spilled.clear();
+        recent.disk = 0;
+        recent.index_memory = 0;
+        recent.discarded = Discarded::default();
         recent.first_id = ExchangeId(recent.next_id);
         self.0.storage.forget_before(recent.first_id);
         self.0.storage.prune();
@@ -650,19 +700,10 @@ impl CaptureStore {
             return exchange;
         }
 
-        recent.entries.push_back((id, entry));
-        while recent.entries.len() > self.0.max_entries
-            && let Some((_, oldest)) = recent.entries.pop_front()
-        {
-            self.0.discard(&oldest);
-        }
-        let oldest = recent
-            .entries
-            .front()
-            .map_or(ExchangeId(recent.next_id), |(id, _)| *id);
-        self.0.storage.forget_before(oldest);
+        recent.entries.push_back(Slot::new(id, entry));
         // Con el bloqueo tomado, para que los `Started` salgan en el orden de los ids.
         self.emit(CaptureEvent::Started(summary));
+        self.make_room(&mut recent);
         exchange
     }
 
@@ -757,11 +798,11 @@ impl Inner {
 
     /// Vacía los streams más antiguos hasta que los demás quepan en el límite.
     fn free_stream_memory(&self) {
-        for (_, entry) in &lock(&self.recent).entries {
+        for slot in &lock(&self.recent).entries {
             if self.stream_memory.load(Ordering::Relaxed) <= self.max_stream_memory {
                 return;
             }
-            if let Some(log) = &mut lock(entry).messages {
+            if let Some(log) = &mut lock(&slot.entry).messages {
                 self.update_messages(log, MessageLog::clear);
             }
         }
@@ -770,8 +811,8 @@ impl Inner {
     /// Vacía los cuerpos de las repeticiones más antiguas hasta que los demás quepan en el límite.
     fn free_replay_memory(&self) {
         let mut free = self.max_body_size.saturating_mul(REPLAY_BODIES);
-        for (_, entry) in lock(&self.recent).entries.iter().rev() {
-            let detail = &mut lock(entry).detail;
+        for slot in lock(&self.recent).entries.iter().rev() {
+            let detail = &mut lock(&slot.entry).detail;
             if detail.summary.replay_of.is_some() {
                 detail.response_body.keep_within(&mut free);
                 detail.request_body.keep_within(&mut free);
@@ -977,6 +1018,7 @@ impl Drop for Exchange {
         }
         let duration = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let outcome = self.outcome.take();
+        let mut recent = lock(&self.store.0.recent);
         let summary = {
             let summary = &mut lock(&self.entry).detail.summary;
             summary.duration_ms = Some(duration);
@@ -996,10 +1038,14 @@ impl Drop for Exchange {
             };
             summary.clone()
         };
+        // Con el bloqueo tomado: hasta que se sepa que ha terminado, nadie lo puede sacar de la memoria.
         self.store.emit(match summary.state {
             ExchangeState::Failed(_) => CaptureEvent::Failed(summary),
             _ => CaptureEvent::Completed(summary),
         });
+        let is_replay = self.cause == Cause::Replay;
+        self.store.ended(&mut recent, self.id, is_replay);
+        self.store.make_room(&mut recent);
     }
 }
 
@@ -1104,7 +1150,7 @@ mod tests {
         let real: usize = lock(&store.0.recent)
             .entries
             .iter()
-            .filter_map(|(_, entry)| lock(entry).messages.as_ref().map(MessageLog::memory))
+            .filter_map(|slot| lock(&slot.entry).messages.as_ref().map(MessageLog::memory))
             .sum();
         assert_eq!(counted, real);
         counted
@@ -1122,10 +1168,14 @@ mod tests {
         record(&first, 1000);
         assert!(used(&store) <= LIMIT / STREAM_SHARE);
 
-        // Al salir del store libera lo suyo y ya no guarda nada, aunque siga abierto.
+        // Al salir de la memoria libera lo suyo, y abiertos no salen aunque haya muchos.
         let others = [(); STREAM_SHARE].map(|()| websocket(&store));
-        assert_eq!(used(&store), 0);
-        record(&first, 10);
+        assert!(used(&store) > 0);
+        let id = first.id;
+        drop(first);
+        while lock(&store.0.recent).entry(id).is_some() {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
         assert_eq!(used(&store), 0);
 
         for exchange in &others {

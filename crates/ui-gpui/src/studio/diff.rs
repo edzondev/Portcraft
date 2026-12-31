@@ -62,8 +62,8 @@ impl Comparison {
         }
     }
 
-    pub fn contains(&self, id: u64) -> bool {
-        self.sides.iter().flatten().any(|row| row.id == id)
+    pub fn ids(&self) -> impl Iterator<Item = u64> {
+        self.sides.iter().flatten().map(|row| row.id)
     }
 
     /// Pone una fila en el lado activo.

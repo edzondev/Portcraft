@@ -4,8 +4,14 @@ use gpui::uniform_list;
 use gpui_component::scroll::Scrollbar;
 
 /// Múltiplo de 4 para que sean píxeles enteros con las escalas de Windows, que van de 25 en 25 %.
-/// GPUI redondea cada fila, y al compensar miles de filas expulsadas la diferencia movería la lista.
+/// GPUI redondea cada fila, y al compensar miles de filas descartadas la diferencia movería la lista.
 pub(super) const ROW_HEIGHT: Pixels = px(28.);
+
+/// Posición de la primera fila que se ve, aunque sea en parte.
+pub(super) fn first_shown(scroll: &UniformListScrollHandle) -> usize {
+    let offset = scroll.0.borrow().base_handle.offset().y;
+    (-offset / ROW_HEIGHT) as usize
+}
 
 pub(super) fn size_label(bytes: usize) -> String {
     match bytes {
