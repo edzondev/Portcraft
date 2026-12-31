@@ -78,8 +78,8 @@ pub struct WebhookConfig {
     /// `None`, el valor por defecto, se capturan sin más.
     pub forward_to: Option<WebhookTarget>,
     /// Plazo para que el destino reciba un webhook y termine de contestarlo. Si se agota antes de que
-    /// empiece la respuesta, el remitente recibe un 504; si es después, se le corta la conexión. Cuenta
-    /// también el tiempo que el destino espere a que el remitente lea.
+    /// empiece la respuesta, o si la empezó sin leerlo entero, el remitente recibe un 504; si es después,
+    /// se le corta la conexión. Cuenta también el tiempo que el destino espere a que el remitente lea.
     pub forward_timeout: Duration,
 }
 
@@ -110,9 +110,9 @@ impl Default for WebhookConfig {
 /// cabeceras intactos, para que pueda comprobar su firma. Solo cambian `Host`, la ruta, que es siempre
 /// la configurada, y lo que es de cada conexión; los parámetros de la URL se conservan y los trailers se
 /// descartan. El remitente recibe su respuesta, que queda en la misma captura que la petición. Si no se
-/// puede conectar o contesta algo que no es HTTP, recibe un 502; si no contesta a tiempo, un 504. El
-/// webhook está entonces entero en la captura y se puede repetir. Aquí no se reintenta: eso lo decide el
-/// remitente.
+/// puede conectar, contesta algo que no es HTTP o dice que lo acepta y se va sin leerlo entero, recibe un
+/// 502; si no contesta a tiempo, un 504. El webhook está entonces entero en la captura y se puede
+/// repetir. Aquí no se reintenta: eso lo decide el remitente.
 ///
 /// Que el remitente se vaya no cancela la entrega, y la respuesta del destino se captura entera.
 ///

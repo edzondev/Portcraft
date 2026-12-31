@@ -1117,3 +1117,224 @@ async fn a_cut_chunked_answer_does_not_look_complete() {
     let answer = read_all(&mut sender).await;
     assert!(answer.ends_with("2\r\nab\r\n"), "{answer:?}");
 }
+
+/// No cabe en los búferes de Windows: si el destino no lee, no se puede terminar de enviar.
+const LARGE: usize = 32 * 1024 * 1024;
+
+/// Un webhook de tamaño `LARGE` del que el destino solo ha leído las cabeceras y quizá algo más. Devuelve
+/// la respuesta que recibirá el remitente, la conexión con el destino y cuánto cuerpo ha leído.
+async fn large_in_flight(
+    receiver: &WebhookReceiver,
+    listener: &TcpListener,
+) -> (JoinHandle<Vec<u8>>, TcpStream, usize) {
+    let addr = v4(receiver);
+    let sender = tokio::spawn(async move {
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let body = vec![b'1'; LARGE];
+        client.write_all(&request("/", JSON, &body)).await.unwrap();
+        let mut answer = Vec::new();
+        // Si se corta, puede ser con un error.
+        let _ = client.read_to_end(&mut answer).await;
+        answer
+    });
+    let (mut destination, _) = timeout(LIMIT, listener.accept()).await.unwrap().unwrap();
+    let mut received = Vec::new();
+    while split(&received).is_none() {
+        assert_ne!(destination.read_buf(&mut received).await.unwrap(), 0);
+    }
+    let read = split(&received).unwrap().1.len();
+    (sender, destination, read)
+}
+
+async fn start_large(limit: Duration) -> (WebhookReceiver, CaptureStore, TcpListener) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (receiver, store) = start(WebhookConfig {
+        max_body_size: LARGE as u64,
+        forward_timeout: limit,
+        ..forwarding_to(&listener.local_addr().unwrap().to_string())
+    })
+    .await;
+    (receiver, store, listener)
+}
+
+/// Contestan que lo aceptan antes de leerlo.
+const EARLY: [&str; 4] = [
+    "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n",
+    "HTTP/1.1 202 Accepted\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n",
+];
+
+/// El remitente no volvería a enviar un webhook aceptado: antes tiene que estar entero en el destino.
+#[tokio::test]
+async fn an_early_success_waits_for_the_whole_webhook() {
+    let (receiver, store, listener) = start_large(LIMIT * 3).await;
+    let mut events = store.subscribe();
+    for early in EARLY {
+        let (sender, mut destination, mut read) = large_in_flight(&receiver, &listener).await;
+        destination.write_all(early.as_bytes()).await.unwrap();
+        sleep(Duration::from_millis(300)).await;
+        assert!(!sender.is_finished(), "{early}");
+        let mut buffer = vec![0; 1024 * 1024];
+        while read < LARGE {
+            let more = timeout(LIMIT, destination.read(&mut buffer)).await;
+            let more = more.unwrap().unwrap_or(0);
+            assert_ne!(more, 0, "{early}: solo llegaron {read} bytes");
+            assert!(buffer[..more].iter().all(|&byte| byte == b'1'));
+            read += more;
+        }
+        assert_eq!(read, LARGE);
+        let answer = String::from_utf8(sender.await.unwrap()).unwrap();
+        assert_eq!(status(&answer), status(early), "{answer}");
+        assert_eq!(answer.contains("ok"), early.contains("ok"), "{answer}");
+        let summary = ended(&mut events).await;
+        assert_eq!(summary.state, ExchangeState::Completed);
+        assert_eq!(summary.status, Some(status(early)));
+        assert_eq!(summary.request_size, LARGE as u64);
+    }
+}
+
+#[tokio::test]
+async fn an_early_success_without_the_whole_webhook_is_a_failure() {
+    for (hangs, expected) in [(false, 502), (true, 504)] {
+        let limit = if hangs { SHORT } else { LIMIT };
+        let (receiver, store, listener) = start_large(limit).await;
+        let mut events = store.subscribe();
+        for early in EARLY {
+            let (sender, mut destination, _) = large_in_flight(&receiver, &listener).await;
+            destination.write_all(early.as_bytes()).await.unwrap();
+            if !hangs {
+                sleep(Duration::from_millis(100)).await;
+                drop(destination);
+            }
+            let answer = String::from_utf8(sender.await.unwrap()).unwrap();
+            assert_eq!(status(&answer), expected, "{early}: {answer}");
+            let summary = ended(&mut events).await;
+            assert_eq!(summary.status, Some(expected));
+            failure(&summary);
+        }
+    }
+
+    // Un rechazo no promete nada, y quien rechaza no suele leer el resto.
+    let (receiver, store, listener) = start_large(LIMIT).await;
+    let mut events = store.subscribe();
+    let (sender, mut destination, _) = large_in_flight(&receiver, &listener).await;
+    let rejected = "HTTP/1.1 413 Nope\r\nContent-Length: 2\r\n\r\nno";
+    destination.write_all(rejected.as_bytes()).await.unwrap();
+    let answer = String::from_utf8(sender.await.unwrap()).unwrap();
+    assert!(status(&answer) == 413 && answer.ends_with("no"), "{answer}");
+    assert_eq!(ended(&mut events).await.state, ExchangeState::Completed);
+}
+
+/// Si no se leyera la respuesta hasta terminar de enviar, los dos se esperarían para siempre.
+#[tokio::test]
+async fn a_destination_can_answer_while_it_reads() {
+    let (receiver, store, listener) = start_large(LIMIT * 3).await;
+    let mut events = store.subscribe();
+    for whole in [true, false] {
+        let (sender, mut destination, read) = large_in_flight(&receiver, &listener).await;
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {LARGE}\r\n\r\n");
+        destination.write_all(head.as_bytes()).await.unwrap();
+        // El destino devuelve lo mismo que recibe, según le llega.
+        let mut echoed = read;
+        destination.write_all(&vec![b'1'; read]).await.unwrap();
+        let mut buffer = vec![0; 256 * 1024];
+        while echoed < if whole { LARGE } else { LARGE / 2 } {
+            let more = destination.read(&mut buffer).await.unwrap();
+            assert_ne!(more, 0);
+            let echo = timeout(LIMIT, destination.write_all(&buffer[..more])).await;
+            echo.expect("nadie lee la respuesta").unwrap();
+            echoed += more;
+        }
+        drop(destination);
+        let answer = sender.await.unwrap();
+        let (_, body) = split(&answer).unwrap();
+        assert_eq!(body.len() == LARGE, whole);
+        let summary = ended(&mut events).await;
+        assert_eq!(summary.state == ExchangeState::Completed, whole);
+    }
+}
+
+/// hyper las acepta repetidas al recibirlas, pero no al enviarlas.
+#[tokio::test]
+async fn the_sender_gets_a_single_content_length() {
+    for lengths in [
+        "Content-Length: 2, 2\r\n",
+        "Content-Length: 2\r\nContent-Length: 2\r\n",
+        "Content-Length: 02\r\n",
+        // Manda el `chunked` (RFC 9112 §6.3).
+        "Content-Length: 9\r\nTransfer-Encoding: chunked\r\n",
+    ] {
+        let chunked = lengths.contains("chunked");
+        let body = if chunked {
+            "2\r\nok\r\n0\r\n\r\n"
+        } else {
+            "ok"
+        };
+        let destination =
+            Destination::start(&format!("HTTP/1.1 200 OK\r\n{lengths}\r\n{body}")).await;
+        let (receiver, store) = start(forwarding_to(&destination.addr.to_string())).await;
+        let mut events = store.subscribe();
+        let answer = send(v4(&receiver), &webhook()).await;
+        assert_eq!(status(&answer), 200, "{lengths}");
+        assert!(answer.ends_with(&format!("\r\n\r\n{body}")), "{answer}");
+        let found: Vec<_> = answer
+            .split("\r\n")
+            .filter_map(|line| line.strip_prefix("Content-Length: "))
+            .collect();
+        assert_eq!(found, if chunked { vec![] } else { vec!["2"] }, "{answer}");
+        assert_eq!(ended(&mut events).await.state, ExchangeState::Completed);
+    }
+}
+
+/// En el proxy, un SSE que se corta ha terminado bien. Aquí lo ha cortado el receptor.
+#[tokio::test]
+async fn shutdown_does_not_complete_a_cut_event_stream() {
+    for framing in ["Content-Length: 100\r\n", ""] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (receiver, store) =
+            start(forwarding_to(&listener.local_addr().unwrap().to_string())).await;
+        let mut events = store.subscribe();
+        let (mut sender, mut destination) = in_flight(&receiver, &listener).await;
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n{framing}\r\n");
+        destination.write_all(head.as_bytes()).await.unwrap();
+        // Cada parte llega en cuanto la envía el destino, y no al terminar.
+        let mut answer = Vec::new();
+        for (part, end) in [("", "\r\n\r\n"), ("data: 1\n\n", "data: 1\n\n")] {
+            destination.write_all(part.as_bytes()).await.unwrap();
+            while !String::from_utf8_lossy(&answer).contains(end) {
+                let read = timeout(LIMIT, sender.read_buf(&mut answer)).await;
+                assert_ne!(read.expect("no llegó").unwrap(), 0);
+            }
+        }
+        timeout(LIMIT, receiver.shutdown()).await.unwrap().unwrap();
+        let summary = ended(&mut events).await;
+        assert_eq!(summary.status, Some(200));
+        failure(&summary);
+        assert!(is_closed(&mut destination).await);
+    }
+}
+
+/// Los campos finales no se reenvían, así que tampoco se pueden anunciar.
+#[tokio::test]
+async fn trailers_are_not_announced() {
+    let mut destination = Destination::start(OK).await;
+    let (receiver, _) = start(forwarding_to(&destination.addr.to_string())).await;
+    for (chunks, expected) in [
+        ("2\r\n{}\r\n", "\r\n\r\n2\r\n{}\r\n0\r\n\r\n"),
+        ("", "\r\n\r\n"),
+    ] {
+        let sent = format!(
+            "POST / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n{JSON}Trailer: X-Suma\r\n\
+             Transfer-Encoding: chunked\r\n\r\n{chunks}0\r\nX-Suma: 1\r\n\r\n"
+        );
+        assert_eq!(status(&send(v4(&receiver), sent.as_bytes()).await), 200);
+        let received = String::from_utf8(destination.received().await).unwrap();
+        assert!(received.ends_with(expected), "{received}");
+        let lower = received.to_lowercase();
+        assert!(
+            !lower.contains("trailer") && !lower.contains("x-suma"),
+            "{received}"
+        );
+    }
+}

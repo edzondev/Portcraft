@@ -913,7 +913,7 @@ mod tests {
             let copy = async |replay_of| {
                 let exchange = store.begin(&Request::new(()), Scheme::Http, &host, replay_of);
                 for (side, size) in sent {
-                    let body = Either::Right(Chunks(vec![b'x'; size].into()));
+                    let body: Source = Either::Right(Chunks(vec![b'x'; size].into()));
                     let body = Tap::new(body, side, &HeaderMap::new(), Arc::clone(&exchange));
                     body.collect().await.unwrap();
                 }
