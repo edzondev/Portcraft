@@ -7,12 +7,14 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
-# Los traits con los que se lee y se escribe en un WebSocket; tokio-tungstenite ya lo trae.
-futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+# Con `ring`, para abrir un WebSocket y comprobar que el origen lo acepta; rcgen ya trae los dos.
+base64 = { version = "0.23", default-features = false, features = ["alloc"] }
+futures-util.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 rcgen.workspace = true
+ring = { version = "0.17", default-features = false }
 rusqlite.workspace = true
 rustls.workspace = true
 rustls-native-certs.workspace = true
@@ -21,6 +23,8 @@ tokio-rustls.workspace = true
 tokio-tungstenite.workspace = true
 # Solo el trait que hyper-util exige a un conector propio; hyper-util ya lo trae.
 tower-service = "0.3"
+# Resuelve el destino de una redirección, que puede ser relativo; gpui ya lo trae.
+url = "2"
 webpki-roots.workspace = true
 windows-sys.workspace = true
 zeroize.workspace = true

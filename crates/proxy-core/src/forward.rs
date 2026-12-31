@@ -10,14 +10,15 @@ use std::{
     time::Duration,
 };
 
+use base64::prelude::{BASE64_STANDARD, Engine};
 use http_body_util::{Either, Full};
 use hyper::{
     HeaderMap, Method, Request, Response, StatusCode, Version,
     body::{Body, Bytes, Frame, Incoming, SizeHint},
     header::{
         CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, HOST, HeaderName, HeaderValue,
-        PROXY_AUTHENTICATE, PROXY_AUTHORIZATION, SEC_WEBSOCKET_EXTENSIONS, TE, TRANSFER_ENCODING,
-        UPGRADE,
+        PROXY_AUTHENTICATE, PROXY_AUTHORIZATION, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_EXTENSIONS,
+        SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_PROTOCOL, TE, TRANSFER_ENCODING, UPGRADE,
     },
     http::uri::{self, Authority, PathAndQuery, Uri},
     upgrade,
@@ -26,6 +27,7 @@ use hyper_util::{
     client::legacy::Client,
     rt::{TokioExecutor, TokioTimer},
 };
+use ring::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
 use rustls::{ClientConfig, ServerConfig};
 use tokio::{
     net::TcpStream,
@@ -35,7 +37,7 @@ use tokio::{
 
 use crate::{
     ProxyConfig,
-    capture::{CaptureStore, Exchange, Scheme, Side, Tap},
+    capture::{CaptureStore, Exchange, Scheme, Side, Source, Tap},
     error_chain,
     origin::OriginConnector,
     tls::{Interceptor, normalize_host},
@@ -58,7 +60,7 @@ pub(crate) enum Tunnel {
     WebSocket(WebSocket),
 }
 
-/// Destino de un túnel cuyas peticiones se pueden leer.
+/// Destino de un túnel cuyas peticiones se pueden leer, o de una repetición.
 #[derive(Debug)]
 pub(crate) struct Target {
     pub(crate) scheme: Scheme,
@@ -66,18 +68,33 @@ pub(crate) struct Target {
 }
 
 impl Target {
-    /// Como aparece en una URL: sin el puerto si es el habitual del esquema.
-    fn host(&self) -> Option<HeaderValue> {
-        let usual_port = match self.scheme {
+    /// Puerto que no hace falta poner en la URL.
+    pub(crate) fn usual_port(&self) -> u16 {
+        match self.scheme {
             Scheme::Http => 80,
             Scheme::Https => 443,
-        };
-        let host = if self.authority.port_u16() == Some(usual_port) {
+        }
+    }
+
+    /// Como aparece en una URL: sin el puerto si es el habitual del esquema.
+    fn host(&self) -> Option<HeaderValue> {
+        let host = if self.authority.port_u16() == Some(self.usual_port()) {
             self.authority.host()
         } else {
             self.authority.as_str()
         };
         HeaderValue::from_str(host).ok()
+    }
+
+    pub(crate) fn uri(&self, path: Option<PathAndQuery>) -> Result<Uri, uri::InvalidUriParts> {
+        let mut parts = uri::Parts::default();
+        parts.scheme = Some(match self.scheme {
+            Scheme::Http => uri::Scheme::HTTP,
+            Scheme::Https => uri::Scheme::HTTPS,
+        });
+        parts.authority = Some(self.authority.clone());
+        parts.path_and_query = Some(path.unwrap_or_else(|| PathAndQuery::from_static("/")));
+        Uri::from_parts(parts)
     }
 }
 
@@ -105,7 +122,7 @@ pub(crate) struct Forwarder {
 }
 
 impl Forwarder {
-    /// `origin_tls` verifica a los orígenes y solo hace falta si se intercepta HTTPS.
+    /// `origin_tls` verifica a los orígenes y solo hace falta si hay peticiones a `https://`.
     pub(crate) fn new(
         config: &ProxyConfig,
         origin_tls: Option<Arc<ClientConfig>>,
@@ -165,11 +182,15 @@ impl Forwarder {
             ));
         };
 
-        let exchange = self.captures.begin(&request, Scheme::Http, &host);
+        // La URL manda sobre el `Host` que envíe el cliente (RFC 9112 §3.2.2). Se cambia antes de
+        // capturarlo para que se vea el que recibe el origen.
+        request.headers_mut().insert(HOST, host.clone());
+        let exchange = self.captures.begin(&request, Scheme::Http, &host, None);
+        let mut request = request.map(Either::Left);
         prepare(&mut request);
-        // La URL manda sobre el `Host` que envíe el cliente (RFC 9112 §3.2.2).
-        request.headers_mut().insert(HOST, host);
-        let (response, websocket) = self.send(request, exchange).await;
+        // Un `Connection: host` lo habría quitado.
+        request.headers_mut().entry(HOST).or_insert(host);
+        let (response, websocket) = self.answer(request, exchange).await;
         if let Some(websocket) = websocket {
             // Igual que con `CONNECT`: hyper no atiende otra petición después de un 101.
             let _ = tunnel.set(Tunnel::WebSocket(websocket));
@@ -205,7 +226,12 @@ impl Forwarder {
             return Ok(Tunnel::Intercept(authority.clone(), config));
         }
 
-        let uri = origin_uri(uri::Scheme::HTTP, authority, None)
+        let target = Target {
+            scheme: Scheme::Http,
+            authority: authority.clone(),
+        };
+        let uri = target
+            .uri(None)
             .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
         // Se conecta antes de responder para poder decirle al cliente si falla.
         let origin = self.connector.dial(uri).await.map_err(|error| {
@@ -216,7 +242,7 @@ impl Forwarder {
             // Es un host que se pidió no interceptar.
             Tunnel::Bypass(origin)
         } else {
-            Tunnel::Detect(authority.clone(), origin)
+            Tunnel::Detect(target.authority, origin)
         })
     }
 
@@ -235,32 +261,28 @@ impl Forwarder {
             ));
         }
         let path = request.uri().path_and_query().cloned();
-        let scheme = match target.scheme {
-            Scheme::Http => uri::Scheme::HTTP,
-            Scheme::Https => uri::Scheme::HTTPS,
-        };
-        let (Ok(uri), Some(host)) = (origin_uri(scheme, &target.authority, path), target.host())
-        else {
+        let (Ok(uri), Some(host)) = (target.uri(path), target.host()) else {
             return Ok(error_response(
                 StatusCode::BAD_REQUEST,
                 "La petición no forma una URL válida con el destino del túnel",
             ));
         };
 
-        let exchange = self.captures.begin(&request, target.scheme, &host);
+        // La conexión va siempre al destino del túnel, pero el `Host` es el que pida el cliente: así
+        // se prueba un host virtual con `curl -H "Host: …" https://127.0.0.1/`. HTTP/2 no lleva esa
+        // cabecera, sino un `:authority` que también tiene que verse en la captura.
+        if let Some(requested) = request.uri().authority().and_then(host_header) {
+            request.headers_mut().insert(HOST, requested);
+        }
+        let exchange = self.captures.begin(&request, target.scheme, &host, None);
+        let mut request = request.map(Either::Left);
         prepare(&mut request);
         if request.version() == Version::HTTP_2 {
             adapt_to_http1(&mut request);
         }
-        // La conexión va siempre al destino del túnel, pero el `Host` es el que pida el cliente: así
-        // se prueba un host virtual con `curl -H "Host: …" https://127.0.0.1/`.
-        if let Some(host) = request.uri().authority().and_then(host_header) {
-            request.headers_mut().insert(HOST, host);
-        } else {
-            request.headers_mut().entry(HOST).or_insert(host);
-        }
+        request.headers_mut().entry(HOST).or_insert(host);
         *request.uri_mut() = uri;
-        let (response, opened) = self.send(request, exchange).await;
+        let (response, opened) = self.answer(request, exchange).await;
         if let Some(opened) = opened {
             // hyper no atiende otra petición después de un 101: no hay otro.
             let _ = websocket.set(opened);
@@ -268,53 +290,73 @@ impl Forwarder {
         Ok(response)
     }
 
-    /// Devuelve además el WebSocket si la petición lo pedía y el origen lo aceptó.
-    async fn send(
+    /// Obtiene la respuesta para un cliente. Devuelve además el WebSocket si la petición lo pedía y el
+    /// origen lo aceptó.
+    async fn answer(
         &self,
-        mut request: Request<Incoming>,
+        request: Request<Source>,
         exchange: Arc<Exchange>,
     ) -> (Response<ResponseBody>, Option<WebSocket>) {
+        match self.send(request, &exchange).await {
+            Ok((mut response, websocket)) => {
+                if websocket.is_some() {
+                    keep_upgrade(response.headers_mut());
+                }
+                (response, websocket)
+            }
+            Err((status, reason)) => {
+                let response = error_response(status, &unreachable(&reason));
+                exchange.respond(status, response.headers());
+                exchange.finish(Err(reason));
+                (response, None)
+            }
+        }
+    }
+
+    /// Envía una petición a su origen. Si no hay respuesta, devuelve el status que debe ver un cliente
+    /// y el motivo, y no anota el fallo en `exchange`.
+    ///
+    /// Con un WebSocket, las cabeceras de la respuesta son las que envió el origen, sin comprobar.
+    pub(crate) async fn send(
+        &self,
+        mut request: Request<Source>,
+        exchange: &Arc<Exchange>,
+    ) -> Result<(Response<ResponseBody>, Option<WebSocket>), (StatusCode, String)> {
         *request.version_mut() = Version::HTTP_11;
         // Solo la conserva el handshake de un WebSocket: ver `prepare`.
         let upgradable = request.headers().contains_key(UPGRADE);
         let wait = OriginWait::default();
         let (parts, body) = request.into_parts();
         let body = Upload {
-            inner: Tap::new(body, Side::Request, &parts.headers, Arc::clone(&exchange)),
+            inner: Tap::new(body, Side::Request, &parts.headers, Arc::clone(exchange)),
             wait: wait.clone(),
         };
         let request = Request::from_parts(parts, body);
-        let (status, reason) = select! {
-            response = self.client.request(request) => match response {
-                Ok(response) if switches_protocol(&response) && !upgradable => (
-                    StatusCode::BAD_GATEWAY,
-                    "el origen cambió de protocolo sin que nadie se lo pidiera".to_owned(),
-                ),
-                Ok(mut response) => {
-                    exchange.respond(response.status(), response.headers());
-                    *response.version_mut() = Version::HTTP_11;
-                    if switches_protocol(&response) {
-                        let origin = upgrade::on(&mut response);
-                        keep_upgrade(response.headers_mut());
-                        let response = response.map(|_| Either::Right(Full::default()));
-                        return (response, Some(WebSocket { origin, exchange }));
-                    }
-                    remove_hop_by_hop(response.headers_mut());
-                    let (parts, body) = response.into_parts();
-                    let body = Tap::new(body, Side::Response, &parts.headers, exchange);
-                    return (Response::from_parts(parts, Either::Left(body)), None);
-                }
-                Err(error) => failure(&error),
-            },
-            () = wait.exceeds(self.response_timeout) => (
+        let mut response = select! {
+            response = self.client.request(request) => response.map_err(|error| failure(&error))?,
+            () = wait.exceeds(self.response_timeout) => return Err((
                 StatusCode::GATEWAY_TIMEOUT,
                 format!("sin respuesta en {:?}", self.response_timeout),
-            ),
+            )),
         };
-        let response = error_response(status, &unreachable(&reason));
-        exchange.respond(status, response.headers());
-        exchange.finish(Err(reason));
-        (response, None)
+        if switches_protocol(&response) && !upgradable {
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                "el origen cambió de protocolo sin que nadie se lo pidiera".to_owned(),
+            ));
+        }
+        exchange.respond(response.status(), response.headers());
+        *response.version_mut() = Version::HTTP_11;
+        let exchange = Arc::clone(exchange);
+        if switches_protocol(&response) {
+            let origin = upgrade::on(&mut response);
+            let response = response.map(|_| Either::Right(Full::default()));
+            return Ok((response, Some(WebSocket { origin, exchange })));
+        }
+        remove_hop_by_hop(response.headers_mut());
+        let (parts, body) = response.into_parts();
+        let body = Tap::new(Either::Left(body), Side::Response, &parts.headers, exchange);
+        Ok((Response::from_parts(parts, Either::Left(body)), None))
     }
 }
 
@@ -339,20 +381,8 @@ fn failure(error: &(dyn Error + 'static)) -> (StatusCode, String) {
     (status, error_chain(error))
 }
 
-fn origin_uri(
-    scheme: uri::Scheme,
-    authority: &Authority,
-    path: Option<PathAndQuery>,
-) -> Result<Uri, uri::InvalidUriParts> {
-    let mut parts = uri::Parts::default();
-    parts.scheme = Some(scheme);
-    parts.authority = Some(authority.clone());
-    parts.path_and_query = Some(path.unwrap_or_else(|| PathAndQuery::from_static("/")));
-    Uri::from_parts(parts)
-}
-
 /// Expresa en HTTP/1.1 lo que HTTP/2 representa de otra forma.
-fn adapt_to_http1(request: &mut Request<Incoming>) {
+fn adapt_to_http1(request: &mut Request<Source>) {
     // HTTP/2 puede repartir las cookies en varias cabeceras; HTTP/1.1 no (RFC 9113 §8.2.3).
     let cookies: Vec<_> = request
         .headers()
@@ -411,12 +441,12 @@ struct Upload {
 
 impl Body for Upload {
     type Data = Bytes;
-    type Error = hyper::Error;
+    type Error = <Tap as Body>::Error;
 
     fn poll_frame(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
+    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
         let frame = Pin::new(&mut self.inner).poll_frame(cx);
         self.wait.set(frame.is_ready().then(Instant::now));
         frame
@@ -438,7 +468,7 @@ fn timed_out(error: &(dyn Error + 'static)) -> bool {
 }
 
 /// `Host` que corresponde a una URL: sin las credenciales que pueda llevar.
-fn host_header(authority: &Authority) -> Option<HeaderValue> {
+pub(crate) fn host_header(authority: &Authority) -> Option<HeaderValue> {
     let authority = authority.as_str();
     let host = authority
         .rsplit_once('@')
@@ -465,8 +495,18 @@ fn items(headers: &HeaderMap, name: HeaderName) -> impl Iterator<Item = &str> {
         .map(str::trim)
 }
 
+/// Si el cuerpo lleva para la transferencia algo más que el `chunked` que quita hyper: los bytes que
+/// pasan por aquí no son su contenido, sino lo que tiene que deshacer quien lo reciba (RFC 9112 §6.1).
+pub(crate) fn has_transfer_coding(headers: &HeaderMap) -> bool {
+    let mut codings = items(headers, TRANSFER_ENCODING)
+        // `identity` es no codificarlo. Ya no existe, pero hay servidores que lo envían.
+        .filter(|coding| !coding.is_empty() && !coding.eq_ignore_ascii_case("identity"));
+    let is_chunked = |coding: &str| coding.eq_ignore_ascii_case("chunked");
+    !codings.next().is_none_or(is_chunked) || codings.next().is_some()
+}
+
 /// Deja en la petición solo lo que tiene que llegar al origen.
-fn prepare(request: &mut Request<Incoming>) {
+pub(crate) fn prepare(request: &mut Request<Source>) {
     if opens_websocket(request) {
         keep_upgrade(request.headers_mut());
     } else {
@@ -476,7 +516,7 @@ fn prepare(request: &mut Request<Incoming>) {
 
 /// Handshake de un WebSocket (RFC 6455 §4.1). Si lleva cuerpo se reenvía como una petición normal:
 /// no se podría distinguir lo que quede de él de los primeros mensajes.
-fn opens_websocket(request: &Request<Incoming>) -> bool {
+pub(crate) fn opens_websocket(request: &Request<Source>) -> bool {
     let asks_for = |header, value: &str| {
         items(request.headers(), header).any(|item| item.eq_ignore_ascii_case(value))
     };
@@ -485,6 +525,49 @@ fn opens_websocket(request: &Request<Incoming>) -> bool {
         && request.body().is_end_stream()
         && asks_for(CONNECTION, "upgrade")
         && asks_for(UPGRADE, "websocket")
+}
+
+/// Comprueba que un 101 acepta el WebSocket que se pidió, como tiene que hacer quien lo abre
+/// (RFC 6455 §4.1). El motivo del fallo no contiene los valores de las cabeceras.
+pub(crate) fn check_handshake(request: &HeaderMap, response: &HeaderMap) -> Result<(), String> {
+    const GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    let is_websocket = |value: &str| value.eq_ignore_ascii_case("websocket");
+    let is_upgrade = |item: &str| item.eq_ignore_ascii_case("upgrade");
+    // Demuestra que el origen leyó la petición y que no contesta otra cosa.
+    let has_proof = single(request, SEC_WEBSOCKET_KEY).is_some_and(|key| {
+        let key = format!("{key}{GUID}");
+        let proof = BASE64_STANDARD.encode(digest(&SHA1_FOR_LEGACY_USE_ONLY, key.as_bytes()));
+        single(response, SEC_WEBSOCKET_ACCEPT) == Some(&proof)
+    });
+    let offered =
+        |protocol: &str| items(request, SEC_WEBSOCKET_PROTOCOL).any(|offered| offered == protocol);
+    let problem = if !single(response, UPGRADE).is_some_and(is_websocket) {
+        "no lleva «upgrade: websocket»"
+    } else if !items(response, CONNECTION).any(is_upgrade) {
+        "no lleva «connection: upgrade»"
+    } else if !response.contains_key(SEC_WEBSOCKET_ACCEPT) {
+        "no lleva sec-websocket-accept"
+    } else if !has_proof {
+        "lleva un sec-websocket-accept que no corresponde a la sec-websocket-key enviada"
+    } else if response.contains_key(SEC_WEBSOCKET_EXTENSIONS) {
+        "activa una extensión que no se pidió"
+    } else if response.contains_key(SEC_WEBSOCKET_PROTOCOL)
+        && !single(response, SEC_WEBSOCKET_PROTOCOL).is_some_and(offered)
+    {
+        "elige un subprotocolo que no se ofreció"
+    } else {
+        return Ok(());
+    };
+    Err(format!(
+        "el origen no aceptó bien el WebSocket: su respuesta {problem}"
+    ))
+}
+
+/// Valor de una cabecera que solo puede aparecer una vez.
+fn single(headers: &HeaderMap, name: HeaderName) -> Option<&str> {
+    let mut values = headers.get_all(name).into_iter();
+    let value = values.next()?.to_str().ok()?;
+    values.next().is_none().then(|| value.trim())
 }
 
 fn switches_protocol<B>(response: &Response<B>) -> bool {
@@ -518,4 +601,142 @@ fn error_response(status: StatusCode, message: &str) -> Response<ResponseBody> {
         HeaderValue::from_static("text/plain; charset=utf-8"),
     );
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn headers(lines: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for line in lines.lines() {
+            let (name, value) = line.split_once(':').unwrap();
+            let name: HeaderName = name.parse().unwrap();
+            headers.append(name, value.parse().unwrap());
+        }
+        headers
+    }
+
+    #[test]
+    fn only_one_chunked_is_not_a_transfer_coding() {
+        for (lines, expected) in [
+            ("content-encoding: gzip", false),
+            ("transfer-encoding: chunked", false),
+            ("transfer-encoding: , Chunked", false),
+            ("transfer-encoding: identity", false),
+            (
+                "transfer-encoding: identity\ntransfer-encoding: chunked",
+                false,
+            ),
+            ("transfer-encoding: gzip", true),
+            ("transfer-encoding: gzip, chunked", true),
+            (
+                "transfer-encoding: deflate\ntransfer-encoding: chunked",
+                true,
+            ),
+            // hyper solo quita uno.
+            ("transfer-encoding: chunked, chunked", true),
+        ] {
+            assert_eq!(has_transfer_coding(&headers(lines)), expected, "{lines}");
+        }
+    }
+
+    /// Con la clave y la respuesta del ejemplo de la RFC 6455 (§1.3).
+    #[test]
+    fn handshakes_are_checked_like_a_client_does() {
+        const KEY: &str = "sec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==";
+        const ACCEPT: &str = "sec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=";
+        const UPGRADE: &str = "upgrade: websocket\nconnection: upgrade";
+        let accepted = format!("{UPGRADE}\n{ACCEPT}");
+        let with = |more: &str| format!("{accepted}\n{more}");
+        let offer = format!("{KEY}\nsec-websocket-protocol: a, b\nsec-websocket-protocol: c");
+        let check =
+            |request: &str, response: &str| check_handshake(&headers(request), &headers(response));
+
+        for (request, response) in [
+            (KEY, accepted.clone()),
+            (
+                KEY,
+                format!("Upgrade: WebSocket\nConnection: keep-alive, Upgrade\n{ACCEPT} "),
+            ),
+            (KEY, with("connection: keep-alive")),
+            // Elegir un subprotocolo no es obligatorio.
+            (&offer, accepted.clone()),
+            (&offer, with("sec-websocket-protocol: b")),
+            (&offer, with("sec-websocket-protocol: c")),
+        ] {
+            assert_eq!(check(request, &response), Ok(()), "{response}");
+        }
+
+        for (problem, request, responses) in [
+            (
+                "«upgrade: websocket»",
+                KEY,
+                vec![
+                    String::new(),
+                    format!("connection: upgrade\n{ACCEPT}"),
+                    format!("connection: upgrade\nupgrade: h2c\n{ACCEPT}"),
+                    with("upgrade: websocket"),
+                ],
+            ),
+            (
+                "«connection: upgrade»",
+                KEY,
+                vec![
+                    format!("upgrade: websocket\n{ACCEPT}"),
+                    format!("upgrade: websocket\nconnection: keep-alive\n{ACCEPT}"),
+                ],
+            ),
+            (
+                "no lleva sec-websocket-accept",
+                KEY,
+                vec![UPGRADE.to_owned()],
+            ),
+            (
+                "no corresponde",
+                KEY,
+                vec![
+                    format!("{UPGRADE}\nsec-websocket-accept:"),
+                    // Las mayúsculas cuentan.
+                    accepted.to_lowercase(),
+                    with(ACCEPT),
+                ],
+            ),
+            // Sin una clave no hay respuesta que valga.
+            (
+                "no corresponde",
+                "accept: */*",
+                vec![accepted.clone(), with(ACCEPT)],
+            ),
+            (
+                "no corresponde",
+                &format!("{KEY}\n{KEY}"),
+                vec![accepted.clone()],
+            ),
+            (
+                "una extensión",
+                KEY,
+                vec![with("sec-websocket-extensions: permessage-deflate")],
+            ),
+            (
+                "un subprotocolo",
+                KEY,
+                vec![with("sec-websocket-protocol: a")],
+            ),
+            (
+                "un subprotocolo",
+                &offer,
+                vec![
+                    with("sec-websocket-protocol: A"),
+                    with("sec-websocket-protocol: a, b"),
+                    with("sec-websocket-protocol: a\nsec-websocket-protocol: b"),
+                ],
+            ),
+        ] {
+            for response in responses {
+                let reason = check(request, &response).unwrap_err();
+                assert!(reason.contains(problem), "{response}: {reason}");
+            }
+        }
+    }
 }

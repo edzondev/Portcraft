@@ -14,6 +14,8 @@ pub use proxy_core::{
 /// `None` si el intercambio ya no se conserva.
 pub type DetailFuture = Pin<Box<dyn Future<Output = Option<UiExchangeDetail>> + Send>>;
 /// `None` si el intercambio ya no se conserva.
+pub type ContentFuture = Pin<Box<dyn Future<Output = Option<Exchange>> + Send>>;
+/// `None` si el intercambio ya no se conserva.
 pub type MessagesFuture = Pin<Box<dyn Future<Output = Option<StreamMessages>> + Send>>;
 
 #[derive(Default, Clone, PartialEq, Eq)]
@@ -32,6 +34,9 @@ pub trait TrafficSource {
     fn poll(&mut self) -> Vec<UiExchangeSummary>;
     /// Se ejecuta fuera del hilo de UI.
     fn detail(&self, row: &UiExchangeSummary) -> DetailFuture;
+    /// Todo lo que hay de un intercambio, que pueden ser muchos megabytes, y su fila en ese momento:
+    /// `row` puede ser anterior. Se ejecuta fuera del hilo de UI.
+    fn content(&self, row: &UiExchangeSummary) -> ContentFuture;
     /// Mensajes de un stream a partir de la posición `from`. Se ejecuta fuera del hilo de UI.
     fn stream_messages(&self, row: &UiExchangeSummary, from: u64) -> MessagesFuture;
     /// Vuelve a entregar los intercambios conservados en el próximo poll.
@@ -62,6 +67,8 @@ pub struct UiExchangeSummary {
     /// Falta mientras está en curso.
     pub millis: Option<u64>,
     pub state: ExchangeState,
+    /// Id del intercambio que repite, si es un replay. Puede que ya no se conserve.
+    pub replay_of: Option<u64>,
 }
 
 /// Clave de los controles de puertos locales. La URL conserva la autoridad original.
@@ -111,8 +118,14 @@ impl UiExchangeSummary {
             .map_or(&self.host, |(name, _)| name)
     }
 
+    /// Lo que va detrás del host en la URL. El `*` con el que `OPTIONS` pregunta por el servidor
+    /// entero no es una ruta.
+    pub fn url_path(&self) -> &str {
+        self.path.strip_prefix('*').unwrap_or(&self.path)
+    }
+
     pub fn url(&self) -> String {
-        format!("{}://{}{}", self.scheme, self.host, self.path)
+        format!("{}://{}{}", self.scheme, self.host, self.url_path())
     }
 
     pub fn in_progress(&self) -> bool {
@@ -144,6 +157,25 @@ pub struct UiExchangeDetail {
     pub response: UiMessage,
 }
 
+/// Una petición o una respuesta, tal como la tiene la captura.
+pub struct Content {
+    /// Una por línea.
+    pub headers: String,
+    pub body: Vec<u8>,
+    /// Bytes del cuerpo que pasaron por el proxy, se guardaran o no.
+    pub size: usize,
+    /// A `body` le falta el final, aunque tenga todo lo que pasó: la transferencia se pudo cortar.
+    pub incomplete: bool,
+}
+
+/// Un intercambio con todo lo que tiene la captura de él, leído de una vez.
+pub struct Exchange {
+    pub row: UiExchangeSummary,
+    /// La petición y la respuesta.
+    pub content: [Content; 2],
+}
+
+/// Parte de un cuerpo que se enseña en el detalle.
 pub(crate) const BODY_LIMIT: usize = 16 * 1024;
 
 /// Principio de un cuerpo, listo para mostrar.
@@ -152,8 +184,6 @@ pub struct UiBody {
     /// Bytes del cuerpo entero.
     pub size: usize,
     pub extent: Extent,
-    /// `text` es solo una etiqueta: el contenido no se puede mostrar.
-    pub binary: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -170,9 +200,7 @@ impl UiBody {
     /// tiene entero.
     pub fn new(start: &[u8], size: usize, incomplete: bool) -> Self {
         let cut = start.len() < size;
-        let decoded = decode(start, cut);
-        let binary = decoded.is_none();
-        let text = match decoded {
+        let text = match decode(start, cut) {
             None => format!("Binary content · {size} B"),
             Some(text) if cut => {
                 format!("{text}\n… truncated · {} of {size} bytes", start.len())
@@ -189,20 +217,18 @@ impl UiBody {
             } else {
                 Extent::Full
             },
-            binary,
         }
     }
+}
 
-    /// Si `text` es el cuerpo entero.
-    pub fn is_whole_text(&self) -> bool {
-        self.extent == Extent::Full && !self.binary
-    }
+pub(crate) fn is_binary(bytes: &[u8]) -> bool {
+    let binary = |byte: &u8| byte.is_ascii_control() && !matches!(byte, b'\t' | b'\n' | b'\r');
+    bytes.iter().any(binary)
 }
 
 /// `None` si no es texto. Otras codificaciones, como Latin-1, se muestran con `�`.
 pub(crate) fn decode(bytes: &[u8], cut: bool) -> Option<String> {
-    let binary = |byte: &u8| byte.is_ascii_control() && !matches!(byte, b'\t' | b'\n' | b'\r');
-    if bytes.iter().any(binary) {
+    if is_binary(bytes) {
         return None;
     }
     // El corte puede caer en mitad de un carácter: ese no es un byte inválido del cuerpo.
@@ -368,11 +394,14 @@ impl Traffic {
         self.rows[index] = row;
     }
 
-    /// Descarta las mismas filas que el store: las que quedan a más de `limit` ids de la última.
+    /// Descarta las más antiguas, igual que el store. Hay que contarlas: los ids se saltan los de las
+    /// repeticiones que siguieron en marcha después de limpiar.
     fn evict(&mut self) -> usize {
-        let oldest = self.next_id.saturating_sub(self.limit as u64);
         let mut evicted = 0;
-        while let Some(row) = self.rows.pop_front_if(|row| row.id < oldest) {
+        while self.rows.len() > self.limit
+            && let Some(row) = self.rows.pop_front()
+        {
+            self.selected = self.selected.filter(|&id| id != row.id);
             decrement(&mut self.hosts, &row.host_key());
             decrement(&mut self.domains, row.domain());
             if let Some(app) = &row.app {
@@ -387,7 +416,6 @@ impl Traffic {
                 evicted += 1;
             }
         }
-        self.selected = self.selected.filter(|&id| id >= oldest);
         evicted
     }
 
@@ -395,7 +423,8 @@ impl Traffic {
         self.rows.binary_search_by_key(&id, |row| row.id).ok()
     }
 
-    fn get(&self, id: u64) -> Option<&UiExchangeSummary> {
+    /// La fila de un intercambio, aunque los filtros la oculten.
+    pub fn get(&self, id: u64) -> Option<&UiExchangeSummary> {
         self.rows.get(self.index(id)?)
     }
 
@@ -424,11 +453,20 @@ impl Traffic {
         self.refilter();
     }
 
-    /// Otra respuesta completa a la misma petición, con distinto estado. Solo mira los
-    /// intercambios próximos para no barrer el historial al seleccionar.
+    /// Con qué proponer que se compare la fila seleccionada: el original de un replay, el último
+    /// replay de un original u otra respuesta completa a la misma petición, con distinto estado.
     pub fn comparison(&self) -> Option<&UiExchangeSummary> {
         let i = self.index(self.selected?)?;
         let row = self.rows.get(i)?;
+        let original = row.replay_of.and_then(|id| self.get(id));
+        let replay = || {
+            self.rows
+                .iter()
+                .rfind(|other| other.replay_of == Some(row.id))
+        };
+        if let Some(linked) = original.or_else(replay) {
+            return Some(linked);
+        }
         // De un stream interesan sus mensajes, y no el cuerpo entero.
         let comparable =
             |row: &UiExchangeSummary| row.state == ExchangeState::Completed && row.stream.is_none();
@@ -437,8 +475,7 @@ impl Traffic {
         }
         self.rows
             .range(i + 1..)
-            .take(64)
-            .chain(self.rows.range(..i).rev().take(64))
+            .chain(self.rows.range(..i).rev())
             .find(|other| {
                 comparable(other)
                     && other.status != row.status

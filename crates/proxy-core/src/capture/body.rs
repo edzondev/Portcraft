@@ -1,24 +1,27 @@
 //! Copia de un cuerpo mientras pasa por el proxy.
 
 use std::{
+    error::Error,
     io, mem,
+    ops::Range,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll, ready},
 };
 
+use http_body_util::Either;
 use hyper::{
     HeaderMap,
     body::{Body, Bytes, Frame, Incoming, SizeHint},
 };
 
 use super::{
-    BodyPolicy, Direction, Exchange, Side,
+    BodyPolicy, Cause, Direction, Exchange, Side,
     redact::{self, BodyRedaction, Masker},
     sse::EventParser,
     storage::{BLOCK_SIZE, BodyKey, Storage},
 };
-use crate::error_chain;
+use crate::{error_chain, replay::Chunks};
 
 /// Parte de un cuerpo guardado en SQLite que se queda en memoria.
 const PREVIEW_SIZE: usize = 4 * 1024;
@@ -30,10 +33,15 @@ pub struct CapturedBody {
     /// La transferencia se cortó antes del final.
     interrupted: bool,
     content: Content,
+    /// Falta si son demasiados para anotarlos.
+    hidden: Option<Arc<[Range<u64>]>>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 enum Content {
+    /// Todavía no ha terminado de pasar.
+    #[default]
+    Pending,
     Memory(Bytes),
     Stored {
         preview: Bytes,
@@ -43,12 +51,6 @@ enum Content {
     },
 }
 
-impl Default for Content {
-    fn default() -> Self {
-        Self::Memory(Bytes::new())
-    }
-}
-
 impl CapturedBody {
     /// Bytes que leyó el proxy, se guardaran o no.
     pub fn size(&self) -> u64 {
@@ -56,7 +58,7 @@ impl CapturedBody {
     }
 
     /// Falta el final: la transferencia se cortó, el cuerpo superó el límite de captura, SQLite no
-    /// daba abasto o [`BodyPolicy`] impidió guardarlo.
+    /// daba abasto, hubo que liberar su memoria o [`BodyPolicy`] impidió guardarlo.
     pub fn is_truncated(&self) -> bool {
         self.interrupted || self.captured_len() < self.size
     }
@@ -64,6 +66,7 @@ impl CapturedBody {
     /// Principio del cuerpo, sin esperar al disco. Está entero si no pasa de 64 KB.
     pub fn preview(&self) -> &[u8] {
         match &self.content {
+            Content::Pending => &[],
             Content::Memory(bytes) => bytes,
             Content::Stored { preview, .. } => preview,
         }
@@ -76,6 +79,7 @@ impl CapturedBody {
         let start = offset.min(self.captured_len());
         let end = start.saturating_add(limit as u64).min(self.captured_len());
         match &self.content {
+            Content::Pending => Ok(Vec::new()),
             Content::Memory(bytes) => {
                 let range = to_usize(start)..to_usize(end);
                 Ok(bytes.get(range).unwrap_or_default().to_vec())
@@ -102,23 +106,53 @@ impl CapturedBody {
         }
     }
 
+    /// Todavía no ha terminado de pasar, que no es lo mismo que estar vacío. Se queda así el de una
+    /// respuesta que no llegó.
+    pub fn is_pending(&self) -> bool {
+        matches!(self.content, Content::Pending)
+    }
+
+    /// Tramos de la copia que se taparon, en orden. `None` si son demasiados para saber dónde están
+    /// todos. Los de una respuesta SSE no se anotan.
+    pub(crate) fn hidden(&self) -> Option<&[Range<u64>]> {
+        self.hidden.as_deref()
+    }
+
+    /// Descuenta de `free` lo que ocupa la copia en memoria. Si no cabe, la suelta y no deja sitio
+    /// para ninguna más.
+    pub(super) fn keep_within(&mut self, free: &mut u64) {
+        if let Content::Memory(bytes) = &self.content {
+            match free.checked_sub(bytes.len() as u64) {
+                Some(rest) => *free = rest,
+                None => {
+                    *free = 0;
+                    self.content = Content::Memory(Bytes::new());
+                }
+            }
+        }
+    }
+
     fn captured_len(&self) -> u64 {
         match &self.content {
+            Content::Pending => 0,
             Content::Memory(bytes) => bytes.len() as u64,
             Content::Stored { len, .. } => *len,
         }
     }
 }
 
-fn to_usize(value: u64) -> usize {
+pub(crate) fn to_usize(value: u64) -> usize {
     usize::try_from(value).unwrap_or(usize::MAX)
 }
+
+/// De dónde sale un cuerpo: de la red o de una repetición.
+pub(crate) type Source = Either<Incoming, Chunks>;
 
 /// Reenvía un cuerpo tal cual y guarda una copia al terminar. Los eventos de una respuesta SSE se
 /// guardan además según llegan.
 #[derive(Debug)]
 pub(crate) struct Tap {
-    inner: Incoming,
+    inner: Source,
     recorder: Recorder,
     /// Falta si no es SSE o si llega comprimido.
     events: Option<EventParser>,
@@ -129,13 +163,15 @@ pub(crate) struct Tap {
 impl Tap {
     /// `headers` son las del mensaje: dicen si el cuerpo puede llevar secretos reconocibles.
     pub(crate) fn new(
-        inner: Incoming,
+        inner: Source,
         side: Side,
         headers: &HeaderMap,
         exchange: Arc<Exchange>,
     ) -> Self {
         let store = &exchange.store.0;
         let redaction = match store.bodies {
+            // Nadie va a ver la copia.
+            _ if exchange.cause == Cause::ForgottenReplay => BodyRedaction::Impossible,
             BodyPolicy::Full => BodyRedaction::Unneeded,
             BodyPolicy::Omit => BodyRedaction::Impossible,
             BodyPolicy::RedactSecrets => redact::body(headers),
@@ -160,6 +196,12 @@ impl Tap {
                     side,
                 },
                 storage: store.storage.clone(),
+                // Lo que el usuario complete en una repetición puede volver en la respuesta, y no
+                // debe llegar al disco.
+                max_buffer: match exchange.cause {
+                    Cause::Client => BLOCK_SIZE,
+                    Cause::Replay | Cause::ForgottenReplay => usize::MAX,
+                },
                 size: 0,
                 room,
                 masker,
@@ -198,12 +240,12 @@ impl Tap {
 
 impl Body for Tap {
     type Data = Bytes;
-    type Error = hyper::Error;
+    type Error = Box<dyn Error + Send + Sync>;
 
     fn poll_frame(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
+    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
         let frame = ready!(Pin::new(&mut self.inner).poll_frame(cx));
         match &frame {
             Some(Ok(frame)) => match frame.data_ref() {
@@ -211,7 +253,7 @@ impl Body for Tap {
                 // Son los trailers. hyper no vuelve a leer el cuerpo después de recibirlos.
                 None => self.ended(Ok(())),
             },
-            Some(Err(error)) => self.ended(Err(error_chain(error))),
+            Some(Err(error)) => self.ended(Err(error_chain(&**error))),
             None => self.ended(Ok(())),
         }
         Poll::Ready(frame)
@@ -228,8 +270,9 @@ impl Body for Tap {
 
 impl Drop for Tap {
     fn drop(&mut self) {
-        // Si se conoce la longitud, hyper suelta el cuerpo sin esperar al `None` final.
-        if self.inner.is_end_stream() {
+        // Si se conoce la longitud, hyper suelta el cuerpo sin esperar al `None` final. En HTTP/2, el
+        // aviso de que no hay más puede venir en otro frame, y ni siquiera haber llegado.
+        if self.inner.is_end_stream() || self.inner.size_hint().exact() == Some(0) {
             self.ended(Ok(()));
         }
         self.exchange.set_body(self.side, self.recorder.finish());
@@ -241,6 +284,8 @@ impl Drop for Tap {
 struct Recorder {
     key: BodyKey,
     storage: Storage,
+    /// Bytes a partir de los que un bloque va a SQLite. Sin límite, la copia no sale de la memoria.
+    max_buffer: usize,
     size: u64,
     /// Bytes que aún se pueden guardar. A 0, el resto del cuerpo pasa sin copiarse.
     room: u64,
@@ -264,12 +309,14 @@ impl Recorder {
             data = &masked;
         }
         while !data.is_empty() {
-            if self.buffer.len() >= BLOCK_SIZE && !self.flush() {
+            if self.buffer.len() >= self.max_buffer && !self.flush() {
                 // Se guarda un prefijo del cuerpo, nunca un cuerpo con huecos.
                 self.room = 0;
                 return;
             }
-            let fits = data.len().min(BLOCK_SIZE.saturating_sub(self.buffer.len()));
+            let fits = data
+                .len()
+                .min(self.max_buffer.saturating_sub(self.buffer.len()));
             let (head, rest) = data.split_at(fits);
             self.buffer.extend_from_slice(head);
             self.room = self.room.saturating_sub(head.len() as u64);
@@ -310,10 +357,15 @@ impl Recorder {
                 storage: self.storage.clone(),
             }
         };
+        let hidden = match self.masker.take() {
+            Some(masker) => masker.into_hidden(),
+            None => Some(Vec::new()),
+        };
         CapturedBody {
             size: self.size,
             interrupted: !self.ended,
             content,
+            hidden: hidden.map(Arc::from),
         }
     }
 }

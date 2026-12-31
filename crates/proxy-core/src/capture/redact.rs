@@ -1,6 +1,6 @@
 //! Tapa credenciales en las URL, en los handshakes de WebSocket y en los cuerpos que se guardan.
 
-use std::{borrow::Cow, mem};
+use std::{borrow::Cow, mem, ops::Range};
 
 use hyper::{
     HeaderMap,
@@ -8,6 +8,7 @@ use hyper::{
 };
 
 use super::REDACTED;
+use crate::forward::has_transfer_coding;
 
 /// Nombres que casi siempre llevan una credencial, en minúsculas y sin separadores. Las contraseñas
 /// van aparte porque su nombre varía mucho: `newPassword`, `password_confirmation`…
@@ -46,6 +47,10 @@ const TOKEN_LABELS: [&str; 6] = ["bearer", "authorization", "auth", "token", "jw
 
 /// Un nombre de más bytes no se examina. Sobra incluso para los anteriores codificados como `%XX`.
 const MAX_NAME: usize = 128;
+
+/// Tramos tapados que se anotan de un cuerpo. Nadie completaría más a mano, y cuántos hay lo decide
+/// quien lo envía.
+const MAX_HIDDEN: usize = 256;
 
 /// `access_token`, `accessToken` y `access%5Ftoken` son el mismo nombre. En `user[password]` y
 /// `token[]` cuenta cada parte por separado.
@@ -224,10 +229,7 @@ pub(super) fn body(headers: &HeaderMap) -> BodyRedaction {
         (false, true) if !is_compressed(headers) => State::Form(Form::Name),
         _ => return BodyRedaction::Impossible,
     };
-    BodyRedaction::Mask(Masker {
-        state,
-        name: Vec::new(),
-    })
+    BodyRedaction::Mask(Masker::new(state))
 }
 
 const EVENT_STREAM: &[u8] = b"text/event-stream";
@@ -255,11 +257,13 @@ fn content_types(headers: &HeaderMap) -> impl Iterator<Item = Vec<u8>> {
         })
 }
 
+/// Lo que solo se comprime para la transferencia cuenta igual: la copia se hace antes de deshacerlo.
 pub(super) fn is_compressed(headers: &HeaderMap) -> bool {
-    headers
-        .get_all(CONTENT_ENCODING)
-        .iter()
-        .any(|encoding| !encoding.as_bytes().eq_ignore_ascii_case(b"identity"))
+    has_transfer_coding(headers)
+        || headers
+            .get_all(CONTENT_ENCODING)
+            .iter()
+            .any(|encoding| !encoding.as_bytes().eq_ignore_ascii_case(b"identity"))
 }
 
 /// Tapa con `*` los valores sensibles de un cuerpo que llega a trozos.
@@ -271,6 +275,10 @@ pub(super) struct Masker {
     state: State,
     /// Principio del nombre que se está leyendo.
     name: Vec<u8>,
+    /// Bytes leídos.
+    position: u64,
+    /// Tramos tapados, en orden.
+    hidden: Vec<Range<u64>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -304,12 +312,23 @@ enum Form {
 }
 
 impl Masker {
+    fn new(state: State) -> Self {
+        Self {
+            state,
+            name: Vec::new(),
+            position: 0,
+            hidden: Vec::new(),
+        }
+    }
+
     /// Para JSON, o para texto en el que puede aparecer.
     pub(super) fn json_text() -> Self {
-        Self {
-            state: State::Json(Json::Outside),
-            name: Vec::new(),
-        }
+        Self::new(State::Json(Json::Outside))
+    }
+
+    /// Dónde puso los `*`: el original también puede llevarlos. `None` si son demasiados tramos.
+    pub(super) fn into_hidden(self) -> Option<Vec<Range<u64>>> {
+        (self.hidden.len() <= MAX_HIDDEN).then_some(self.hidden)
     }
 
     /// Salto entre dos líneas `data` de un evento SSE. Una cadena de JSON no puede seguir en la
@@ -335,7 +354,20 @@ impl Masker {
             self.state = state;
             if secret {
                 *byte = b'*';
+                self.note_hidden();
             }
+            self.position = self.position.saturating_add(1);
+        }
+    }
+
+    /// Anota un tramo más de los que caben para saber que hubo demasiados.
+    fn note_hidden(&mut self) {
+        let end = self.position.saturating_add(1);
+        let has_room = self.hidden.len() <= MAX_HIDDEN;
+        match self.hidden.last_mut() {
+            Some(last) if last.end == self.position => last.end = end,
+            _ if has_room => self.hidden.push(self.position..end),
+            _ => {}
         }
     }
 
@@ -405,6 +437,8 @@ impl Masker {
 
 #[cfg(test)]
 mod tests {
+    use hyper::header::TRANSFER_ENCODING;
+
     use super::*;
 
     fn masked(content_type: &str, body: &str) -> String {
@@ -425,7 +459,28 @@ mod tests {
         let mut bytes = body.as_bytes().to_vec();
         bytes.chunks_mut(1).for_each(|byte| masker.mask(byte));
         assert_eq!(whole, bytes);
+        // Los tramos que anota son justo lo que tapó, cada uno entero.
+        let hidden = masker.into_hidden().unwrap();
+        assert!(hidden.windows(2).all(|pair| pair[0].end < pair[1].start));
+        let mut expected = body.as_bytes().to_vec();
+        for range in hidden {
+            expected[range.start as usize..range.end as usize].fill(b'*');
+        }
+        assert_eq!(whole, expected);
         String::from_utf8(whole).unwrap()
+    }
+
+    #[test]
+    fn too_many_hidden_values_are_not_noted() {
+        for (count, noted) in [
+            (MAX_HIDDEN, Some(MAX_HIDDEN)),
+            (MAX_HIDDEN + 1, None),
+            (MAX_HIDDEN * 4, None),
+        ] {
+            let mut masker = Masker::json_text();
+            masker.mask(&mut r#"{"token":"a"}"#.repeat(count).into_bytes());
+            assert_eq!(masker.into_hidden().map(|hidden| hidden.len()), noted);
+        }
     }
 
     #[test]
@@ -646,5 +701,14 @@ mod tests {
         }
         assert_eq!(redaction(&["text/plain", JSON], Some("br")), "descartar");
         assert_eq!(redaction(&["text/plain"], Some("br")), "guardar");
+
+        // Comprimido solo para la transferencia, tampoco se puede leer.
+        for (coding, expected) in [("chunked", false), ("gzip, chunked", true)] {
+            let mut headers = HeaderMap::new();
+            headers.insert(CONTENT_TYPE, JSON.parse().unwrap());
+            headers.insert(TRANSFER_ENCODING, coding.parse().unwrap());
+            let impossible = matches!(super::body(&headers), BodyRedaction::Impossible);
+            assert_eq!(impossible, expected, "{coding}");
+        }
     }
 }

@@ -1,209 +1,294 @@
-use super::*;
-use crate::traffic::UiExchangeSummary;
-use gpui_component::input::{LineDecoration, LineDecorationProvider};
+//! Comparación de dos intercambios que elige el usuario.
 use std::rc::Rc;
 
+use gpui::WeakEntity;
+use gpui_component::diff::{Diff, DiffFile, DiffHunkSeparator, DiffMode, DiffState};
+
+use super::{
+    compare::{Section, compare},
+    inspector::styles,
+    *,
+};
+
 pub(super) struct Comparison {
-    other: UiExchangeSummary,
-    split: [Entity<EditorState>; 2],
-    unified: Entity<EditorState>,
-    pub added: usize,
-    pub removed: usize,
+    studio: WeakEntity<Studio>,
+    sides: [Option<UiExchangeSummary>; 2],
+    /// Lado que cambia al elegir una fila de la tabla.
+    active: usize,
+    mode: DiffMode,
+    outcome: Outcome,
+    /// Al sustituirla se cancela la comparación anterior.
+    comparing: Task<()>,
 }
 
-const ADD: u32 = 0x162d21;
-const REMOVE: u32 = 0x381e1d;
-
-#[derive(Default)]
-struct Marks(Vec<Option<u32>>);
-
-impl LineDecorationProvider for Marks {
-    fn line_decorations(&self, rows: std::ops::Range<usize>, _: &gpui::App) -> Vec<LineDecoration> {
-        rows.filter_map(|i| {
-            let color = self.0.get(i).copied().flatten()?;
-            Some(LineDecoration::new(i).with_background(rgb(color).into()))
-        })
-        .collect()
-    }
-}
-
-#[derive(Default)]
-struct Code {
-    text: String,
-    marks: Marks,
-}
-
-impl Code {
-    fn push(&mut self, line: &str, mark: Option<u32>) {
-        if !self.marks.0.is_empty() {
-            self.text.push('\n');
-        }
-        self.text.push_str(line);
-        self.marks.0.push(mark);
-    }
-
-    fn editor(self, window: &mut Window, cx: &mut Context<Inspector>) -> Entity<EditorState> {
-        let state = editor(self.text, true, window, cx);
-        state.update(cx, |s, cx| {
-            s.create_line_decorations_collection(Rc::new(self.marks), cx);
-        });
-        state
-    }
-}
-
-// Alineación por líneas de JSON ya formateado. Acotada a respuestas cortas.
-fn compare(before: &str, after: &str) -> Option<([Code; 3], usize, usize)> {
-    let lines = |s: &str| s.lines().take(129).count();
-    if lines(before).max(lines(after)) > 128 || before == after {
-        return None;
-    }
-    let left = before.lines().collect::<Vec<_>>();
-    let right = after.lines().collect::<Vec<_>>();
-    let mut common = vec![vec![0u8; right.len() + 1]; left.len() + 1];
-    for i in (0..left.len()).rev() {
-        for j in (0..right.len()).rev() {
-            common[i][j] = if left[i] == right[j] {
-                1 + common[i + 1][j + 1]
-            } else {
-                common[i + 1][j].max(common[i][j + 1])
-            };
-        }
-    }
-    let [mut a, mut b, mut unified] = [Code::default(), Code::default(), Code::default()];
-    let (mut i, mut j, mut added, mut removed) = (0, 0, 0, 0);
-    while i < left.len() || j < right.len() {
-        if i < left.len() && j < right.len() && left[i] == right[j] {
-            for pane in [&mut a, &mut b, &mut unified] {
-                pane.push(left[i], None);
-            }
-            i += 1;
-            j += 1;
-            continue;
-        }
-        let (start_i, start_j) = (i, j);
-        while (i < left.len() || j < right.len()) && left.get(i) != right.get(j) {
-            if j == right.len() || (i < left.len() && common[i + 1][j] >= common[i][j + 1]) {
-                unified.push(left[i], Some(REMOVE));
-                i += 1;
-                removed += 1;
-            } else {
-                unified.push(right[j], Some(ADD));
-                j += 1;
-                added += 1;
-            }
-        }
-        let old = &left[start_i..i];
-        let new = &right[start_j..j];
-        for k in 0..old.len().max(new.len()) {
-            a.push(
-                old.get(k).copied().unwrap_or_default(),
-                old.get(k).map(|_| REMOVE),
-            );
-            b.push(
-                new.get(k).copied().unwrap_or_default(),
-                new.get(k).map(|_| ADD),
-            );
-        }
-    }
-    Some(([a, b, unified], added, removed))
+enum Outcome {
+    /// Falta elegir uno de los dos.
+    Choosing,
+    Comparing,
+    /// La captura ya no tiene alguno de los dos.
+    Gone,
+    Ready {
+        state: Entity<DiffState>,
+        sections: Rc<Vec<Section>>,
+    },
 }
 
 impl Comparison {
     pub fn new(
-        first: &str,
-        other: UiExchangeSummary,
-        second: String,
-        window: &mut Window,
-        cx: &mut Context<Inspector>,
-    ) -> Option<Self> {
-        let ([a, b, unified], added, removed) = compare(first, &second)?;
-        let split = [a.editor(window, cx), b.editor(window, cx)];
-        for side in 0..2 {
-            let peer = split[1 - side].downgrade();
-            let mut previous = px(0.);
-            cx.observe(&split[side], move |_, source, cx| {
-                let y = source.read(cx).scroll_offset().y;
-                if y == previous {
-                    return;
-                }
-                previous = y;
-                let _ = peer.update(cx, |target, cx| {
-                    let mut p = target.scroll_offset();
-                    if p.y != y {
-                        p.y = y;
-                        target.set_scroll_offset(p, cx);
-                    }
-                });
-            })
-            .detach();
-        }
-        Some(Self {
-            other,
-            split,
-            unified: unified.editor(window, cx),
-            added,
-            removed,
-        })
+        studio: WeakEntity<Studio>,
+        sides: [Option<UiExchangeSummary>; 2],
+        active: usize,
+        source: &dyn TrafficSource,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut view = Self {
+            studio,
+            sides,
+            active,
+            mode: DiffMode::Split,
+            outcome: Outcome::Choosing,
+            comparing: Task::ready(()),
+        };
+        view.compare(source, cx);
+        view
     }
 
-    pub fn view(&self, row: &UiExchangeSummary, unified: bool) -> Div {
-        let section = |label: String, summary: &UiExchangeSummary, state: &Entity<EditorState>| {
-            column()
-                .flex_1()
-                .h_full()
-                .child(
-                    line()
-                        .gap(px(9.))
-                        .px(px(14.))
-                        .h(px(34.))
-                        .border_b_1()
-                        .border_color(rgb(BORDER))
-                        .child(label)
-                        .child(
-                            div()
-                                .font_family(MONO)
-                                .text_size(px(12.))
-                                .text_color(rgb(status_color(summary)))
-                                .child(summary.status_label()),
-                        )
-                        .child(div().text_color(rgb(DIM)).child(summary.time_label())),
-                )
-                .child(code(state, "Comparison"))
-        };
-        if unified {
-            return section(
-                format!("Original → #{}", self.other.id),
-                &self.other,
-                &self.unified,
-            );
+    /// Los dos lados y sus diferencias, cuando ya se han comparado.
+    #[cfg(test)]
+    pub fn compared(&self) -> Option<(&[Option<UiExchangeSummary>; 2], &[Section])> {
+        match &self.outcome {
+            Outcome::Ready { sections, .. } => Some((&self.sides, sections)),
+            _ => None,
         }
-        div()
-            .flex()
-            .size_full()
-            .child(
-                section("Original".into(), row, &self.split[0])
-                    .border_r_1()
-                    .border_color(rgb(BORDER)),
-            )
-            .child(section(
-                format!("Request #{}", self.other.id),
-                &self.other,
-                &self.split[1],
-            ))
+    }
+
+    pub fn contains(&self, id: u64) -> bool {
+        self.sides.iter().flatten().any(|row| row.id == id)
+    }
+
+    /// Pone una fila en el lado activo.
+    pub fn choose(
+        &mut self,
+        row: UiExchangeSummary,
+        source: &dyn TrafficSource,
+        cx: &mut Context<Self>,
+    ) {
+        self.sides[self.active] = Some(row);
+        self.compare(source, cx);
+    }
+
+    /// Vuelve a comparar si alguno de los dos ha terminado o ha empezado a responder. `rows` son las
+    /// filas que acaban de llegar: en pausa, la tabla puede no tenerlas.
+    pub fn refresh(
+        &mut self,
+        rows: &[UiExchangeSummary],
+        source: &dyn TrafficSource,
+        cx: &mut Context<Self>,
+    ) {
+        let mut changed = false;
+        for side in self.sides.iter_mut().flatten() {
+            // Uno terminado ya no cambia: lo que llegue de él es anterior.
+            if side.in_progress()
+                && let Some(row) = rows.iter().rfind(|row| row.id == side.id)
+                && (row.status, &row.state) != (side.status, &side.state)
+            {
+                *side = row.clone();
+                changed = true;
+            }
+        }
+        if changed {
+            self.compare(source, cx);
+        }
+    }
+
+    fn compare(&mut self, source: &dyn TrafficSource, cx: &mut Context<Self>) {
+        cx.notify();
+        let [Some(left), Some(right)] = &self.sides else {
+            self.outcome = Outcome::Choosing;
+            return;
+        };
+        let [left, right] = [left, right].map(|row| source.content(row));
+        let compared = cx.background_spawn(async move {
+            let (left, right) = (left.await?, right.await?);
+            let sections = compare([&left, &right]);
+            Some(([left.row, right.row], sections))
+        });
+        self.outcome = Outcome::Comparing;
+        self.comparing = cx.spawn(async move |view, cx| {
+            let compared = compared.await;
+            // Solo falla si se cerró la comparación.
+            let _ = view.update(cx, |view, cx| view.show(compared, cx));
+        });
+    }
+
+    fn show(
+        &mut self,
+        compared: Option<([UiExchangeSummary; 2], Vec<Section>)>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.notify();
+        let Some((rows, sections)) = compared else {
+            self.outcome = Outcome::Gone;
+            return;
+        };
+        // Las que se compararon: las que se eligieron pueden ser anteriores.
+        self.sides = rows.map(Some);
+        let files: Vec<_> = sections
+            .iter()
+            .map(|section| section.file.clone())
+            .collect();
+        let mode = self.mode;
+        self.outcome = Outcome::Ready {
+            state: cx.new(|cx| {
+                DiffState::new(files, cx)
+                    .with_mode(mode)
+                    .with_syntax_highlighter(|language, text| styles(text, language == "json"))
+            }),
+            sections: Rc::new(sections),
+        };
+    }
+
+    fn side(&self, index: usize, cx: &Context<Self>) -> impl IntoElement {
+        let active = self.active == index;
+        let (sign, color) = [("−", CORAL), ("+", GREEN)][index];
+        let mono = |text: String| div().font_family(MONO).text_size(px(12.)).child(text);
+        line()
+            .id(("side", index))
+            .flex_1()
+            .min_w_0()
+            .h(px(28.))
+            .px(px(10.))
+            .gap(px(8.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(rgb(if active { BLUE } else { BORDER }))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(RAISED)))
+            .tooltip(|window, cx| {
+                Tooltip::new("Then choose its request in the table").build(window, cx)
+            })
+            .child(mono(sign.to_owned()).text_color(rgb(color)))
+            .map(|side| match &self.sides[index] {
+                None => side
+                    .text_color(rgb(MUTED))
+                    .child("Choose a request in the table"),
+                Some(row) => side
+                    .child(mono(format!("#{}", row.id)).text_color(rgb(DIM)))
+                    .child(mono(row.method.clone()))
+                    .child(
+                        mono(format!("{}{}", row.host, row.url_path()))
+                            .min_w_0()
+                            .truncate()
+                            .text_color(rgb(MUTED)),
+                    )
+                    .child(mono(row.status_label()).text_color(rgb(status_color(row)))),
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.active = index;
+                cx.notify();
+            }))
+    }
+
+    fn mode(&self, name: &'static str, mode: DiffMode, cx: &Context<Self>) -> impl IntoElement {
+        line()
+            .id(name)
+            .cursor_pointer()
+            .rounded(px(4.))
+            .h(px(22.))
+            .px(px(8.))
+            .text_size(px(12.5))
+            .text_color(rgb(MUTED))
+            .when(self.mode == mode, |s| {
+                s.bg(rgb(0x2b2d32)).text_color(rgb(TEXT))
+            })
+            .child(name)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.mode = mode;
+                if let Outcome::Ready { state, .. } = &this.outcome {
+                    state.update(cx, |state, cx| state.set_mode(mode, cx));
+                }
+                cx.notify();
+            }))
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn aligns_insertions_and_replacements_and_limits_work() {
-        let ([l, r, u], add, del) = compare("a\nb\nc", "a\nx\ny\nc").unwrap();
-        assert_eq!((add, del), (2, 1));
-        assert_eq!(l.text, "a\nb\n\nc");
-        assert_eq!(r.text, "a\nx\ny\nc");
-        assert_eq!(u.text, "a\nb\nx\ny\nc");
-        assert!(compare("", &"x\n".repeat(129)).is_none());
-        assert!(compare("unchanged", "unchanged").is_none());
+/// La sección que el visor enseña como `file`.
+fn find<'a>(sections: &'a [Section], file: &DiffFile) -> Option<&'a Section> {
+    sections
+        .iter()
+        .find(|section| section.file.path() == file.path())
+}
+
+impl Render for Comparison {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let bar = line()
+            .bg(rgb(BASE))
+            .h(px(41.))
+            .px(px(14.))
+            .gap(px(10.))
+            .border_b_1()
+            .border_color(rgb(BORDER))
+            .child(glyph("compare"))
+            .child(self.side(0, cx))
+            .child(self.side(1, cx))
+            .child(
+                line()
+                    .bg(rgb(0x202125))
+                    .rounded(px(6.))
+                    .p(px(2.))
+                    .child(self.mode("Split", DiffMode::Split, cx))
+                    .child(self.mode("Unified", DiffMode::Unified, cx)),
+            )
+            .child(
+                tool("close-diff", "close", "Close").on_click(cx.listener(|this, _, _, cx| {
+                    // Solo falla si la ventana se cerró.
+                    let _ = this
+                        .studio
+                        .update(cx, |studio, cx| studio.set_tool(None, cx));
+                })),
+            );
+        let content = match &self.outcome {
+            Outcome::Choosing => "Choose the other request in the table".into_any_element(),
+            Outcome::Comparing => "Comparing…".into_any_element(),
+            Outcome::Gone => "One of these requests is no longer in the capture".into_any_element(),
+            Outcome::Ready { state, sections } => {
+                let (notices, infos) = (sections.clone(), sections.clone());
+                Diff::new(state)
+                    .size_full()
+                    .bg(rgb(PANEL))
+                    .font_family(MONO)
+                    .font_weight(gpui::FontWeight(350.))
+                    .text_size(px(13.))
+                    .hunk_separator(DiffHunkSeparator::LineInfo)
+                    .notice(move |file, _, _| {
+                        let notice = find(&notices, file)?.notice.clone()?;
+                        let text = div().px(px(14.)).py(px(8.)).font_family(SANS);
+                        Some(text.text_color(rgb(MUTED)).child(notice))
+                    })
+                    .render_header_suffix(move |file, _, _| {
+                        let info = find(&infos, file).map(|section| section.info.clone());
+                        div()
+                            .mr(px(8.))
+                            .text_size(px(12.))
+                            .text_color(rgb(DIM))
+                            .children(info)
+                    })
+                    .into_any_element()
+            }
+        };
+        column()
+            .size_full()
+            .text_color(rgb(TEXT))
+            .border_t_1()
+            .border_color(rgb(BORDER))
+            .child(bar)
+            .child(
+                column()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .text_color(rgb(MUTED))
+                    .child(content),
+            )
     }
 }

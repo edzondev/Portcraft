@@ -5,6 +5,7 @@ mod capture;
 mod fixture;
 mod https;
 mod proxy;
+mod replay;
 mod shell;
 mod studio;
 #[cfg(test)]

@@ -29,6 +29,10 @@ pub(super) fn glyph(icon: &'static str) -> Div {
         "lock" => icon!("M6 11h12v9H6zM8 11V8a4 4 0 0 1 8 0v3"),
         "down" => icon!("M12 3v15M6 12l6 6 6-6M5 21h14"),
         "compare" => icon!("M3 8h17l-4-4M21 16H4l4 4"),
+        "replay" => icon!("M21 12a9 9 0 1 1-9-9c2.5 0 4.9 1 6.7 2.7L21 8M21 3v5h-5"),
+        "stop" => icon!("M6 6h12v12H6z"),
+        "edit" => icon!("M4 20h4L20 8l-4-4L4 16zM13 7l4 4"),
+        "close" => icon!("M6 6l12 12M18 6L6 18"),
         _ => {
             return div()
                 .font_family("Segoe MDL2 Assets")

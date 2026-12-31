@@ -19,6 +19,7 @@ use super::*;
 use crate::{
     https::Setup,
     proxy::{self, Listening, ProxyThread},
+    replay::Replays,
     traffic::{ExchangeState, Extent, MessageKind, StreamMessage, Traffic},
 };
 
@@ -30,6 +31,7 @@ struct App {
     address: SocketAddr,
     source: Capture,
     traffic: Traffic,
+    replays: Replays,
     thread: ProxyThread,
 }
 
@@ -41,12 +43,16 @@ impl App {
             Setup::default(),
         );
         let Listening {
-            address, captures, ..
+            address,
+            captures,
+            replays,
+            ..
         } = startup.await.unwrap().unwrap();
         Self {
             address,
             traffic: Traffic::new(captures.max_entries()),
             source: Capture::new(captures),
+            replays,
             thread,
         }
     }
@@ -263,6 +269,91 @@ async fn failures_keep_the_reason_and_mark_the_body_as_incomplete() {
     assert_eq!(row.status, Some(502));
 }
 
+/// Sin esto, el Diff daría por iguales dos cuerpos porque lo es lo que llegó de ellos.
+#[tokio::test]
+async fn a_body_without_its_end_is_incomplete_even_if_no_byte_is_missing() {
+    const EVENTS: &[u8] = b"data: hola\n\n";
+    let mut app = App::start("cut", 10).await;
+    let content = async |app: &App| {
+        let row = app.traffic.row(app.traffic.len() - 1).unwrap();
+        let read = app.source.content(row).await.unwrap();
+        assert_eq!(&read.row, row);
+        (read.row.state, read.content)
+    };
+
+    // La respuesta se corta después de unos bytes, antes del primero o en mitad de unos eventos.
+    let events = [
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 99\r\n\r\n",
+        EVENTS,
+    ];
+    for (head, received) in [
+        (
+            &b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhola"[..],
+            &b"hola"[..],
+        ),
+        (b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n", b""),
+        (&events.concat(), EVENTS),
+    ] {
+        let (cut, _task) = origin(head.to_vec()).await;
+        let mut client = send(app.address, cut, "/cortada").await;
+        let _ = client.read_to_end(&mut Vec::new()).await;
+        app.poll_until(finished).await;
+        let (state, [request, response]) = content(&app).await;
+        assert!(matches!(state, ExchangeState::Failed(_)), "{state:?}");
+        assert_eq!(
+            (&request.body[..], request.incomplete),
+            (&b"hola"[..], false)
+        );
+        assert_eq!(
+            (&response.body[..], response.size),
+            (received, received.len())
+        );
+        assert!(response.incomplete, "{received:?}");
+    }
+
+    // El cliente aún está enviando la petición: que no haya nada no quiere decir que esté vacía.
+    let listener = TcpListener::bind(LOOPBACK).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let mut client = TcpStream::connect(app.address).await.unwrap();
+    let head = format!(
+        "POST http://{address}/ HTTP/1.1\r\nHost: {address}\r\nContent-Length: 8\r\n\r\nhola"
+    );
+    client.write_all(head.as_bytes()).await.unwrap();
+    let (mut stream, _) = listener.accept().await.unwrap();
+    read_request(&mut stream).await;
+    app.poll_until(|traffic| traffic.len() == 4).await;
+    let (state, [request, _]) = content(&app).await;
+    assert_eq!((state, request.size), (ExchangeState::InProgress, 0));
+    assert!(request.incomplete);
+    client.write_all(b"hola").await.unwrap();
+    read_until(&mut stream, b"hola").await;
+    stream.write_all(&response("200 OK", b"ok")).await.unwrap();
+    app.poll_until(finished).await;
+    let (_, [request, response]) = content(&app).await;
+    assert_eq!(
+        (&request.body[..], request.incomplete),
+        (&b"holahola"[..], false)
+    );
+    assert_eq!(
+        (&response.body[..], response.incomplete),
+        (&b"ok"[..], false)
+    );
+
+    // Unos eventos no tienen otro final que dejar de escucharlos: no les falta nada.
+    let client = send(app.address, address, "/eventos").await;
+    let (mut stream, _) = listener.accept().await.unwrap();
+    read_request(&mut stream).await;
+    let head = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n";
+    stream.write_all(&[head, EVENTS].concat()).await.unwrap();
+    app.poll_until(|traffic| traffic.row(4).is_some_and(|row| row.bytes == EVENTS.len()))
+        .await;
+    drop(client);
+    app.poll_until(finished).await;
+    let (state, [_, response]) = content(&app).await;
+    assert_eq!(state, ExchangeState::Completed);
+    assert_eq!((&response.body[..], response.incomplete), (EVENTS, false));
+}
+
 #[tokio::test]
 async fn only_the_start_of_a_large_body_is_read() {
     let mut app = App::start("large", 10).await;
@@ -295,6 +386,67 @@ async fn evicted_exchanges_disappear_from_the_list_and_have_no_detail() {
         .await;
     assert_eq!(app.paths(), ["/1", "/2"]);
     assert!(app.traffic.selected().is_none());
+}
+
+/// Un replay sigue en marcha aunque se vacíe la captura. Lo que haga después no está en ella, pero
+/// gasta ids.
+#[tokio::test]
+async fn a_forgotten_replay_does_not_push_out_any_row() {
+    let mut app = App::start("forgotten", 2).await;
+    let listener = TcpListener::bind(LOOPBACK).await.unwrap();
+    let (origin, _task) = origin(response("200 OK", b"ok")).await;
+    let receive = async || {
+        let (mut stream, _) = timeout(LIMIT, listener.accept()).await.unwrap().unwrap();
+        read_request(&mut stream).await;
+        stream
+    };
+    get(app.address, origin, "/repetida").await;
+    app.poll_until(finished).await;
+    let mut draft = app.replays.draft(0).await.unwrap();
+    draft.url = format!("http://{}/", listener.local_addr().unwrap());
+    draft.any_host = true;
+    let sending = app.replays.send(draft);
+    let mut replayed = receive().await;
+    app.source.clear();
+    app.traffic.clear();
+
+    get(app.address, origin, "/a").await;
+    app.poll_until(finished).await;
+    let first = app.traffic.row(0).unwrap().id;
+    app.traffic.select(first);
+    let redirect = response("307 Temporary Redirect\r\nLocation: /otra", b"");
+    replayed.write_all(&redirect).await.unwrap();
+    let mut followed = receive().await;
+    get(app.address, origin, "/b").await;
+    app.poll_until(|traffic| {
+        finished(traffic) && traffic.visible_rows().any(|row| row.path == "/b")
+    })
+    .await;
+    assert_eq!(app.traffic.visible, [first, first + 2]);
+    assert_eq!(app.paths(), ["/a", "/b"]);
+    assert_eq!(app.traffic.selected().unwrap().id, first);
+
+    // Tampoco cambia nada al volver a leer la captura.
+    app.traffic.toggle_pause(&mut app.source);
+    get(app.address, origin, "/c").await;
+    app.traffic.toggle_pause(&mut app.source);
+    app.poll_until(finished).await;
+    assert_eq!(app.paths(), ["/b", "/c"]);
+    let kept = app.source.store.list_summaries();
+    assert!(
+        app.traffic
+            .visible
+            .iter()
+            .copied()
+            .eq(kept.iter().map(|kept| kept.id.0))
+    );
+
+    followed
+        .write_all(&response("200 OK", b"ok"))
+        .await
+        .unwrap();
+    let replayed = timeout(LIMIT, sending.result).await.unwrap();
+    assert!(replayed.unwrap().unwrap().redirect.is_none());
 }
 
 #[tokio::test]
@@ -365,7 +517,7 @@ async fn stopping_does_not_wait_for_open_connections() {
         .await
         .expect("la conexión sigue abierta");
 
-    drop(app.source);
+    drop((app.source, app.replays));
     let directory = directory("stop");
     let deleted = async {
         while !databases(&directory).is_empty() {
@@ -416,6 +568,31 @@ async fn resuming_reads_captures_even_if_the_events_were_already_drained() {
     assert_eq!(app.paths(), ["/nueva"]);
 }
 
+/// En pausa se lee que ha empezado, pero la fila se deja para cuando se reanude.
+#[tokio::test]
+async fn what_was_cleared_while_paused_does_not_come_back_when_it_ends() {
+    let mut app = App::start("clear-paused", 10).await;
+    let (origin, _task) = origin(response("200 OK", b"ok")).await;
+    let listener = TcpListener::bind(LOOPBACK).await.unwrap();
+    app.traffic.toggle_pause(&mut app.source);
+    let mut client = send(app.address, listener.local_addr().unwrap(), "/en-curso").await;
+    let (mut stream, _) = listener.accept().await.unwrap();
+    read_request(&mut stream).await;
+    app.poll();
+    app.source.clear();
+    app.traffic.clear();
+    app.traffic.toggle_pause(&mut app.source);
+
+    stream.write_all(&response("200 OK", b"ok")).await.unwrap();
+    client.read_to_end(&mut Vec::new()).await.unwrap();
+    get(app.address, origin, "/nueva").await;
+    app.poll_until(|traffic| {
+        finished(traffic) && traffic.visible_rows().last().unwrap().path == "/nueva"
+    })
+    .await;
+    assert_eq!(app.paths(), ["/nueva"]);
+}
+
 #[tokio::test]
 async fn websocket_messages_are_shown_while_it_is_open() {
     let mut app = App::start("websocket", 10).await;
@@ -426,6 +603,9 @@ async fn websocket_messages_are_shown_while_it_is_open() {
     assert_eq!((row.protocol(), row.status), ("WS", Some(101)));
     assert_eq!(row.url(), url);
     app.traffic.select(row.id);
+    // Ni la petición ni la respuesta llevan cuerpo, así que no les falta nada.
+    let sides = app.source.content(&row).await.unwrap().content;
+    assert!(sides.iter().all(|side| !side.incomplete));
 
     client.write_all(b"\x81\x84\0\0\0\0hola").await.unwrap();
     let sent = app.messages(0, 1).await;
@@ -537,6 +717,80 @@ async fn stopping_does_not_wait_for_open_websockets() {
     assert_eq!((frame[0], &frame[2..]), (0x88, &b"\x03\xe9"[..]));
 }
 
+#[tokio::test]
+async fn a_replay_is_a_new_row_that_can_be_compared_with_the_original() {
+    let mut app = App::start("replay", 10).await;
+    // No cabe en la vista previa del detalle.
+    let body = "línea\n".repeat(30_000);
+    let (origin, _task) = origin(response("200 OK", body.as_bytes())).await;
+    get(app.address, origin, "/pedidos?n=1").await;
+    app.poll_until(finished).await;
+    let original = app.traffic.row(0).unwrap().clone();
+
+    let draft = app.replays.draft(original.id).await.unwrap();
+    assert_eq!(draft.url, original.url());
+    let sending = app.replays.send(draft);
+    let replayed = timeout(LIMIT, sending.result).await.unwrap();
+    let replayed = replayed.unwrap().unwrap();
+    assert!(replayed.redirect.is_none());
+    // Con la captura en pausa la fila no llega a la tabla, pero se puede enseñar igual.
+    let row = app.replays.row(replayed.exchange).unwrap();
+    assert_eq!((row.replay_of, row.status), (Some(original.id), Some(200)));
+    assert_eq!(row.url(), original.url());
+
+    app.poll_until(|traffic| traffic.len() == 2 && finished(traffic))
+        .await;
+    assert_eq!(app.traffic.row(1), Some(&row));
+    app.traffic.select(row.id);
+    assert_eq!(app.traffic.comparison(), Some(&original));
+    for row in [&original, &row] {
+        let [request, response] = app.source.content(row).await.unwrap().content;
+        assert_eq!((request.body.as_slice(), request.size), (&b"hola"[..], 4));
+        assert!(response.headers.contains("x-test: si"));
+        assert_eq!(response.size, body.len());
+        assert_eq!(response.body, body.as_bytes());
+    }
+
+    app.source.clear();
+    assert!(app.replays.draft(original.id).await.is_none());
+    assert!(app.replays.row(replayed.exchange).is_none());
+    assert!(app.source.content(&row).await.is_none());
+}
+
+#[tokio::test]
+async fn a_replay_can_be_stopped_and_does_not_hold_the_proxy_open() {
+    let mut app = App::start("replay-stop", 10).await;
+    let (origin, _task) = origin(response("200 OK", b"ok")).await;
+    get(app.address, origin, "/").await;
+    app.poll_until(finished).await;
+    let silent = TcpListener::bind(LOOPBACK).await.unwrap();
+    let mut draft = app.replays.draft(0).await.unwrap();
+    draft.url = format!("http://{}/", silent.local_addr().unwrap());
+    draft.any_host = true;
+
+    let sending = app.replays.send(draft.clone());
+    let (_first, _) = timeout(LIMIT, silent.accept()).await.unwrap().unwrap();
+    drop(sending.stop);
+    let replayed = timeout(LIMIT, sending.result)
+        .await
+        .expect("sigue en marcha");
+    let row = app
+        .replays
+        .row(replayed.unwrap().unwrap().exchange)
+        .unwrap();
+    assert!(matches!(row.state, ExchangeState::Failed(_)), "{row:?}");
+
+    let sending = app.replays.send(draft);
+    let (_second, _) = timeout(LIMIT, silent.accept()).await.unwrap().unwrap();
+    let start = std::time::Instant::now();
+    app.thread.stop().await.unwrap();
+    assert!(start.elapsed() < gpui::SHUTDOWN_TIMEOUT);
+    // Al cerrarse el runtime puede caer antes la conexión o la tarea entera: las dos cosas valen.
+    let _ = timeout(LIMIT, sending.result)
+        .await
+        .expect("sigue en marcha");
+}
+
 fn summary(scheme: proxy_core::Scheme) -> ExchangeSummary {
     ExchangeSummary {
         id: ExchangeId(17),
@@ -552,6 +806,7 @@ fn summary(scheme: proxy_core::Scheme) -> ExchangeSummary {
         request_size: 0,
         response_size: 0,
         state: ExchangeState::InProgress,
+        replay_of: None,
     }
 }
 

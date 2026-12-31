@@ -10,8 +10,8 @@ use proxy_core::{
 use tokio::sync::broadcast::{Receiver, error::TryRecvError};
 
 use crate::traffic::{
-    BODY_LIMIT, DetailFuture, MessagesFuture, StreamKind, TrafficSource, UiBody, UiExchangeDetail,
-    UiExchangeSummary, UiMessage,
+    BODY_LIMIT, Content, ContentFuture, DetailFuture, Exchange, ExchangeState, MessagesFuture,
+    StreamKind, TrafficSource, UiBody, UiExchangeDetail, UiExchangeSummary, UiMessage,
 };
 
 /// Eventos que se procesan de una vez, para que una ráfaga no detenga el hilo de UI.
@@ -22,8 +22,8 @@ pub struct Capture {
     events: Receiver<CaptureEvent>,
     /// Lo que ya estaba en el store al suscribirse y aún no se ha entregado.
     snapshot: Vec<UiExchangeSummary>,
-    /// Los intercambios desde este id todavía no han llegado a la interfaz.
-    next_id: u64,
+    /// Los anteriores se descartaron al limpiar.
+    first_id: ExchangeId,
     /// Lo último que se entregó de los que siguen en curso, por id. El store no avisa de que ha
     /// empezado una respuesta ni de cada mensaje de un stream.
     open: BTreeMap<u64, UiExchangeSummary>,
@@ -35,7 +35,7 @@ impl Capture {
             events: store.subscribe(),
             store,
             snapshot: Vec::new(),
-            next_id: 0,
+            first_id: ExchangeId(0),
             open: BTreeMap::new(),
         };
         capture.resync();
@@ -72,22 +72,19 @@ impl TrafficSource for Capture {
         self.events = self.store.subscribe();
         self.open.clear();
         self.snapshot = self.store.list_summaries().into_iter().map(row).collect();
-        if let Some(last) = self.snapshot.last() {
-            self.next_id = self.next_id.max(last.id.saturating_add(1));
-        }
     }
 
     fn poll(&mut self) -> Vec<UiExchangeSummary> {
         let mut rows = mem::take(&mut self.snapshot);
         for _ in 0..BATCH {
             match self.events.try_recv() {
-                Ok(CaptureEvent::Started(summary)) => {
-                    self.next_id = self.next_id.max(summary.id.0.saturating_add(1));
-                    rows.push(row(summary));
-                }
-                Ok(CaptureEvent::Completed(summary) | CaptureEvent::Failed(summary)) => {
-                    // Si no se entregó su `Started`, es de antes de limpiar y no debe reaparecer.
-                    if summary.id.0 < self.next_id {
+                Ok(
+                    CaptureEvent::Started(summary)
+                    | CaptureEvent::Completed(summary)
+                    | CaptureEvent::Failed(summary),
+                ) => {
+                    // Los que estaban en curso al limpiar todavía avisan de que han terminado.
+                    if summary.id >= self.first_id {
                         rows.push(row(summary));
                     }
                 }
@@ -114,6 +111,30 @@ impl TrafficSource for Capture {
         })
     }
 
+    fn content(&self, row: &UiExchangeSummary) -> ContentFuture {
+        let store = self.store.clone();
+        let id = ExchangeId(row.id);
+        Box::pin(async move {
+            let detail = store.get_detail(id)?;
+            let mut request = content(&detail.request_headers, &detail.request_body).await;
+            // Todavía se está enviando. Que no haya una respuesta ya lo dice el estado.
+            request.incomplete |= detail.request_body.is_pending();
+            let mut response = content(&detail.response_headers, &detail.response_body).await;
+            let summary = detail.summary;
+            // Unos eventos no tienen otro final que dejar de escucharlos. Si no falló nada, lo que se
+            // recibió es todo lo que hay.
+            if summary.stream == Some(StreamKind::ServerSentEvents)
+                && summary.state == ExchangeState::Completed
+            {
+                response.incomplete = response.body.len() < response.size;
+            }
+            Some(Exchange {
+                row: self::row(summary),
+                content: [request, response],
+            })
+        })
+    }
+
     fn stream_messages(&self, row: &UiExchangeSummary, from: u64) -> MessagesFuture {
         let store = self.store.clone();
         let id = ExchangeId(row.id);
@@ -122,13 +143,13 @@ impl TrafficSource for Capture {
     }
 
     fn clear(&mut self) {
-        self.store.clear();
+        self.first_id = self.store.clear();
         // Descarta también los eventos pendientes de lo que se acaba de borrar.
         self.resync();
     }
 }
 
-fn row(summary: ExchangeSummary) -> UiExchangeSummary {
+pub fn row(summary: ExchangeSummary) -> UiExchangeSummary {
     UiExchangeSummary {
         id: summary.id.0,
         started_at: summary.started_at,
@@ -147,25 +168,47 @@ fn row(summary: ExchangeSummary) -> UiExchangeSummary {
         bytes: to_usize(summary.response_size),
         millis: summary.duration_ms,
         state: summary.state,
+        replay_of: summary.replay_of.map(|id| id.0),
     }
 }
 
 async fn message(headers: &[Header], body: &CapturedBody) -> UiMessage {
-    let start = match body.read(0, BODY_LIMIT).await {
-        Ok(start) => start,
-        // Se descartó mientras se leía o SQLite no pudo guardarlo: queda lo que hay en memoria.
-        Err(_) => body.preview().to_vec(),
-    };
+    let start = read(body, BODY_LIMIT).await;
     UiMessage {
-        headers: headers
-            .iter()
-            .map(|header| format!("{}: {}", header.name, header.value))
-            .collect::<Vec<_>>()
-            .join("\n"),
+        headers: header_lines(headers),
         body: UiBody::new(&start, to_usize(body.size()), body.is_truncated()),
     }
 }
 
-fn to_usize(size: u64) -> usize {
+async fn content(headers: &[Header], body: &CapturedBody) -> Content {
+    let size = to_usize(body.size());
+    let bytes = read(body, usize::MAX).await;
+    Content {
+        headers: header_lines(headers),
+        // La lectura también puede quedarse corta.
+        incomplete: body.is_truncated() || bytes.len() < size,
+        body: bytes,
+        size,
+    }
+}
+
+async fn read(body: &CapturedBody, limit: usize) -> Vec<u8> {
+    match body.read(0, limit).await {
+        Ok(start) => start,
+        // Se descartó mientras se leía o SQLite no pudo guardarlo: queda lo que hay en memoria.
+        Err(_) => body.preview().to_vec(),
+    }
+}
+
+/// Una por línea.
+pub fn header_lines(headers: &[Header]) -> String {
+    let lines = headers.iter();
+    lines
+        .map(|header| format!("{}: {}", header.name, header.value))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub fn to_usize(size: u64) -> usize {
     usize::try_from(size).unwrap_or(usize::MAX)
 }

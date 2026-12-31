@@ -5,8 +5,9 @@
 //!
 //! Los mensajes de un WebSocket y los eventos SSE se guardan según llegan, solo en memoria.
 //!
-//! Solo se capturan las peticiones que el proxy ve y reenvía. No aparecen las que rechaza por su
-//! cuenta, los túneles `CONNECT` sin interceptar ni los clientes que no aceptan su certificado.
+//! Solo se capturan las peticiones que el proxy ve y reenvía, y las que se repiten desde la captura.
+//! No aparecen las que rechaza por su cuenta, los túneles `CONNECT` sin interceptar ni los clientes
+//! que no aceptan su certificado.
 //!
 //! Ningún método necesita un runtime de Tokio, así que se pueden llamar desde el ejecutor de GPUI.
 
@@ -28,10 +29,10 @@ use std::{
 };
 
 use hyper::{HeaderMap, Request, StatusCode, Version, header::HeaderValue};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 
 pub use body::CapturedBody;
-pub(crate) use body::Tap;
+pub(crate) use body::{Source, Tap, to_usize};
 use messages::MessageLog;
 pub use messages::{Direction, MessageKind, StreamMessage, StreamMessages};
 use redact::Masker;
@@ -63,13 +64,18 @@ const EVENT_CAPACITY: usize = 1024;
 /// con mucho tráfico no deje sin mensajes a los demás.
 const STREAM_SHARE: usize = 8;
 
+/// Copias de tamaño máximo que caben en la memoria de las repeticiones.
+const REPLAY_BODIES: u64 = 8;
+
 /// Límites de la captura.
 #[derive(Clone, Debug)]
 pub struct CaptureConfig {
     /// Intercambios que se conservan; al llegar uno más se descarta el más antiguo.
     ///
     /// Cada uno retiene en memoria sus cabeceras y como máximo 128 KB de cuerpos. Los mensajes de
-    /// los streams van aparte.
+    /// los streams van aparte. También los cuerpos de las repeticiones, que nunca se escriben en
+    /// disco: entre todos ocupan como mucho ocho veces `max_body_size`, sin contar los que se están
+    /// recibiendo, y al llegar ahí se vacían los más antiguos.
     pub max_entries: usize,
     /// Bytes que se guardan de cada cuerpo. El resto se reenvía igual, pero no se copia.
     pub max_body_size: u64,
@@ -205,6 +211,8 @@ pub struct ExchangeSummary {
     /// streams, donde crece con cada mensaje.
     pub response_size: u64,
     pub state: ExchangeState,
+    /// El intercambio que repite. Falta si la petición la envió un cliente.
+    pub replay_of: Option<ExchangeId>,
 }
 
 /// Cabecera capturada. El nombre está en minúsculas y los bytes que no son UTF-8 aparecen como `�`.
@@ -216,8 +224,9 @@ pub struct Header {
 
 /// Copia de un intercambio en el momento de pedirla.
 ///
-/// Las cabeceras son las que llegaron al proxy, antes de quitar las que son de cada conexión.
-/// Los cuerpos están vacíos hasta que terminan de pasar. Los trailers se reenvían sin capturarse.
+/// Las cabeceras son las que llegaron al proxy, antes de quitar las que son de cada conexión. La
+/// excepción es `host`, que es siempre el que recibe el origen. Los cuerpos están vacíos hasta que
+/// terminan de pasar. Los trailers se reenvían sin capturarse.
 ///
 /// Los mensajes de un stream se piden con [`CaptureStore::get_messages`]. Un WebSocket no tiene
 /// cuerpos; un stream SSE sí, y al terminar contiene el texto original de los eventos.
@@ -272,6 +281,8 @@ struct Inner {
 #[derive(Debug)]
 struct Recent {
     next_id: u64,
+    /// Los anteriores se descartaron al vaciar la captura.
+    first_id: ExchangeId,
     entries: VecDeque<(ExchangeId, Arc<Mutex<Entry>>)>,
 }
 
@@ -295,6 +306,7 @@ impl CaptureStore {
             storage: Storage::open(config.directory).await?,
             recent: Mutex::new(Recent {
                 next_id: 0,
+                first_id: ExchangeId(0),
                 entries: VecDeque::new(),
             }),
             events: broadcast::Sender::new(EVENT_CAPACITY),
@@ -355,28 +367,43 @@ impl CaptureStore {
         Some(Arc::clone(entry))
     }
 
-    /// Descarta todo lo capturado, incluidos los intercambios en curso.
-    pub fn clear(&self) {
+    /// Descarta todo lo capturado, incluidos los intercambios en curso y lo que les quede por hacer a
+    /// las repeticiones en marcha, que siguen sin dejar más rastro aquí.
+    ///
+    /// Devuelve el primer id que puede tener lo que se capture después. Los suscriptores todavía
+    /// reciben el final de los anteriores que estuvieran en curso.
+    pub fn clear(&self) -> ExchangeId {
         let mut recent = lock(&self.0.recent);
         for (_, entry) in recent.entries.drain(..) {
             self.0.discard(&entry);
         }
-        self.0.storage.forget_before(ExchangeId(recent.next_id));
+        recent.first_id = ExchangeId(recent.next_id);
+        self.0.storage.forget_before(recent.first_id);
         self.0.storage.prune();
+        recent.first_id
     }
 
-    /// Registra una petición recién llegada y avisa a los suscriptores.
+    /// Registra una petición y avisa a los suscriptores. Si no llega de un cliente, `replay_of` es el
+    /// intercambio que repite. Cuando ese se descartó al vaciar la captura, no hace ninguna de las dos
+    /// cosas: una repetición puede seguir en marcha después, y no debe devolverle nada.
     pub(crate) fn begin<B>(
         &self,
         request: &Request<B>,
         scheme: Scheme,
         host: &HeaderValue,
+        replay_of: Option<ExchangeId>,
     ) -> Arc<Exchange> {
         let path = request
             .uri()
             .path_and_query()
             .map_or("/", |path| path.as_str());
         let mut recent = lock(&self.0.recent);
+        // Con el bloqueo tomado: si la captura se vacía después, se lleva también este.
+        let cause = match replay_of {
+            None => Cause::Client,
+            Some(original) if original < recent.first_id => Cause::ForgottenReplay,
+            Some(_) => Cause::Replay,
+        };
         let id = ExchangeId(recent.next_id);
         recent.next_id = recent.next_id.saturating_add(1);
         let summary = ExchangeSummary {
@@ -397,6 +424,7 @@ impl CaptureStore {
             request_size: 0,
             response_size: 0,
             state: ExchangeState::InProgress,
+            replay_of,
         };
         let entry = Arc::new(Mutex::new(Entry {
             detail: ExchangeDetail {
@@ -406,10 +434,23 @@ impl CaptureStore {
                 request_body: CapturedBody::default(),
                 response_body: CapturedBody::default(),
             },
-            messages: Some(MessageLog::default()),
+            messages: (cause != Cause::ForgottenReplay).then(MessageLog::default),
         }));
 
-        recent.entries.push_back((id, Arc::clone(&entry)));
+        let exchange = Arc::new(Exchange {
+            id,
+            store: self.clone(),
+            cause,
+            started: Instant::now(),
+            entry: Arc::clone(&entry),
+            outcome: OnceLock::new(),
+            open: watch::Sender::new(()),
+        });
+        if cause == Cause::ForgottenReplay {
+            return exchange;
+        }
+
+        recent.entries.push_back((id, entry));
         while recent.entries.len() > self.0.max_entries
             && let Some((_, oldest)) = recent.entries.pop_front()
         {
@@ -422,14 +463,7 @@ impl CaptureStore {
         self.0.storage.forget_before(oldest);
         // Con el bloqueo tomado, para que los `Started` salgan en el orden de los ids.
         self.emit(CaptureEvent::Started(summary));
-
-        Arc::new(Exchange {
-            id,
-            store: self.clone(),
-            started: Instant::now(),
-            entry,
-            outcome: OnceLock::new(),
-        })
+        exchange
     }
 
     fn copy_headers(&self, headers: &HeaderMap) -> Vec<Header> {
@@ -441,12 +475,8 @@ impl CaptureStore {
                 let value = String::from_utf8_lossy(value.as_bytes());
                 Header {
                     name: name.to_owned(),
-                    value: if self.0.redact_secrets && SECRET_HEADERS.contains(&name) {
-                        REDACTED.to_owned()
-                    } else if self.0.redact_secrets && name == SUBPROTOCOL_HEADER {
-                        redact::subprotocols(&value, &mut awaiting_token)
-                    } else if URL_HEADERS.contains(&name) {
-                        self.copy_url(&value)
+                    value: if self.0.redact_secrets {
+                        redact_header(name, &value, &mut awaiting_token)
                     } else {
                         value.into_owned()
                     },
@@ -467,6 +497,30 @@ impl CaptureStore {
         // Solo falla si no hay suscriptores.
         let _ = self.0.events.send(event);
     }
+}
+
+/// Valor de una cabecera con sus credenciales tapadas. `name` está en minúsculas.
+///
+/// `awaiting_token` se comparte entre las cabeceras de un mensaje: ver [`redact::subprotocols`].
+fn redact_header(name: &str, value: &str, awaiting_token: &mut bool) -> String {
+    if SECRET_HEADERS.contains(&name) {
+        REDACTED.to_owned()
+    } else if name == SUBPROTOCOL_HEADER {
+        redact::subprotocols(value, awaiting_token)
+    } else if URL_HEADERS.contains(&name) {
+        redact::url(value)
+    } else {
+        value.to_owned()
+    }
+}
+
+/// Quita las cabeceras que la captura taparía, enteras o en parte.
+pub(crate) fn remove_credentials(headers: &mut Vec<Header>) {
+    let mut awaiting_token = false;
+    headers.retain(|header| {
+        let name = header.name.to_ascii_lowercase();
+        redact_header(&name, &header.value, &mut awaiting_token) == header.value
+    });
 }
 
 impl Inner {
@@ -512,6 +566,18 @@ impl Inner {
             }
         }
     }
+
+    /// Vacía los cuerpos de las repeticiones más antiguas hasta que los demás quepan en el límite.
+    fn free_replay_memory(&self) {
+        let mut free = self.max_body_size.saturating_mul(REPLAY_BODIES);
+        for (_, entry) in lock(&self.recent).entries.iter().rev() {
+            let detail = &mut lock(entry).detail;
+            if detail.summary.replay_of.is_some() {
+                detail.response_body.keep_within(&mut free);
+                detail.request_body.keep_within(&mut free);
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -520,19 +586,49 @@ pub(crate) enum Side {
     Response,
 }
 
+/// Por qué hay un intercambio.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cause {
+    /// Lo pidió un cliente del proxy.
+    Client,
+    Replay,
+    /// Repite uno que se descartó al vaciar la captura: no está en ella y nadie sabe de él.
+    ForgottenReplay,
+}
+
 /// Intercambio en curso. Lo comparten la petición y sus dos cuerpos, y termina al soltarlo el
 /// último: así un cliente que se va o un cierre del proxy tampoco lo dejan a medias.
 #[derive(Debug)]
 pub(crate) struct Exchange {
     id: ExchangeId,
     store: CaptureStore,
+    cause: Cause,
     started: Instant,
     entry: Arc<Mutex<Entry>>,
     /// Cuenta el primer resultado; lo que ocurra después es consecuencia suya.
     outcome: OnceLock<Result<(), String>>,
+    /// Nadie envía nada por él: solo importa que se cierra al terminar.
+    open: watch::Sender<()>,
 }
 
 impl Exchange {
+    pub(crate) fn id(&self) -> ExchangeId {
+        self.id
+    }
+
+    /// Espera a que termine, con todo lo suyo ya en la captura. No lo mantiene abierto.
+    pub(crate) fn ended(&self) -> impl Future<Output = ()> + use<> {
+        let mut open = self.open.subscribe();
+        async move {
+            // Falla al cerrarse, que es lo que se espera.
+            let _ = open.changed().await;
+        }
+    }
+
+    pub(crate) fn is_stream(&self) -> bool {
+        lock(&self.entry).detail.summary.stream.is_some()
+    }
+
     /// Con un status 101, lo que sigue es un WebSocket.
     pub(crate) fn respond(&self, status: StatusCode, headers: &HeaderMap) {
         let stream = if status == StatusCode::SWITCHING_PROTOCOLS {
@@ -622,22 +718,30 @@ impl Exchange {
     }
 
     fn set_body(&self, side: Side, body: CapturedBody) {
-        let detail = &mut lock(&self.entry).detail;
-        match side {
-            Side::Request => {
-                detail.summary.request_size = body.size();
-                detail.request_body = body;
+        {
+            let detail = &mut lock(&self.entry).detail;
+            match side {
+                Side::Request => {
+                    detail.summary.request_size = body.size();
+                    detail.request_body = body;
+                }
+                Side::Response => {
+                    detail.summary.response_size = body.size();
+                    detail.response_body = body;
+                }
             }
-            Side::Response => {
-                detail.summary.response_size = body.size();
-                detail.response_body = body;
-            }
+        }
+        if self.cause == Cause::Replay {
+            self.store.0.free_replay_memory();
         }
     }
 }
 
 impl Drop for Exchange {
     fn drop(&mut self) {
+        if self.cause == Cause::ForgottenReplay {
+            return;
+        }
         let duration = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let outcome = self.outcome.take();
         let summary = {
@@ -649,6 +753,9 @@ impl Drop for Exchange {
                     ExchangeState::Completed
                 }
                 (Some(Err(reason)), _) => ExchangeState::Failed(reason),
+                (None, _) if self.cause == Cause::Replay => {
+                    ExchangeState::Failed("la repetición se detuvo antes de terminar".to_owned())
+                }
                 (None, _) => ExchangeState::Failed(
                     "el cliente cerró la conexión o el proxy se detuvo antes de terminar"
                         .to_owned(),
@@ -672,7 +779,10 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 mod tests {
     use std::thread;
 
-    use super::*;
+    use http_body_util::{BodyExt, Either};
+
+    use super::{storage::BLOCK_SIZE, *};
+    use crate::replay::Chunks;
 
     async fn store(max_stream_memory: usize) -> CaptureStore {
         CaptureStore::open(CaptureConfig {
@@ -686,7 +796,7 @@ mod tests {
 
     fn websocket(store: &CaptureStore) -> Arc<Exchange> {
         let host = HeaderValue::from_static("a.example");
-        let exchange = store.begin(&Request::new(()), Scheme::Http, &host);
+        let exchange = store.begin(&Request::new(()), Scheme::Http, &host, None);
         exchange.respond(StatusCode::SWITCHING_PROTOCOLS, &HeaderMap::new());
         exchange
     }
@@ -780,6 +890,60 @@ mod tests {
                     .try_into_mut()
                     .map_or(0, |data| data.capacity());
                 assert_eq!(reserved, shown, "{bodies:?}");
+            }
+        }
+    }
+
+    /// Sus cuerpos no van al disco: sin un límite, repetir descargas llenaría la memoria. Cuentan
+    /// también los que caben en un bloque, que en los demás intercambios tampoco salen de ella.
+    #[tokio::test]
+    async fn old_replays_release_their_bodies() {
+        for size in [BLOCK_SIZE, BLOCK_SIZE * 2] {
+            let config = CaptureConfig {
+                max_body_size: size as u64,
+                ..CaptureConfig::default()
+            };
+            let store = CaptureStore::open(config).await.unwrap();
+            let host = HeaderValue::from_static("a.example");
+            let sent = [(Side::Request, size / 4), (Side::Response, size)];
+            let copy = async |replay_of| {
+                let exchange = store.begin(&Request::new(()), Scheme::Http, &host, replay_of);
+                for (side, size) in sent {
+                    let body = Either::Right(Chunks(vec![b'x'; size].into()));
+                    let body = Tap::new(body, side, &HeaderMap::new(), Arc::clone(&exchange));
+                    body.collect().await.unwrap();
+                }
+                exchange.id
+            };
+            let kept = async |id| {
+                let detail = store.get_detail(id).unwrap();
+                let bodies = [detail.request_body, detail.response_body];
+                assert_eq!(
+                    bodies.each_ref().map(CapturedBody::size),
+                    sent.map(|(_, size)| size as u64)
+                );
+                let mut kept = Vec::new();
+                for body in bodies {
+                    kept.push(body.read(0, usize::MAX).await.unwrap().len());
+                }
+                kept
+            };
+
+            // Caben los seis últimos y sobra algo menos de lo que ocupa una respuesta.
+            let mut replays = Vec::new();
+            let mut others = vec![copy(None).await];
+            for index in 0..10 {
+                replays.push(copy(Some(others[0])).await);
+                if index == 5 {
+                    others.push(copy(None).await);
+                }
+            }
+            let (emptied, whole) = replays.split_at(4);
+            for &id in emptied {
+                assert_eq!(kept(id).await, [0, 0], "{size}: {id:?}");
+            }
+            for &id in whole.iter().chain(&others) {
+                assert_eq!(kept(id).await, [size / 4, size], "{size}: {id:?}");
             }
         }
     }

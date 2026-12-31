@@ -12,10 +12,13 @@ use futures_util::{
 use hyper::upgrade::OnUpgrade;
 use hyper_util::rt::TokioIo;
 use tokio::{
-    io::{AsyncRead, AsyncWrite, Empty, Join, ReadHalf, Sink, WriteHalf, empty, join, sink, split},
+    io::{
+        AsyncRead, AsyncWrite, Empty, Join, ReadHalf, Sink, WriteHalf, duplex, empty, join, sink,
+        split,
+    },
     select,
     sync::watch,
-    time::timeout,
+    time::{sleep, timeout},
 };
 use tokio_tungstenite::{
     WebSocketStream,
@@ -59,6 +62,54 @@ impl WebSocket {
             Err(error) => self.exchange.finish(Err(error_chain(&error))),
         }
     }
+
+    /// Recibe los mensajes cuando no hay un cliente al otro lado, sino una repetición: contesta a los
+    /// pings y cierra cuando lo hace el origen o cuando avisan por `stopping`.
+    pub(crate) async fn listen(self, stopping: &mut watch::Receiver<()>) {
+        let mut also_stopping = stopping.clone();
+        let (client, proxy) = duplex(READ_BUFFER);
+        let listening = async move {
+            let config = config().read_buffer_size(READ_BUFFER);
+            let mut client =
+                WebSocketStream::from_raw_socket(client, Role::Client, Some(config)).await;
+            let mut stopped = false;
+            loop {
+                select! {
+                    // tungstenite contesta a los pings y a los cierres mientras se siga leyendo.
+                    message = client.next() => if !matches!(message, Some(Ok(_))) {
+                        return;
+                    },
+                    _ = stopping.changed(), if !stopped => {
+                        stopped = true;
+                        let normal = CloseFrame {
+                            code: CloseCode::Normal,
+                            reason: "".into(),
+                        };
+                        // Solo falla si la conexión ya terminó, y entonces lo dirá la lectura.
+                        let _ = client.close(Some(normal)).await;
+                    }
+                }
+            }
+        };
+        // Nadie avisa por este canal: así quien cierra es siempre el cliente.
+        let (_running, mut relaying) = watch::channel(());
+        let overdue = async {
+            // También termina si sueltan el canal.
+            let _ = also_stopping.changed().await;
+            sleep(CLOSE_GRACE).await;
+        };
+        select! {
+            _ = future::join(self.relay(proxy, &mut relaying), listening) => {}
+            // Quien la detuvo está esperando: el origen no tiene todo `CLOSE_TIMEOUT` para contestar.
+            () = overdue => {}
+        }
+    }
+}
+
+fn config() -> WebSocketConfig {
+    WebSocketConfig::default()
+        .max_message_size(Some(MAX_MESSAGE))
+        .max_frame_size(Some(MAX_MESSAGE))
 }
 
 /// Un lado de la conexión, con la lectura y la escritura separadas.
@@ -72,21 +123,18 @@ struct Peer<S> {
 
 impl<S: AsyncRead + AsyncWrite> Peer<S> {
     async fn new(stream: S, role: Role) -> Self {
-        let config = WebSocketConfig::default()
-            .max_message_size(Some(MAX_MESSAGE))
-            .max_frame_size(Some(MAX_MESSAGE));
         let (read, write) = split(stream);
         Self {
             reader: WebSocketStream::from_raw_socket(
                 join(read, sink()),
                 role,
-                Some(config.read_buffer_size(READ_BUFFER)),
+                Some(config().read_buffer_size(READ_BUFFER)),
             )
             .await,
             writer: WebSocketStream::from_raw_socket(
                 join(empty(), write),
                 role,
-                Some(config.read_buffer_size(0)),
+                Some(config().read_buffer_size(0)),
             )
             .await,
         }
@@ -337,7 +385,7 @@ mod tests {
         async fn start() -> Self {
             let store = CaptureStore::open(CaptureConfig::default()).await.unwrap();
             let host = HeaderValue::from_static("a.example");
-            let exchange = store.begin(&Request::new(()), Scheme::Http, &host);
+            let exchange = store.begin(&Request::new(()), Scheme::Http, &host, None);
             exchange.respond(StatusCode::SWITCHING_PROTOCOLS, &HeaderMap::new());
             let (client, client_side) = duplex(BUFFER);
             let (origin, origin_side) = duplex(BUFFER);

@@ -1,15 +1,13 @@
 use super::*;
 use crate::traffic::{Extent, StreamKind, UiBody, UiExchangeDetail, UiExchangeSummary, UiMessage};
-use gpui::{ClipboardItem, SharedString, relative};
+use gpui::{ClipboardItem, HighlightStyle, WeakEntity, relative};
 use gpui_component::{
     input::{Editor, EditorState, GutterStyle, TextDecoration},
     resizable::{ResizableState, h_resizable},
 };
-#[path = "diff.rs"]
-mod diff;
+use std::ops::Range;
 #[path = "messages.rs"]
 mod messages;
-use diff::Comparison;
 pub(super) use messages::Messages;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -17,7 +15,6 @@ pub(super) enum Tab {
     Overview,
     Headers,
     Body,
-    Diff,
     Messages,
 }
 
@@ -26,12 +23,13 @@ pub(super) enum Tab {
 pub(super) type Tabs = [Tab; 3];
 
 pub(super) struct Inspector {
+    studio: WeakEntity<Studio>,
+    /// Con los datos simulados no hay proxy, y nada que repetir.
+    can_replay: bool,
     row: UiExchangeSummary,
     url: Entity<InputState>,
     panes: [Pane; 2],
     pub tabs: Tabs,
-    compare: Option<Comparison>,
-    unified: bool,
     split: Entity<ResizableState>,
     /// Falta si no es un stream.
     messages: Option<Entity<Messages>>,
@@ -62,8 +60,8 @@ fn body_info(body: &UiBody, in_progress: bool) -> String {
     }
 }
 
-// Colorea los pares clave/valor de la vista previa, sin modificar el texto copiable.
-fn decorations(text: &str, body: bool) -> Vec<TextDecoration> {
+// Colorea los pares clave/valor, sin modificar el texto copiable.
+pub(super) fn styles(text: &str, body: bool) -> Vec<(Range<usize>, HighlightStyle)> {
     let mut spans = Vec::new();
     let mut offset = 0;
     for line in text.split_inclusive('\n') {
@@ -72,18 +70,18 @@ fn decorations(text: &str, body: bool) -> Vec<TextDecoration> {
         let Some((key, value)) = line.split_once(':') else {
             continue;
         };
-        if body && !key.trim().starts_with('"') {
+        // La primera línea de una petición en el Diff no es una cabecera.
+        if body && !key.trim().starts_with('"') || !body && key.contains(' ') {
             continue;
         }
         let end = start + key.len();
         let paint = |range, color| {
-            TextDecoration::new(
-                range,
-                gpui::HighlightStyle {
-                    color: Some(rgb(color).into()),
-                    ..Default::default()
-                },
-            )
+            let color = Some(rgb(color).into());
+            let style = HighlightStyle {
+                color,
+                ..Default::default()
+            };
+            (range, style)
         };
         spans.push(paint(start..end, if body { 0xa7c8f5 } else { MUTED }));
         if body {
@@ -102,7 +100,10 @@ fn decorations(text: &str, body: bool) -> Vec<TextDecoration> {
 
 fn editor(text: String, body: bool, window: &mut Window, cx: &mut App) -> Entity<EditorState> {
     cx.new(|cx| {
-        let spans = decorations(&text, body);
+        let spans = styles(&text, body)
+            .into_iter()
+            .map(|(range, style)| TextDecoration::new(range, style))
+            .collect();
         let mut state = EditorState::new(window, cx)
             .line_number(body)
             .folding(false)
@@ -117,6 +118,15 @@ fn editor(text: String, body: bool, window: &mut Window, cx: &mut App) -> Entity
 }
 
 fn code(state: &Entity<EditorState>, name: &'static str) -> Div {
+    text_area(Editor::new(state).readonly(true), name)
+}
+
+/// Igual que `code`, pero se puede escribir.
+pub(super) fn writable(state: &Entity<EditorState>, name: &'static str) -> Div {
+    text_area(Editor::new(state), name)
+}
+
+fn text_area(editor: Editor, name: &'static str) -> Div {
     div()
         .flex_1()
         .min_h_0()
@@ -124,8 +134,7 @@ fn code(state: &Entity<EditorState>, name: &'static str) -> Div {
         .pt(px(5.))
         .px(px(6.))
         .child(
-            Editor::new(state)
-                .readonly(true)
+            editor
                 .appearance(false)
                 .bordered(false)
                 .font_family(MONO)
@@ -145,7 +154,7 @@ fn code(state: &Entity<EditorState>, name: &'static str) -> Div {
 }
 
 /// Título de una sección, con un dato sobre ella.
-fn caption(name: impl Into<SharedString>, info: impl Into<SharedString>) -> Div {
+pub(super) fn caption(name: impl Into<SharedString>, info: impl Into<SharedString>) -> Div {
     line()
         .h(px(25.))
         .px(px(14.))
@@ -165,9 +174,9 @@ impl Inspector {
     /// Hereda de `studio` las pestañas abiertas, el ancho de los paneles y los mensajes.
     pub fn new(
         studio: &Studio,
+        parent: WeakEntity<Studio>,
         row: UiExchangeSummary,
         detail: UiExchangeDetail,
-        pair: Option<(UiExchangeSummary, UiBody)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -179,7 +188,11 @@ impl Inspector {
         }
         let socket = row.stream == Some(StreamKind::WebSocket);
         let mut headers = detail.response.headers.lines();
-        let compressed = headers.any(|line| line.starts_with("content-encoding:"));
+        let compressed = headers.any(|line| match line.split_once(": ") {
+            Some(("content-encoding", coding)) => !coding.eq_ignore_ascii_case("identity"),
+            Some(("transfer-encoding", codings)) => !codings.eq_ignore_ascii_case("chunked"),
+            _ => false,
+        });
         let no_messages = match (socket, row.in_progress()) {
             (true, true) => "No messages yet",
             (true, false) => "No messages",
@@ -189,12 +202,6 @@ impl Inspector {
         };
         // Un WebSocket no tiene cuerpos a los que esperar.
         let waiting = row.in_progress() && !socket;
-        let response = &detail.response.body;
-        let compare = pair
-            .filter(|(_, body)| response.is_whole_text() && body.is_whole_text())
-            .and_then(|(other, body)| {
-                Comparison::new(&response.text, other, body.text, window, cx)
-            });
         let panes = [detail.request, detail.response].map(|message: UiMessage| Pane {
             count: message.headers.lines().count(),
             info: body_info(&message.body, waiting),
@@ -202,13 +209,13 @@ impl Inspector {
             body: editor(message.body.text, true, window, cx),
         });
         Self {
+            studio: parent,
+            can_replay: studio.replays.is_some(),
             row,
             url,
             panes,
-            compare,
             tabs: studio.tabs,
             split: studio.split.clone(),
-            unified: false,
             messages,
             no_messages,
         }
@@ -222,7 +229,6 @@ impl Inspector {
         // La respuesta de un WebSocket no tiene cuerpo.
         let has_body = messages.is_none() || !socket;
         let active = match self.tabs[slot] {
-            Tab::Diff if self.compare.is_none() => Tab::Body,
             Tab::Body if !has_body => Tab::Messages,
             other => other,
         };
@@ -244,26 +250,6 @@ impl Inspector {
                 .when(on, |s| s.font_weight(gpui::FontWeight::MEDIUM))
                 .hover(|s| s.text_color(rgb(TEXT)))
                 .child(label)
-                .when(value == Tab::Diff && !compact, |s| {
-                    s.when_some(self.compare.as_ref(), |s, d| {
-                        s.child(
-                            div()
-                                .ml(px(6.))
-                                .font_family(MONO)
-                                .text_size(px(12.))
-                                .text_color(rgb(GREEN))
-                                .child(format!("+{}", d.added)),
-                        )
-                        .child(
-                            div()
-                                .ml(px(6.))
-                                .font_family(MONO)
-                                .text_size(px(12.))
-                                .text_color(rgb(CORAL))
-                                .child(format!("-{}", d.removed)),
-                        )
-                    })
-                })
                 .when(value == Tab::Messages, |s| {
                     s.when_some(messages, |s, messages| {
                         s.child(
@@ -292,68 +278,23 @@ impl Inspector {
                     cx.notify();
                 }))
         };
-        let toggle = |name: &'static str, mode: bool| {
-            line()
-                .id(name)
-                .cursor_pointer()
-                .rounded(px(4.))
-                .h(px(21.))
-                .px(px(8.))
-                .text_size(px(12.5))
-                .text_color(rgb(MUTED))
-                .when(self.unified == mode, |s| {
-                    s.bg(rgb(0x292c31)).text_color(rgb(TEXT))
-                })
-                .child(name)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.unified = mode;
-                    cx.notify();
-                }))
-        };
-        let toolbar =
-            line()
-                .h(px(36.))
-                .gap(px(if compact { 10. } else { 15. }))
-                .px(px(if compact { 10. } else { 14. }))
-                .border_b_1()
-                .border_color(rgb(BORDER))
-                .overflow_hidden()
-                .child(tab(title, Tab::Overview))
-                .child(div().h(px(14.)).w(px(1.)).bg(rgb(BORDER)))
-                .child(tab("Headers", Tab::Headers))
-                .when(has_body, |s| s.child(tab("Body", Tab::Body)))
-                .when(side == 1 && self.compare.is_some(), |s| {
-                    s.child(tab("Diff", Tab::Diff))
-                })
-                .when(messages.is_some(), |s| {
-                    let name = if socket { "Messages" } else { "Events" };
-                    s.child(tab(name, Tab::Messages))
-                })
-                .child(div().flex_1())
-                .when(active == Tab::Diff && compact, |s| {
-                    s.child(tool("layout", "panel", "Switch split / unified").on_click(
-                        cx.listener(|this, _, _, cx| {
-                            this.unified = !this.unified;
-                            cx.notify();
-                        }),
-                    ))
-                })
-                .when(active == Tab::Diff && !compact, |s| {
-                    s.child(
-                        line()
-                            .bg(rgb(0x202125))
-                            .rounded(px(6.))
-                            .p(px(2.))
-                            .child(toggle("Split", false))
-                            .child(toggle("Unified", true)),
-                    )
-                });
+        let toolbar = line()
+            .h(px(36.))
+            .gap(px(if compact { 10. } else { 15. }))
+            .px(px(if compact { 10. } else { 14. }))
+            .border_b_1()
+            .border_color(rgb(BORDER))
+            .overflow_hidden()
+            .child(tab(title, Tab::Overview))
+            .child(div().h(px(14.)).w(px(1.)).bg(rgb(BORDER)))
+            .child(tab("Headers", Tab::Headers))
+            .when(has_body, |s| s.child(tab("Body", Tab::Body)))
+            .when(messages.is_some(), |s| {
+                let name = if socket { "Messages" } else { "Events" };
+                s.child(tab(name, Tab::Messages))
+            });
         let info = pane.info.clone();
         let content = match active {
-            Tab::Diff => self
-                .compare
-                .as_ref()
-                .map_or_else(div, |d| d.view(&self.row, self.unified)),
             Tab::Messages => match messages {
                 Some(messages) if messages.read(cx).total() > 0 => {
                     div().size_full().child(messages.clone())
@@ -392,7 +333,7 @@ impl Inspector {
                 .min_h_0()
                 .overflow_hidden()
                 .child(content)
-                .with_animation(("pane", side * 5 + active as usize), fade(140), |s, t| {
+                .with_animation(("pane", side * 4 + active as usize), fade(140), |s, t| {
                     s.opacity(0.55 + 0.45 * t)
                 }),
         )
@@ -403,22 +344,8 @@ impl Render for Inspector {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let row = &self.row;
         let wide = window.viewport_size().width > px(1140.);
-        let action = |id: &'static str, icon: &'static str| {
-            line()
-                .id(id)
-                .cursor_pointer()
-                .gap(px(7.))
-                .rounded(px(6.))
-                .border_1()
-                .border_color(rgb(0x393b42))
-                .px(px(11.))
-                .h(px(26.))
-                .font_family(SANS)
-                .text_size(px(13.5))
-                .hover(|s| s.bg(rgb(RAISED)))
-                .child(glyph(icon))
-                .child(id)
-        };
+        let id = row.id;
+        let (replay, compare) = (self.studio.clone(), self.studio.clone());
         let summary = line()
             .bg(rgb(BASE))
             .h(px(41.))
@@ -455,21 +382,27 @@ impl Render for Inspector {
                     .text_size(px(13.))
                     .child(row.time_label()),
             )
-            .child(div().flex_1())
-            .when(self.compare.is_some(), |s| {
-                s.child(
-                    action("Compare", "compare").on_click(cx.listener(|this, _, _, cx| {
-                        this.tabs[1] = if this.tabs[1] == Tab::Diff {
-                            Tab::Body
-                        } else {
-                            Tab::Diff
-                        };
-                        cx.notify();
-                    })),
+            .when_some(row.replay_of, |s, original| {
+                s.child(div().text_color(rgb(DIM)).child("·")).child(
+                    div()
+                        .text_color(rgb(MUTED))
+                        .font_family(SANS)
+                        .text_size(px(13.))
+                        .child(format!("Replay of #{original}")),
                 )
             })
+            .child(div().flex_1())
+            .when(self.can_replay, |s| {
+                s.child(button("replay", "Replay").on_click(move |_, window, cx| {
+                    // Solo falla si la ventana se cerró.
+                    let _ = replay.update(cx, |studio, cx| studio.open_replay(id, window, cx));
+                }))
+            })
+            .child(button("compare", "Compare").on_click(move |_, _, cx| {
+                let _ = compare.update(cx, |studio, cx| studio.compare_selected(cx));
+            }))
             .child(
-                action("Copy URL", "copy").on_click(cx.listener(|this, _, _, cx| {
+                button("copy", "Copy URL").on_click(cx.listener(|this, _, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(this.row.url()))
                 })),
             );
