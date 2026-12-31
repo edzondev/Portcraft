@@ -40,8 +40,8 @@ pub use body::CapturedBody;
 pub(crate) use body::{Source, Tap, to_usize};
 use messages::MessageLog;
 pub use messages::{Direction, MessageKind, StreamMessage, StreamMessages};
-pub(crate) use redact::BodyFormat;
 use redact::Masker;
+pub(crate) use redact::{BodyFormat, media_type};
 use storage::Storage;
 
 /// Texto que sustituye a lo que se tapa en las cabeceras y en las URL.
@@ -325,6 +325,16 @@ struct Listening {
     links: Mutex<HashMap<SocketAddr, Arc<Link>>>,
 }
 
+/// Con quién es una conexión: ver [`CaptureStore::peer`].
+#[derive(Debug)]
+pub(crate) enum Peer {
+    Receiver(Receiver),
+    /// Un receptor empezó o se detuvo mientras se conectaba: puede ser con él o con quien tuviera su puerto
+    /// antes o después.
+    Unsure,
+    Other,
+}
+
 /// Lo que comparten un receptor y quien le envía algo desde esta misma captura, sin que pase por su
 /// conexión. Solo sirve para una petición: la del proxy no se anuncia, porque lleva varias.
 #[derive(Debug)]
@@ -367,8 +377,18 @@ impl Receiver {
         Arc::ptr_eq(&self.0, &other.0)
     }
 
-    /// Lo que se anunció de la conexión que llega desde esa dirección, si se anunció: ver
-    /// [`CaptureStore::announce`].
+    /// Le anuncia una conexión con él. Hay que hacerlo antes de enviar nada por ella. Sirve aunque ya no
+    /// conste entre los que están en marcha: puede estar atendiéndola todavía.
+    pub(crate) fn announce(&self, stream: &TcpStream, is_replay: bool) -> io::Result<Arc<Link>> {
+        let link = Arc::new(Link {
+            is_replay,
+            answer: OnceLock::new(),
+        });
+        lock(&self.0.links).insert(stream.local_addr()?, Arc::clone(&link));
+        Ok(link)
+    }
+
+    /// Lo que se anunció de la conexión que llega desde esa dirección, si se anunció.
     pub(crate) fn link(&self, from: SocketAddr) -> Option<Arc<Link>> {
         lock(&self.0.links).get(&from).cloned()
     }
@@ -477,24 +497,20 @@ impl CaptureStore {
         lock(&self.0.receivers).clone()
     }
 
-    /// Si al otro lado de `stream` hay un receptor de esta captura, le anuncia la conexión. Hay que
-    /// hacerlo antes de enviar nada por ella.
-    pub(crate) fn announce(
-        &self,
-        stream: &TcpStream,
-        is_replay: bool,
-    ) -> io::Result<Option<Arc<Link>>> {
-        let peer = stream.peer_addr()?;
-        let mut receivers = self.receivers().into_iter();
-        let Some(receiver) = receivers.find(|receiver| receiver.listens_on(peer)) else {
-            return Ok(None);
+    /// Con quién es `stream`. `before` son los receptores que estaban en marcha antes de conectar: si uno
+    /// lo sigue estando, nadie más ha podido tener su puerto.
+    pub(crate) fn peer(&self, stream: &TcpStream, before: &[Receiver]) -> Peer {
+        // Solo falla si la conexión ya se cortó.
+        let addr = stream.peer_addr().ok();
+        let find = |receivers: &[Receiver]| {
+            let is_peer = |receiver: &&Receiver| addr.is_some_and(|addr| receiver.listens_on(addr));
+            receivers.iter().find(is_peer).cloned()
         };
-        let link = Arc::new(Link {
-            is_replay,
-            answer: OnceLock::new(),
-        });
-        lock(&receiver.0.links).insert(stream.local_addr()?, Arc::clone(&link));
-        Ok(Some(link))
+        match (find(before), find(&self.receivers())) {
+            (None, None) => Peer::Other,
+            (Some(before), Some(after)) if before.is(&after) => Peer::Receiver(after),
+            _ => Peer::Unsure,
+        }
     }
 
     /// Si un intercambio era para un receptor de webhooks. `None` si ya se descartó.
@@ -831,9 +847,12 @@ impl Exchange {
         entry.detail.summary.webhook |= self.cause == Cause::Replay;
     }
 
-    /// Como [`CaptureStore::announce`], para entregar a otro servidor lo que ha recibido un receptor.
-    pub(crate) fn announce(&self, stream: &TcpStream) -> io::Result<Option<Arc<Link>>> {
-        self.store.announce(stream, self.cause != Cause::Client)
+    pub(crate) fn is_replay(&self) -> bool {
+        self.cause != Cause::Client
+    }
+
+    pub(crate) fn store(&self) -> &CaptureStore {
+        &self.store
     }
 
     pub(crate) fn is_stream(&self) -> bool {
@@ -991,12 +1010,66 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
-    use std::thread;
+    use std::{net::Ipv4Addr, thread};
 
     use http_body_util::{BodyExt, Either};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
 
     use super::{storage::BLOCK_SIZE, *};
-    use crate::replay::Chunks;
+    use crate::{WebhookConfig, WebhookReceiver, replay::Chunks};
+
+    /// Quien retira un receptor no espera a sus conexiones: la petición puede llegar cuando ya no consta.
+    #[tokio::test]
+    async fn a_receiver_withdrawn_before_the_announcement_still_knows_it_is_a_replay() {
+        const REQUEST: &[u8] = b"POST / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\
+            Content-Type: application/json\r\nContent-Length: 1\r\n\r\n1";
+        let store = store(1024).await;
+        let config = WebhookConfig {
+            port: 0,
+            ..WebhookConfig::default()
+        };
+        let receiver = WebhookReceiver::start(config, store.clone()).await.unwrap();
+        for (is_replay, rows) in [(true, 0), (false, 1)] {
+            let before = store.receivers();
+            let address = (Ipv4Addr::LOCALHOST, receiver.port());
+            let mut stream = TcpStream::connect(address).await.unwrap();
+            let Peer::Receiver(peer) = store.peer(&stream, &before) else {
+                panic!("no lo reconoce");
+            };
+            lock(&store.0.receivers).clear();
+            let link = peer.announce(&stream, is_replay).unwrap();
+            stream.write_all(REQUEST).await.unwrap();
+            let mut received = Vec::new();
+            stream.read_to_end(&mut received).await.unwrap();
+            assert!(received.starts_with(b"HTTP/1.1 200 "));
+            assert_eq!(link.is_replay(), is_replay);
+            assert_eq!(store.list_summaries().len(), rows);
+            *lock(&store.0.receivers) = before;
+        }
+        receiver.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_receiver_that_comes_or_goes_while_connecting_is_not_trusted() {
+        let store = store(1024).await;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stream = TcpStream::connect(addr).await.unwrap();
+        assert!(matches!(store.peer(&stream, &[]), Peer::Other));
+
+        let receiving = store.receiving(&[addr]);
+        let before = store.receivers();
+        assert!(matches!(store.peer(&stream, &before), Peer::Receiver(_)));
+        assert!(matches!(store.peer(&stream, &[]), Peer::Unsure));
+        drop(receiving);
+        assert!(matches!(store.peer(&stream, &before), Peer::Unsure));
+        // Otro en el mismo puerto.
+        let _other = store.receiving(&[addr]);
+        assert!(matches!(store.peer(&stream, &before), Peer::Unsure));
+    }
 
     async fn store(max_stream_memory: usize) -> CaptureStore {
         CaptureStore::open(CaptureConfig {

@@ -26,7 +26,7 @@ use tokio::{
 use tokio_rustls::TlsConnector;
 use tower_service::Service;
 
-use crate::capture::{CaptureStore, Link, Receiver};
+use crate::capture::{CaptureStore, Link, Peer, Receiver};
 
 type BoxError = Box<dyn Error + Send + Sync>;
 
@@ -63,7 +63,7 @@ pub(crate) struct Dialed {
 /// Lo llevan las conexiones con un receptor de webhooks, sea cual sea el nombre del host. También si
 /// empezó o se paró mientras se conectaba: quien ocupe después su puerto no debe recibir lo mismo.
 ///
-/// Las de una repetición llevan además lo que comparten con él, si está en marcha.
+/// Las de una repetición llevan además lo que comparten con él.
 #[derive(Clone, Debug)]
 pub(crate) struct ToReceiver(pub(crate) Option<Arc<Link>>);
 
@@ -111,27 +111,26 @@ impl OriginConnector {
         }
         let before = self.captures.receivers();
         let stream = self.http.clone().call(uri).await?.into_inner();
-        let after = self.captures.receivers();
-        // Solo falla si la conexión ya se cortó.
-        let peer = stream.peer_addr().ok();
-        let is_peer = |receiver: &Receiver| peer.is_some_and(|peer| receiver.listens_on(peer));
-        if let Purpose::Replay(Some(only)) = &self.purpose {
-            // Si sigue en marcha desde antes de conectar, nadie más ha podido tener su puerto.
-            let is_running =
-                |receivers: &[Receiver]| receivers.iter().any(|receiver| receiver.is(only));
-            if !(is_peer(only) && is_running(&before) && is_running(&after)) {
+        let to_receiver = match (&self.purpose, self.captures.peer(&stream, &before)) {
+            (Purpose::Proxy | Purpose::Replay(None), Peer::Other) => None,
+            (Purpose::Proxy, Peer::Receiver(_) | Peer::Unsure) => Some(ToReceiver(None)),
+            (Purpose::Replay(only), Peer::Receiver(receiver))
+                if only.as_ref().is_none_or(|only| receiver.is(only)) =>
+            {
+                Some(ToReceiver(Some(receiver.announce(&stream, true)?)))
+            }
+            // Sin anunciarla, el receptor la guardaría como un webhook nuevo.
+            (Purpose::Replay(None), _) => {
+                return Err(
+                    "un receptor de webhooks empezó o se detuvo mientras se conectaba, y no se envió"
+                        .into(),
+                );
+            }
+            (Purpose::Replay(Some(_)), _) => {
                 return Err(
                     "el receptor de webhooks se detuvo antes de recibirla, y no se envió".into(),
                 );
             }
-        }
-        let to_receiver = if before.iter().chain(&after).any(is_peer) {
-            Some(ToReceiver(match self.purpose {
-                Purpose::Proxy => None,
-                Purpose::Replay(_) => self.captures.announce(&stream, true)?,
-            }))
-        } else {
-            None
         };
         Ok(Dialed {
             stream,
@@ -316,5 +315,43 @@ impl AsyncRead for Guarded {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{future::poll_fn, net::Ipv4Addr, pin::pin};
+
+    use tokio::net::TcpListener;
+
+    use super::*;
+    use crate::CaptureConfig;
+
+    #[tokio::test]
+    async fn a_replay_is_not_sent_if_its_receiver_stops_while_connecting() {
+        let captures = CaptureStore::open(CaptureConfig::default()).await.unwrap();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        for known in [true, false] {
+            for stops in [true, false] {
+                let receiving = captures.receiving(&[addr]);
+                let only = known.then(|| receiving.receiver.clone());
+                let limit = Duration::from_secs(5);
+                let purpose = Purpose::Replay(only);
+                let origin = OriginConnector::new(limit, limit, None, captures.clone(), purpose);
+                let uri = format!("http://{addr}/").parse().unwrap();
+                let mut dialing = pin!(origin.dial(uri));
+                // Ya ha mirado qué receptores hay, pero no ha conectado.
+                let waits = poll_fn(|cx| Poll::Ready(dialing.as_mut().poll(cx).is_pending())).await;
+                assert!(waits);
+                let running = (!stops).then_some(receiving);
+                let dialed = dialing.await;
+                assert_eq!(dialed.is_err(), stops, "{known}: {dialed:?}");
+                if let Ok(dialed) = dialed {
+                    let from = dialed.stream.local_addr().unwrap();
+                    assert!(running.unwrap().receiver.link(from).is_some());
+                }
+            }
+        }
     }
 }

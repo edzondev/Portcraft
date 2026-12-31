@@ -252,8 +252,8 @@ pub(super) enum BodyRedaction {
     /// No es JSON, SSE ni un formulario.
     Unneeded,
     Mask(Masker),
-    /// Está comprimido, o las cabeceras dicen que es JSON y también un formulario: no se puede saber
-    /// qué hay que tapar.
+    /// Está comprimido, o las cabeceras dicen que es más de una cosa entre JSON, SSE y un formulario: no
+    /// se puede saber qué hay que tapar.
     Impossible,
 }
 
@@ -274,11 +274,9 @@ impl BodyFormat {
             ..Self::default()
         };
         for name in content_types(headers) {
-            let is_event_stream = name == b"text/event-stream";
-            format.is_event_stream |= is_event_stream;
-            // También `application/problem+json` y `application/x-ndjson`. Los eventos SSE suelen
-            // llevar JSON.
-            format.json |= name.ends_with(b"json") || is_event_stream;
+            format.is_event_stream |= name == b"text/event-stream";
+            // También `application/problem+json` y `application/x-ndjson`.
+            format.json |= name.ends_with(b"json");
             format.form |= name == b"application/x-www-form-urlencoded";
         }
         format
@@ -306,10 +304,13 @@ impl BodyFormat {
     }
 
     pub(super) fn redaction(self) -> BodyRedaction {
-        let state = match (self.json, self.form) {
-            (false, false) => return BodyRedaction::Unneeded,
-            (true, false) if !self.is_compressed => State::Json(Json::Outside),
-            (false, true) if !self.is_compressed => State::Form(Form::Name),
+        let state = match (self.json, self.is_event_stream, self.form) {
+            (false, false, false) => return BodyRedaction::Unneeded,
+            _ if self.is_compressed => return BodyRedaction::Impossible,
+            // Los eventos SSE suelen llevar JSON, pero solo se tapan sus líneas `data`: si además puede ser
+            // JSON sin más, no se sabe qué parte mirar.
+            (true, false, false) | (false, true, false) => State::Json(Json::Outside),
+            (false, false, true) => State::Form(Form::Name),
             _ => return BodyRedaction::Impossible,
         };
         BodyRedaction::Mask(Masker::new(state))
@@ -320,19 +321,69 @@ impl BodyFormat {
 ///
 /// Solo debería haber uno, pero pueden llegar varios, en cabeceras distintas o juntos en una, y cada
 /// programa hace caso a uno (RFC 9110 §8.3). Cuentan todos.
-fn content_types(headers: &HeaderMap) -> impl Iterator<Item = Vec<u8>> {
-    headers
-        .get_all(CONTENT_TYPE)
-        .iter()
-        .flat_map(|value| value.as_bytes().split(|byte| *byte == b','))
-        .map(|content_type| {
-            content_type
-                .split(|byte| *byte == b';')
-                .next()
-                .unwrap_or_default()
-                .trim_ascii()
-                .to_ascii_lowercase()
-        })
+fn content_types(headers: &HeaderMap) -> Vec<Vec<u8>> {
+    let mut names = Vec::new();
+    for value in headers.get_all(CONTENT_TYPE) {
+        let mut rest = Some(value.as_bytes());
+        while let Some(list) = rest {
+            let (name, next) = media_type(list).unwrap_or_else(|| {
+                // No es válido. Cualquier coma puede separar tipos: de más, solo se tapa de más.
+                let end = list.iter().position(|byte| *byte == b',');
+                let (first, next) = list.split_at(end.unwrap_or(list.len()));
+                let name = first.split(|byte| *byte == b';').next();
+                (name.unwrap_or_default().trim_ascii(), next)
+            });
+            names.push(name.to_ascii_lowercase());
+            rest = next.strip_prefix(b",");
+        }
+    }
+    names
+}
+
+/// Separa el primer tipo de un `Content-Type`, sin parámetros, y lo que sigue a estos: nada, o la coma
+/// que lo separa de otro. `None` si no es válido entero (RFC 9110 §8.3.1). Una coma entre comillas es
+/// parte de un parámetro.
+pub(crate) fn media_type(value: &[u8]) -> Option<(&[u8], &[u8])> {
+    let value = value.trim_ascii();
+    let (_, rest) = token(value)?;
+    let (_, mut rest) = token(rest.strip_prefix(b"/")?)?;
+    let name = value.strip_suffix(rest)?;
+    loop {
+        rest = rest.trim_ascii_start();
+        if rest.is_empty() || rest.starts_with(b",") {
+            return Some((name, rest));
+        }
+        rest = rest.strip_prefix(b";")?.trim_ascii_start();
+        // Se admite un `;` sin nada detrás.
+        if rest.is_empty() || rest.starts_with(b";") || rest.starts_with(b",") {
+            continue;
+        }
+        let (_, value) = token(rest)?;
+        let value = value.strip_prefix(b"=")?;
+        rest = match value.strip_prefix(b"\"") {
+            Some(quoted) => after_quotes(quoted)?,
+            None => token(value)?.1,
+        };
+    }
+}
+
+/// Separa el nombre o valor sin comillas con el que empieza `text` (RFC 9110 §5.6.2).
+fn token(text: &[u8]) -> Option<(&[u8], &[u8])> {
+    let is_token = |byte: &u8| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(byte);
+    let end = text.iter().position(|byte| !is_token(byte));
+    let (token, rest) = text.split_at_checked(end.unwrap_or(text.len()))?;
+    (!token.is_empty()).then_some((token, rest))
+}
+
+/// Lo que sigue a las comillas que cierran. `None` si faltan.
+fn after_quotes(mut text: &[u8]) -> Option<&[u8]> {
+    loop {
+        text = match text {
+            [b'"', rest @ ..] => return Some(rest),
+            [b'\\', _, rest @ ..] | [_, rest @ ..] => rest,
+            [] => return None,
+        };
+    }
 }
 
 /// Lo que solo se comprime para la transferencia cuenta igual: la copia se hace antes de deshacerlo.
@@ -847,8 +898,25 @@ mod tests {
             (&["text/plain", "image/png"], "guardar"),
             (&["Text/Event-Stream;charset=utf-8"], "json"),
             (&["text/event-stream", FORM], "descartar"),
+            (&["text/event-stream", JSON], "descartar"),
             // Un intermediario puede juntar las cabeceras en una.
             (&["application/json, text/plain"], "json"),
+            (&["text/plain;, Application/JSON ;x=1"], "json"),
+            (&["application/json,text/event-stream"], "descartar"),
+            // Una coma entre comillas no separa nada.
+            (
+                &[r#"application/json; note="a, text/event-stream, b""#],
+                "json",
+            ),
+            (&[r#"text/plain; note="\", application/json""#], "guardar"),
+            (
+                &[r#"text/plain; note="a, text/html"; x=1, application/json"#],
+                "json",
+            ),
+            // Si no se cierran, o no están donde deben, puede separarlos cualquiera.
+            (&[r#"text/plain; note="a, application/json"#], "json"),
+            (&[r#"text/plain; note=a"b, application/json, c""#], "json"),
+            (&["text/plain; charset, , application/json"], "json"),
             (
                 &["application/json, application/x-www-form-urlencoded"],
                 "descartar",

@@ -32,7 +32,7 @@ use tokio::{
 
 use super::{Held, WebhookTarget};
 use crate::{
-    capture::{BodyFormat, Exchange, Link, Side, Tap},
+    capture::{BodyFormat, Exchange, Link, Peer, Side, Tap},
     error_chain,
     forward::remove_hop_by_hop,
     replay::Chunks,
@@ -393,15 +393,26 @@ async fn send(
     };
     let unreachable =
         |why: String| bad_gateway(format!("no se pudo conectar con {authority}{why}"));
+    let before = exchange.store().receivers();
     let stream = select! {
         stream = target.connect() => stream.map_err(|error| unreachable(format!(": {error}")))?,
         // No es un 504: el destino no ha recibido nada.
         () = &mut *deadline => return Err(unreachable(format!(" en {limit:?}"))),
     };
     // El destino puede ser otro receptor de la misma captura.
-    let link = exchange
-        .announce(&stream)
-        .map_err(|error| unreachable(format!(": {error}")))?;
+    let link = match exchange.store().peer(&stream, &before) {
+        Peer::Other => None,
+        Peer::Receiver(receiver) => {
+            let link = receiver.announce(&stream, exchange.is_replay());
+            Some(link.map_err(|error| unreachable(format!(": {error}")))?)
+        }
+        // No se le puede anunciar: guardaría una repetición como un webhook nuevo.
+        Peer::Unsure => {
+            return Err(unreachable(
+                ": su receptor empezó o se detuvo mientras tanto".to_owned(),
+            ));
+        }
+    };
     let failed = |error: hyper::Error| {
         bad_gateway(format!(
             "{authority} no contestó bien: {}",
@@ -477,4 +488,47 @@ fn address(
         headers.insert(CONTENT_LENGTH, HeaderValue::from_static("0"));
     }
     Ok(Request::from_parts(parts, Chunks(body)))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{future::poll_fn, net::Ipv4Addr, pin::pin};
+
+    use tokio::{io::AsyncReadExt, net::TcpListener};
+
+    use super::*;
+    use crate::{CaptureConfig, CaptureStore};
+
+    /// El destino es otro receptor de la misma captura, que guardaría una repetición como un webhook nuevo.
+    #[tokio::test]
+    async fn nothing_is_sent_to_a_receiver_that_stops_while_connecting() {
+        let captures = CaptureStore::open(CaptureConfig::default()).await.unwrap();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let receiving = captures.receiving(&[addr]);
+        let target = addr.to_string().parse().unwrap();
+        let host = HeaderValue::from_static("a.example");
+        let exchange = captures.begin_webhook(&Request::new(()), &host, true);
+        let limit = Duration::from_secs(5);
+        let mut deadline = Box::pin(sleep(limit));
+        let request = Request::new(Chunks(Bytes::from_static(b"1")));
+        let mut sending = pin!(send(
+            &target,
+            request,
+            None,
+            &exchange,
+            limit,
+            &mut deadline
+        ));
+        // Ya ha mirado qué receptores hay, pero no ha conectado.
+        let waits = poll_fn(|cx| Poll::Ready(sending.as_mut().poll(cx).is_pending())).await;
+        assert!(waits);
+        drop(receiving);
+        let Err(undelivered) = sending.await else {
+            panic!("se entregó");
+        };
+        assert_eq!(undelivered.status, StatusCode::BAD_GATEWAY);
+        let (mut stream, _) = listener.accept().await.unwrap();
+        assert_eq!(stream.read_to_end(&mut Vec::new()).await.unwrap(), 0);
+    }
 }

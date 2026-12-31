@@ -36,7 +36,7 @@ use tokio::{
 
 use crate::{
     ACCEPT_RETRY, SHUTDOWN_GRACE,
-    capture::{BodyFormat, CaptureStore, Receiver, Receiving, Side, Tap, to_usize},
+    capture::{BodyFormat, CaptureStore, Receiver, Receiving, Side, Tap, media_type, to_usize},
     close, error_chain, http1_server,
     replay::Chunks,
     serve_http1,
@@ -563,23 +563,15 @@ async fn receive(
         .captures
         .begin_webhook(&request, &connection.host, is_replay);
     let (parts, body) = request.into_parts();
-    let format = webhook_format(&parts);
-    // La captura ya tiene las cabeceras originales, que son también las que recibe el destino.
-    let mut headers = parts.headers.clone();
-    if let Ok(format) = &format {
-        // Quien tapa los secretos leería la original a su manera, y podría ver otro formato en lo que
-        // dicen los parámetros.
-        headers.insert(CONTENT_TYPE, format.clone());
-    }
     let body = Tap::new(
         Either::Left(body),
         Side::Request,
-        BodyFormat::of(&headers),
+        BodyFormat::of(&parts.headers),
         Arc::clone(&exchange),
     );
     // Al volver ya se ha soltado el cuerpo: está en la captura antes de entregarlo y de responder.
-    let received = match format {
-        Ok(_) => {
+    let received = match check_webhook(&parts) {
+        Ok(()) => {
             let memory = config.forward_to.is_some().then_some(&shared.memory);
             let body = read(body, config.max_body_size, memory);
             timeout(config.read_timeout, body)
@@ -718,11 +710,11 @@ impl Rejection {
     }
 }
 
-/// Comprueba que la petición es un webhook y devuelve el `Content-Type` de su cuerpo, sin parámetros.
+/// Comprueba que la petición es un webhook.
 ///
-/// Es más estricto que la captura, que ante la duda tapa de más. Todos los tipos JSON se devuelven
-/// igual: se tapan igual.
-fn webhook_format(request: &request::Parts) -> Result<HeaderValue, Rejection> {
+/// Es más estricto que la captura, que ante la duda tapa de más: el tipo tiene que ser uno solo y válido
+/// entero. Los que se aceptan son también los que ella reconoce como JSON o como formulario.
+fn check_webhook(request: &request::Parts) -> Result<(), Rejection> {
     if request.method != Method::POST {
         return Err(Rejection::Method);
     }
@@ -730,59 +722,13 @@ fn webhook_format(request: &request::Parts) -> Result<HeaderValue, Rejection> {
     let (Some(value), None) = (values.next(), values.next()) else {
         return Err(Rejection::ContentType);
     };
-    let (main, sub) = media_type(value.as_bytes()).ok_or(Rejection::ContentType)?;
-    match (main.as_slice(), sub.as_slice()) {
-        (b"application", b"x-www-form-urlencoded") => Ok(HeaderValue::from_static(
-            "application/x-www-form-urlencoded",
-        )),
-        (b"application" | b"text", b"json") => Ok(HeaderValue::from_static("application/json")),
-        (_, sub) if sub.len() > b"+json".len() && sub.ends_with(b"+json") => {
-            Ok(HeaderValue::from_static("application/json"))
-        }
+    let Some((name, [])) = media_type(value.as_bytes()) else {
+        return Err(Rejection::ContentType);
+    };
+    match name.to_ascii_lowercase().as_slice() {
+        b"application/x-www-form-urlencoded" | b"application/json" | b"text/json" => Ok(()),
+        name if name.ends_with(b"+json") && !name.ends_with(b"/+json") => Ok(()),
         _ => Err(Rejection::ContentType),
-    }
-}
-
-/// Tipo y subtipo de un `Content-Type`, en minúsculas. `None` si no es válido entero, con sus
-/// parámetros (RFC 9110 §8.3.1): puede llevar una lista de tipos, y cada programa haría caso a uno.
-fn media_type(value: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
-    let (main, rest) = token(value.trim_ascii())?;
-    let (sub, mut rest) = token(rest.strip_prefix(b"/")?)?;
-    loop {
-        rest = rest.trim_ascii_start();
-        if rest.is_empty() {
-            return Some((main.to_ascii_lowercase(), sub.to_ascii_lowercase()));
-        }
-        rest = rest.strip_prefix(b";")?.trim_ascii_start();
-        // Se admite un `;` sin nada detrás.
-        if rest.is_empty() || rest.starts_with(b";") {
-            continue;
-        }
-        let (_, value) = token(rest)?;
-        let value = value.strip_prefix(b"=")?;
-        rest = match value.strip_prefix(b"\"") {
-            Some(quoted) => after_quotes(quoted)?,
-            None => token(value)?.1,
-        };
-    }
-}
-
-/// Separa el nombre o valor sin comillas con el que empieza `text` (RFC 9110 §5.6.2).
-fn token(text: &[u8]) -> Option<(&[u8], &[u8])> {
-    let is_token = |byte: &u8| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(byte);
-    let end = text.iter().position(|byte| !is_token(byte));
-    let (token, rest) = text.split_at_checked(end.unwrap_or(text.len()))?;
-    (!token.is_empty()).then_some((token, rest))
-}
-
-/// Lo que sigue a las comillas que cierran. `None` si faltan.
-fn after_quotes(mut text: &[u8]) -> Option<&[u8]> {
-    loop {
-        text = match text {
-            [b'"', rest @ ..] => return Some(rest),
-            [b'\\', _, rest @ ..] | [_, rest @ ..] => rest,
-            [] => return None,
-        };
     }
 }
 
@@ -863,7 +809,7 @@ mod tests {
     #[test]
     fn content_types() {
         let is_webhook = |request: request::Builder| {
-            webhook_format(&request.body(()).unwrap().into_parts().0).is_ok()
+            check_webhook(&request.body(()).unwrap().into_parts().0).is_ok()
         };
         for (expected, values) in [
             (

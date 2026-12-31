@@ -181,6 +181,9 @@ pub struct Replayed {
 /// su puerto. De un receptor no se sigue ninguna redirección: manda todas las rutas al mismo destino,
 /// que recibiría otra vez lo mismo.
 ///
+/// Si no es un webhook y va a un receptor de `captures`, tampoco se envía si este empieza o se detiene
+/// mientras se conecta con él.
+///
 /// [`CaptureStore::clear`] no la detiene, pero desde entonces ya no captura nada.
 pub async fn replay(
     captures: &CaptureStore,
@@ -188,7 +191,7 @@ pub async fn replay(
     mut request: ReplayRequest,
     mut stopping: watch::Receiver<()>,
 ) -> Result<Replayed, ReplayError> {
-    let (mut destination, mut message) = request.build()?;
+    let (mut destination, mut format, mut message) = request.build()?;
     let receiver = match request.receiver() {
         None => None,
         Some(port) => {
@@ -227,7 +230,6 @@ pub async fn replay(
             // Aunque no llegue a conectar.
             exchange.mark_to_receiver();
         }
-        let format = request.format.replaced_with(message.headers());
         let ended = exchange.ended();
         let response = receive(
             &forwarder,
@@ -252,7 +254,7 @@ pub async fn replay(
         // No tiene permiso para salir de su origen, aunque la primera sí lo tuviera.
         match next.build() {
             Ok(built) if redirects < MAX_REDIRECTS => {
-                (destination, message) = built;
+                (destination, format, message) = built;
                 request = next;
                 redirects = redirects.saturating_add(1);
             }
@@ -436,8 +438,9 @@ impl ReplayRequest {
         self.build().map(drop)
     }
 
-    /// Comprueba la petición y la deja como la va a recibir el origen.
-    fn build(&self) -> Result<(Destination, Request<Source>), ReplayError> {
+    /// Comprueba la petición y la deja como la va a recibir el origen. El formato es el de su cuerpo, que
+    /// puede no llegar al origen: el usuario también puede poner un `Connection` que nombre su tipo.
+    fn build(&self) -> Result<(Destination, BodyFormat, Request<Source>), ReplayError> {
         if self.url.contains(REDACTED) {
             return Err(ReplayError::Incomplete(
                 "el valor oculto de la URL".to_owned(),
@@ -499,6 +502,7 @@ impl ReplayRequest {
                 ));
             }
         }
+        let format = self.format.replaced_with(request.headers());
         prepare(&mut request);
         let headers = request.headers_mut();
         headers
@@ -508,7 +512,7 @@ impl ReplayRequest {
         if length > 0 || [Method::POST, Method::PUT, Method::PATCH].contains(&self.method) {
             headers.insert(CONTENT_LENGTH, HeaderValue::from(length));
         }
-        Ok((destination, request))
+        Ok((destination, format, request))
     }
 
     /// Petición con la que seguir una redirección. `None` si la respuesta no lo es o si no dice a qué

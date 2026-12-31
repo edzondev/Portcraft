@@ -17,7 +17,7 @@ use std::{
 
 use proxy_core::{
     CaptureConfig, CaptureEvent, CaptureStore, CapturedBody, ExchangeId, ExchangeState,
-    ExchangeSummary, Proxy, ProxyConfig, REDACTED, ReplayBody, ReplayConfig, ReplayError,
+    ExchangeSummary, Header, Proxy, ProxyConfig, REDACTED, ReplayBody, ReplayConfig, ReplayError,
     ReplayRequest, Replayed, WebhookConfig, WebhookReceiver, replay,
 };
 use tokio::{
@@ -436,6 +436,101 @@ async fn a_completed_value_is_hidden_again_without_its_content_type() {
     proxy.shutdown().await.unwrap();
 }
 
+/// El tipo lo puede poner el usuario al editarla, y no llegar tampoco al origen.
+#[tokio::test]
+async fn an_edited_body_is_hidden_by_the_type_it_was_given() {
+    let origin = TcpListener::bind(LOOPBACK).await.unwrap();
+    let addr = origin.local_addr().unwrap();
+    let store = store().await;
+    let proxy = Proxy::start_with(
+        LOOPBACK.parse().unwrap(),
+        ProxyConfig::default(),
+        store.clone(),
+    )
+    .await
+    .unwrap();
+    let mut received = answering(origin);
+    let request = format!(
+        "POST http://{addr}/ HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\
+         Content-Type: text/plain\r\nContent-Length: 4\r\n\r\nhola"
+    );
+    send(proxy.local_addr(), request.as_bytes()).await;
+    received.recv().await.unwrap();
+    until_idle(&store).await;
+
+    let mut edited = draft(&store, store.list_summaries()[0].id).await;
+    edited
+        .headers
+        .retain(|header| header.name != "content-type");
+    for (name, value) in [
+        ("Content-Type", "application/json"),
+        ("Connection", "Content-Type"),
+    ] {
+        edited.headers.push(Header {
+            name: name.to_owned(),
+            value: value.to_owned(),
+        });
+    }
+    edited.body = ReplayBody::Text(r#"{"token":"nuevo"}"#.to_owned());
+    // La segunda vez no dice su tipo: es el de la primera.
+    for _ in 0..2 {
+        let row = repeat(&store, edited).await;
+        let head = within("la petición", received.recv()).await.unwrap();
+        assert!(!head.contains("content-type"), "{head}");
+        let sent = store.get_detail(row.id).unwrap().request_body;
+        assert_eq!(text(&sent), r#"{"token":"*****"}"#);
+
+        edited = draft(&store, row.id).await;
+        let ReplayBody::Text(marked) = &edited.body else {
+            panic!("{:?}", edited.body);
+        };
+        assert_eq!(*marked, format!(r#"{{"token":"{REDACTED}"}}"#));
+        assert!(matches!(edited.check(), Err(ReplayError::Incomplete(_))));
+        edited.body = ReplayBody::Text(r#"{"token":"nuevo"}"#.to_owned());
+    }
+    proxy.shutdown().await.unwrap();
+}
+
+/// La repetición llega sin que el receptor le quite los parámetros a su tipo.
+#[tokio::test]
+async fn a_replayed_webhook_keeps_its_body_despite_the_commas_in_its_type() {
+    let store = store().await;
+    let receiver = WebhookReceiver::start(config(), store.clone())
+        .await
+        .unwrap();
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, receiver.port()));
+    for (content_type, before, after) in [
+        (
+            r#"application/x-www-form-urlencoded; note="a, application/json, b""#,
+            "id=7&token=",
+            "",
+        ),
+        (
+            r#"application/vnd.x+json; note="a, application/x-www-form-urlencoded""#,
+            r#"{"id":7,"token":""#,
+            r#""}"#,
+        ),
+    ] {
+        store.clear();
+        let body = format!("{before}s3cr3t{after}");
+        let request = format!(
+            "POST / HTTP/1.1\r\nHost: a\r\nConnection: close\r\nContent-Type: {content_type}\r\n\
+             Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        send(addr, request.as_bytes()).await;
+        until_idle(&store).await;
+        let mut request = draft(&store, store.list_summaries()[0].id).await;
+        request.body = ReplayBody::Text(format!("{before}nu3v0{after}"));
+        let row = repeat(&store, request).await;
+        assert_eq!(row.status, Some(200));
+        let sent = store.get_detail(row.id).unwrap().request_body;
+        assert_eq!(text(&sent), format!("{before}*****{after}"));
+        assert!(!sent.is_truncated());
+    }
+    receiver.shutdown().await.unwrap();
+}
+
 /// La única fila de una repetición es la de quien la envía, que no ve las cabeceras que el receptor quita
 /// de la respuesta del destino. Con dos receptores seguidos, el primero tampoco las ve.
 #[tokio::test]
@@ -456,12 +551,23 @@ async fn the_answer_to_a_replayed_webhook_is_hidden_by_its_original_headers() {
     let events = format!("data: 5\" \n\ndata: {json}\n\n");
     let cases = [
         ("Content-Type: application/json", json, hidden.to_owned()),
+        // Lo que va entre comillas no es otro tipo.
+        (
+            r#"Content-Type: application/json; note="a, text/event-stream, \" b""#,
+            json,
+            hidden.to_owned(),
+        ),
         (
             "Content-Type: text/event-stream",
             &events,
             events.replace(json, hidden),
         ),
-        // No se puede leer: no se guarda.
+        // No se puede leer, o no se sabe cómo: no se guarda.
+        (
+            "Content-Type: application/json, text/event-stream",
+            json,
+            String::new(),
+        ),
         (
             "Content-Type: application/json\r\nContent-Encoding: x",
             json,
