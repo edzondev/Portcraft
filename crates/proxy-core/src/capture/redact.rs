@@ -45,8 +45,9 @@ const BASE64_JSON: &str = "eyJ";
 /// Finales de los nombres tras los que va una credencial en la lista de subprotocolos.
 const TOKEN_LABELS: [&str; 6] = ["bearer", "authorization", "auth", "token", "jwt", "apikey"];
 
-/// Un nombre de más bytes no se examina. Sobra incluso para los anteriores codificados como `%XX`.
-const MAX_NAME: usize = 128;
+/// Un nombre de más bytes no se examina. Sobra incluso para los anteriores codificados como `%XX` o,
+/// en JSON, como `\uXXXX`.
+const MAX_NAME: usize = 768;
 
 /// Tramos tapados que se anotan de un cuerpo. Nadie completaría más a mano, y cuántos hay lo decide
 /// quien lo envía.
@@ -71,13 +72,11 @@ fn is_secret(name: &[u8], more: &[&str]) -> bool {
 
 /// Un `%` sin dos dígitos hexadecimales detrás se queda como está y no se lleva lo que lo sigue.
 fn percent_decode(mut text: &[u8]) -> Vec<u8> {
-    let digit = |byte: u8| char::from(byte).to_digit(16);
     let mut decoded = Vec::with_capacity(text.len());
     while let [byte, rest @ ..] = text {
         let escape = match text {
-            [b'%', high, low, rest @ ..] => digit(*high)
-                .zip(digit(*low))
-                .and_then(|(high, low)| u8::try_from(high * 16 + low).ok())
+            [b'%', high, low, rest @ ..] => hex(&[*high, *low])
+                .and_then(|code| u8::try_from(code).ok())
                 .map(|byte| (byte, rest)),
             _ => None,
         };
@@ -86,6 +85,35 @@ fn percent_decode(mut text: &[u8]) -> Vec<u8> {
         text = rest;
     }
     decoded
+}
+
+/// Deshace los escapes de una cadena JSON, con los que `"to\u006ben"` es el nombre `token`.
+///
+/// Lo que no es ASCII no aparece en ningún nombre sensible: se cambia por un cero, que [`is_secret`]
+/// descarta como a cualquier separador.
+fn json_unescape(mut text: &[u8]) -> Vec<u8> {
+    let mut unescaped = Vec::with_capacity(text.len());
+    while let [byte, rest @ ..] = text {
+        let (byte, rest) = match text {
+            [b'\\', b'u', a, b, c, d, rest @ ..] if let Some(code) = hex(&[*a, *b, *c, *d]) => {
+                (u8::try_from(code).unwrap_or(0), rest)
+            }
+            [b'\\', b'b' | b'f' | b'n' | b'r' | b't', rest @ ..] => (0, rest),
+            [b'\\', char, rest @ ..] => (*char, rest),
+            _ => (*byte, rest),
+        };
+        unescaped.push(byte);
+        text = rest;
+    }
+    unescaped
+}
+
+/// Valor de unas pocas cifras hexadecimales. `None` si alguna no lo es.
+fn hex(digits: &[u8]) -> Option<u32> {
+    digits.iter().try_fold(0, |value: u32, digit| {
+        let digit = char::from(*digit).to_digit(16)?;
+        Some(value.wrapping_shl(4) | digit)
+    })
 }
 
 /// Cambia `https://usuario:clave@host/…` por `https://[REDACTADO]@host/…`. `None` si no hay
@@ -387,7 +415,9 @@ impl Masker {
                 (Json::Text { escaped }, false)
             }
             Json::AfterText | Json::Value if blank => (state, false),
-            Json::AfterText if byte == b':' && self.name_is_secret(&[]) => (Json::Value, false),
+            Json::AfterText if byte == b':' && self.name_is_secret(json_unescape, &[]) => {
+                (Json::Value, false)
+            }
             Json::AfterText => (Json::Outside, false),
             Json::Value => match byte {
                 b'"' => (Json::SecretText { escaped: false }, false),
@@ -412,7 +442,9 @@ impl Masker {
                 self.name.clear();
                 (Form::Name, false)
             }
-            (Form::Name, b'=') if self.name_is_secret(&FORM_SECRETS) => (Form::Secret, false),
+            (Form::Name, b'=') if self.name_is_secret(<[u8]>::to_vec, &FORM_SECRETS) => {
+                (Form::Secret, false)
+            }
             (Form::Name, b'=') => (Form::Value, false),
             (Form::Name, _) => {
                 self.push_name(byte);
@@ -430,8 +462,9 @@ impl Masker {
         }
     }
 
-    fn name_is_secret(&self, more: &[&str]) -> bool {
-        self.name.len() <= MAX_NAME && is_secret(&self.name, more)
+    /// `decode` deshace lo que es propio del formato; los `%XX` se deshacen siempre.
+    fn name_is_secret(&self, decode: fn(&[u8]) -> Vec<u8>, more: &[&str]) -> bool {
+        self.name.len() <= MAX_NAME && is_secret(&decode(&self.name), more)
     }
 }
 
@@ -502,6 +535,25 @@ mod tests {
                 r#"{"Authorization":"*","authToken":"*","x-api-key":"*"}"#,
             ),
             (r#"{"nextPageToken":"x"}"#, r#"{"nextPageToken":"x"}"#),
+            // El mismo nombre escrito con escapes, que se conservan en la copia.
+            (r#"{"to\u006ben":"x"}"#, r#"{"to\u006ben":"*"}"#),
+            (
+                r#"{"\u0054\u004F\u004b\u0065n":"x"}"#,
+                r#"{"\u0054\u004F\u004b\u0065n":"*"}"#,
+            ),
+            (
+                r#"{"api\/key":"x","to\nken":"y"}"#,
+                r#"{"api\/key":"*","to\nken":"*"}"#,
+            ),
+            (
+                r#"{"\u00e1token":"x","\u4e00":"y"}"#,
+                r#"{"\u00e1token":"*","\u4e00":"y"}"#,
+            ),
+            // Escapes que no son válidos.
+            (
+                r#"{"to\u00ken":"x","\u":"y"}"#,
+                r#"{"to\u00ken":"x","\u":"y"}"#,
+            ),
             (
                 "\"token\"\n{\"token\":\"x\"}",
                 "\"token\"\n{\"token\":\"*\"}",
@@ -509,6 +561,19 @@ mod tests {
         ] {
             assert_eq!(masked("application/json", body), expected);
         }
+    }
+
+    /// Un nombre escrito entero con escapes ocupa seis veces más.
+    #[test]
+    fn long_escaped_names() {
+        let name: String = "current_password_confirmation"
+            .bytes()
+            .map(|byte| format!("\\u{byte:04x}"))
+            .collect();
+        assert_eq!(
+            masked("application/json", &format!("{{\"{name}\":\"x\"}}")),
+            format!("{{\"{name}\":\"*\"}}")
+        );
     }
 
     #[test]

@@ -18,10 +18,10 @@ use proxy_core::{
 use socket2::{Domain, Socket, Type};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
+    net::{TcpListener, TcpSocket, TcpStream},
     sync::broadcast,
     task::JoinSet,
-    time::timeout,
+    time::{sleep, timeout},
 };
 
 const LIMIT: Duration = Duration::from_secs(10);
@@ -271,6 +271,111 @@ async fn a_compressed_body_is_accepted_but_not_kept() {
     let body = store.get_detail(id).unwrap().request_body;
     assert_eq!((body.size(), body.preview()), (6, &b""[..]));
     assert!(body.is_truncated());
+}
+
+/// Un nombre con escapes es el mismo nombre, también si la red lo parte y el cuerpo va a SQLite.
+#[tokio::test]
+async fn escaped_field_names_are_still_secret() {
+    let (receiver, store) = start(config()).await;
+    let mut events = store.subscribe();
+    for padding in [0, 200_000] {
+        let start = r#"{"to\u00"#;
+        let end = format!(
+            r#"6ben":"s3cr3t","n":"{}","to\u006ben":"s3cr3t"}}"#,
+            "x".repeat(padding)
+        );
+        let head = format!(
+            "POST / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n{JSON}Content-Length: {}\r\n\r\n",
+            start.len() + end.len()
+        );
+        let mut client = TcpStream::connect(v4(&receiver)).await.unwrap();
+        client.set_nodelay(true).unwrap();
+        client.write_all((head + start).as_bytes()).await.unwrap();
+        sleep(Duration::from_millis(50)).await;
+        client.write_all(end.as_bytes()).await.unwrap();
+        assert_eq!(status(&read_all(&mut client).await), 200);
+
+        let id = ended(&mut events).await.id;
+        let body = store.get_detail(id).unwrap().request_body;
+        let expected = format!("{start}{end}").replace("s3cr3t", "******");
+        assert!(expected.as_bytes().starts_with(body.preview()));
+        assert!(body.preview().starts_with(br#"{"to\u006ben":"******""#));
+        assert!(body.read(0, usize::MAX).await.unwrap() == expected.as_bytes());
+    }
+}
+
+/// El receptor y la captura tienen que ver el mismo formato.
+#[tokio::test]
+async fn commas_in_a_parameter_do_not_lose_the_body() {
+    let (receiver, store) = start(config()).await;
+    let mut events = store.subscribe();
+    let form = "application/x-www-form-urlencoded; note=\"a, application/json, b\"";
+    let json = "application/vnd.x+json; note=\"a, application/x-www-form-urlencoded\"";
+    for (content_type, body, expected) in [
+        (form, "id=7&token=secreto", "id=7&token=*******"),
+        (
+            json,
+            r#"{"id":7,"token":"secreto"}"#,
+            r#"{"id":7,"token":"*******"}"#,
+        ),
+    ] {
+        let headers = format!("Content-Type: {content_type}\r\n");
+        let received = send(
+            v4(&receiver),
+            &request("POST", "/", &headers, body.as_bytes()),
+        )
+        .await;
+        assert_eq!(status(&received), 200);
+        let id = ended(&mut events).await.id;
+        let detail = store.get_detail(id).unwrap();
+        assert_eq!(header(&detail, "content-type"), content_type);
+        assert_eq!(detail.request_body.preview(), expected.as_bytes());
+        assert!(!detail.request_body.is_truncated());
+    }
+}
+
+/// Es una petición completa: el cliente solo avisa de que no enviará más.
+#[tokio::test]
+async fn a_client_that_closes_its_half_gets_the_answer() {
+    let (receiver, store) = start(config()).await;
+    let mut events = store.subscribe();
+    let request = format!("POST / HTTP/1.1\r\nHost: a\r\n{JSON}Content-Length: 2\r\n\r\n{{}}");
+    // El cierre puede llegar antes o después de que se atienda la petición.
+    for _ in 0..50 {
+        let mut client = TcpStream::connect(v4(&receiver)).await.unwrap();
+        client.write_all(request.as_bytes()).await.unwrap();
+        client.shutdown().await.unwrap();
+        assert_eq!(status(&read_all(&mut client).await), 200);
+        let summary = ended(&mut events).await;
+        assert_eq!(summary.state, ExchangeState::Completed);
+        let body = store.get_detail(summary.id).unwrap().request_body;
+        assert_eq!((body.preview(), body.is_truncated()), (&b"{}"[..], false));
+    }
+}
+
+/// Las respuestas que nadie lee acaban por llenar los búferes, y no se puede seguir.
+#[tokio::test]
+async fn a_client_that_never_reads_does_not_keep_the_slot() {
+    let (receiver, _) = start(WebhookConfig {
+        max_connections: 1,
+        read_timeout: Duration::from_millis(500),
+        ..config()
+    })
+    .await;
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(1024).unwrap();
+    let mut greedy = socket.connect(v4(&receiver)).await.unwrap();
+    let requests =
+        format!("POST / HTTP/1.1\r\nHost: a\r\n{JSON}Content-Length: 0\r\n\r\n").repeat(1000);
+    while let Ok(Ok(())) = timeout(
+        Duration::from_millis(200),
+        greedy.write_all(requests.as_bytes()),
+    )
+    .await
+    {}
+    let received = send(v6(&receiver), &request("POST", "/", JSON, b"{}")).await;
+    assert_eq!(status(&received), 200);
+    drop(greedy);
 }
 
 #[tokio::test]

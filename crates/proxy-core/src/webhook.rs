@@ -5,26 +5,29 @@ use std::{
     future::poll_fn,
     io,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    pin::Pin,
     sync::Arc,
-    task::Poll,
+    task::{Context, Poll},
     time::Duration,
 };
 
 use http_body_util::{BodyExt, Either};
 use hyper::{
-    HeaderMap, Method, Request, Response, StatusCode,
+    Method, Request, Response, StatusCode,
     body::{Body, Bytes, Incoming},
     header::{ALLOW, CONNECTION, CONTENT_TYPE, HeaderValue},
     http::request,
     service::service_fn,
 };
+use hyper_util::rt::TokioTimer;
 use socket2::{Domain, Socket, Type};
 use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
     net::{TcpListener, TcpStream},
     select,
     sync::{OwnedSemaphorePermit, Semaphore, watch},
     task::{JoinHandle, JoinSet},
-    time::{sleep, timeout},
+    time::{Sleep, sleep, timeout},
 };
 
 use crate::{
@@ -32,6 +35,7 @@ use crate::{
     capture::{CaptureStore, Scheme, Side, Tap},
     close, error_chain,
     forward::ResponseBody,
+    http1_server,
     replay::Chunks,
     serve_http1,
 };
@@ -59,7 +63,8 @@ pub struct WebhookConfig {
     /// Conexiones atendidas a la vez (al menos una). Las demás esperan su turno.
     pub max_connections: usize,
     /// Plazo para recibir las cabeceras de una petición y otro igual para su cuerpo. Una conexión sin
-    /// peticiones se cierra también al agotarse. Como mucho, 24 horas.
+    /// peticiones se cierra también al agotarse, y una en la que el cliente pase ese tiempo sin leer
+    /// las respuestas. Como mucho, 24 horas.
     pub read_timeout: Duration,
 }
 
@@ -332,9 +337,95 @@ async fn serve(
         return;
     };
     let service = service_fn(|request| Box::pin(receive(request, &host, &config, &captures)));
-    let served = serve_http1(stream, service, Some(config.read_timeout), &mut stopping).await;
+    let mut server = http1_server();
+    server
+        .timer(TokioTimer::new())
+        .header_read_timeout(config.read_timeout)
+        // Hay clientes que cierran su mitad de la conexión tras enviar la petición y esperan la
+        // respuesta. Aquí no hace falta enterarse de que se han ido: se contesta enseguida.
+        .half_close(true);
+    let stream = WriteTimeout {
+        inner: stream,
+        limit: config.read_timeout,
+        stalled: None,
+    };
+    let served = serve_http1(&server, stream, service, &mut stopping).await;
     if let Some((stream, _)) = served {
         close(stream, &mut stopping).await;
+    }
+}
+
+/// Conexión que falla si el cliente pasa `limit` sin leer nada de lo que se le envía. hyper no lee más
+/// peticiones mientras tanto, así que tampoco vencería el plazo de las cabeceras.
+#[derive(Debug)]
+struct WriteTimeout<I> {
+    inner: I,
+    limit: Duration,
+    /// Está solo mientras hay una escritura parada.
+    stalled: Option<Pin<Box<Sleep>>>,
+}
+
+impl<I> WriteTimeout<I> {
+    /// Pone el plazo en marcha si `written` no ha avanzado y lo quita en cuanto avanza.
+    fn watch<T>(
+        &mut self,
+        cx: &mut Context<'_>,
+        written: Poll<io::Result<T>>,
+    ) -> Poll<io::Result<T>> {
+        if written.is_ready() {
+            self.stalled = None;
+            return written;
+        }
+        let limit = self.limit;
+        self.stalled
+            .get_or_insert_with(|| Box::pin(sleep(limit)))
+            .as_mut()
+            .poll(cx)
+            .map(|()| Err(io::ErrorKind::TimedOut.into()))
+    }
+}
+
+impl<I: AsyncRead + Unpin> AsyncRead for WriteTimeout<I> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<I: AsyncWrite + Unpin> AsyncWrite for WriteTimeout<I> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let written = Pin::new(&mut self.inner).poll_write(cx, buf);
+        self.watch(cx, written)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let flushed = Pin::new(&mut self.inner).poll_flush(cx);
+        self.watch(cx, flushed)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let closed = Pin::new(&mut self.inner).poll_shutdown(cx);
+        self.watch(cx, closed)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let written = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+        self.watch(cx, written)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
     }
 }
 
@@ -347,7 +438,13 @@ async fn receive(
     captures: &CaptureStore,
 ) -> Result<Response<ResponseBody>, Infallible> {
     let exchange = captures.begin(&request, Scheme::Http, host, None);
-    let (parts, body) = request.into_parts();
+    let (mut parts, body) = request.into_parts();
+    let format = webhook_format(&parts);
+    if let Ok(format) = &format {
+        // La captura ya tiene la cabecera original. Quien tapa los secretos la leería a su manera, y
+        // podría ver otro formato en lo que dicen los parámetros.
+        parts.headers.insert(CONTENT_TYPE, format.clone());
+    }
     let body = Tap::new(
         Either::Left(body),
         Side::Request,
@@ -355,7 +452,15 @@ async fn receive(
         Arc::clone(&exchange),
     );
     // Al volver ya se ha soltado el cuerpo: está en la captura antes de responder.
-    let received = accept_body(&parts, body, config).await;
+    let received = match format {
+        Ok(_) => timeout(config.read_timeout, read(body, config.max_body_size))
+            .await
+            .unwrap_or(Err(Rejection::TooSlow(config.read_timeout))),
+        Err(rejection) => {
+            drop(body);
+            Err(rejection)
+        }
+    };
 
     let mut response = Response::new(Bytes::new());
     if let Err(rejection) = received {
@@ -430,37 +535,29 @@ impl Rejection {
     }
 }
 
-/// Lee el cuerpo si la petición es un webhook.
-async fn accept_body(
-    request: &request::Parts,
-    body: Tap,
-    config: &WebhookConfig,
-) -> Result<(), Rejection> {
+/// Comprueba que la petición es un webhook y devuelve el `Content-Type` de su cuerpo, sin parámetros.
+///
+/// Es más estricto que la captura, que ante la duda tapa de más. Todos los tipos JSON se devuelven
+/// igual: se tapan igual.
+fn webhook_format(request: &request::Parts) -> Result<HeaderValue, Rejection> {
     if request.method != Method::POST {
         return Err(Rejection::Method);
     }
-    if !is_json_or_form(&request.headers) {
-        return Err(Rejection::ContentType);
-    }
-    timeout(config.read_timeout, read(body, config.max_body_size))
-        .await
-        .unwrap_or(Err(Rejection::TooSlow(config.read_timeout)))
-}
-
-/// Si el cuerpo es JSON o un formulario, sin ninguna duda. Es más estricto que la captura, que ante la
-/// duda tapa de más: todo lo que se acepta aquí lo reconoce también ella.
-fn is_json_or_form(headers: &HeaderMap) -> bool {
-    let mut values = headers.get_all(CONTENT_TYPE).iter();
+    let mut values = request.headers.get_all(CONTENT_TYPE).iter();
     let (Some(value), None) = (values.next(), values.next()) else {
-        return false;
+        return Err(Rejection::ContentType);
     };
-    media_type(value.as_bytes()).is_some_and(|(main, sub)| {
-        let is_structured = sub.len() > b"+json".len() && sub.ends_with(b"+json");
-        match (main.as_slice(), sub.as_slice()) {
-            (b"application", b"json" | b"x-www-form-urlencoded") | (b"text", b"json") => true,
-            _ => is_structured,
+    let (main, sub) = media_type(value.as_bytes()).ok_or(Rejection::ContentType)?;
+    match (main.as_slice(), sub.as_slice()) {
+        (b"application", b"x-www-form-urlencoded") => Ok(HeaderValue::from_static(
+            "application/x-www-form-urlencoded",
+        )),
+        (b"application" | b"text", b"json") => Ok(HeaderValue::from_static("application/json")),
+        (_, sub) if sub.len() > b"+json".len() && sub.ends_with(b"+json") => {
+            Ok(HeaderValue::from_static("application/json"))
         }
-    })
+        _ => Err(Rejection::ContentType),
+    }
 }
 
 /// Tipo y subtipo de un `Content-Type`, en minúsculas. `None` si no es válido entero, con sus
@@ -546,6 +643,9 @@ mod tests {
 
     #[test]
     fn content_types() {
+        let is_webhook = |request: request::Builder| {
+            webhook_format(&request.body(()).unwrap().into_parts().0).is_ok()
+        };
         for (expected, values) in [
             (
                 true,
@@ -589,14 +689,15 @@ mod tests {
             ),
         ] {
             for value in values {
-                let mut headers = HeaderMap::new();
-                headers.insert(CONTENT_TYPE, value.parse().unwrap());
-                assert_eq!(is_json_or_form(&headers), expected, "{value}");
-                headers.append(CONTENT_TYPE, value.parse().unwrap());
-                assert!(!is_json_or_form(&headers), "{value} dos veces");
+                let request = Request::post("/").header(CONTENT_TYPE, *value);
+                let twice = Request::post("/")
+                    .header(CONTENT_TYPE, *value)
+                    .header(CONTENT_TYPE, *value);
+                assert_eq!(is_webhook(request), expected, "{value}");
+                assert!(!is_webhook(twice), "{value} dos veces");
             }
         }
-        assert!(!is_json_or_form(&HeaderMap::new()));
+        assert!(!is_webhook(Request::post("/")));
     }
 
     #[test]

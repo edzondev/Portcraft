@@ -53,7 +53,7 @@ use hyper::{
     server::conn::{http1, http2},
     service::{Service, service_fn},
 };
-use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use rustls::ServerConfig;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy_bidirectional, join, split},
@@ -290,7 +290,8 @@ async fn serve(
     let _ = stream.set_nodelay(true);
     let tunnel = OnceLock::new();
     let service = service_fn(|request| Box::pin(forwarder.forward(request, &tunnel)));
-    let Some((stream, early)) = serve_http1(stream, service, None, &mut stopping).await else {
+    let Some((stream, early)) = serve_http1(&http1_server(), stream, service, &mut stopping).await
+    else {
         return;
     };
     let Some(tunnel) = tunnel.into_inner() else {
@@ -457,7 +458,8 @@ async fn serve_tunneled<I>(
     let websocket = OnceLock::new();
     let service =
         service_fn(|request| Box::pin(forwarder.forward_tunneled(request, target, &websocket)));
-    let Some((stream, early)) = serve_http1(stream, service, None, stopping).await else {
+    let Some((stream, early)) = serve_http1(&http1_server(), stream, service, stopping).await
+    else {
         return;
     };
     match websocket.into_inner() {
@@ -466,15 +468,19 @@ async fn serve_tunneled<I>(
     }
 }
 
+/// Lo que comparten el proxy y el receptor de webhooks al hablar HTTP/1.
+fn http1_server() -> http1::Builder {
+    let mut server = http1::Builder::new();
+    server.preserve_header_case(true).auto_date_header(false);
+    server
+}
+
 /// Atiende peticiones hasta que la conexión no admite más. La devuelve sin cerrar, con los bytes
 /// que sobraron, salvo que el cliente se haya ido o el proxy se esté cerrando.
-///
-/// Con `idle_timeout`, corta al cliente que tarde más en enviar las cabeceras de cada petición, y
-/// cuenta también el tiempo que pase sin empezarla.
 async fn serve_http1<I, S>(
+    server: &http1::Builder,
     stream: I,
     service: S,
-    idle_timeout: Option<Duration>,
     stopping: &mut watch::Receiver<()>,
 ) -> Option<(I, Bytes)>
 where
@@ -482,12 +488,7 @@ where
     S: Service<Request<Incoming>, Response = Response<ResponseBody>, Error = Infallible> + Unpin,
     S::Future: Unpin,
 {
-    let mut builder = http1::Builder::new();
-    builder.preserve_header_case(true).auto_date_header(false);
-    if let Some(limit) = idle_timeout {
-        builder.timer(TokioTimer::new()).header_read_timeout(limit);
-    }
-    let mut connection = builder.serve_connection(TokioIo::new(stream), service);
+    let mut connection = server.serve_connection(TokioIo::new(stream), service);
     let served = select! {
         served = poll_fn(|cx| connection.poll_without_shutdown(cx)) => Some(served),
         _ = stopping.changed() => None,
