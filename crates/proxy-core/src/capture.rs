@@ -7,7 +7,8 @@
 //!
 //! Solo se capturan las peticiones que el proxy ve y reenvía, y las que se repiten desde la captura.
 //! No aparecen las que rechaza por su cuenta, los túneles `CONNECT` sin interceptar ni los clientes
-//! que no aceptan su certificado.
+//! que no aceptan su certificado. Del receptor de webhooks se captura cada petición, también las que
+//! rechaza.
 //!
 //! Ningún método necesita un runtime de Tokio, así que se pueden llamar desde el ejecutor de GPUI.
 
@@ -36,19 +37,23 @@ pub(crate) use body::{Source, Tap, to_usize};
 use messages::MessageLog;
 pub use messages::{Direction, MessageKind, StreamMessage, StreamMessages};
 use redact::Masker;
+pub(crate) use redact::is_json_or_form;
 use storage::Storage;
 
 /// Texto que sustituye a lo que se tapa en las cabeceras y en las URL.
 pub const REDACTED: &str = "[REDACTADO]";
 
 /// Cabeceras cuyo valor da acceso a una cuenta. `HeaderName` siempre está en minúsculas.
-const SECRET_HEADERS: [&str; 6] = [
+const SECRET_HEADERS: [&str; 8] = [
     "authorization",
     "proxy-authorization",
     "cookie",
     "set-cookie",
     "x-api-key",
     "api-key",
+    // La contraseña de un webhook va tal cual; las firmas de otros servicios no la revelan.
+    "x-gitlab-token",
+    "x-telegram-bot-api-secret-token",
 ];
 
 /// Cabeceras con una URL, que puede llevar los mismos secretos que la de la petición.

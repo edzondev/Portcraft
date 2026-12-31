@@ -18,6 +18,8 @@ ring = { version = "0.17", default-features = false }
 rusqlite.workspace = true
 rustls.workspace = true
 rustls-native-certs.workspace = true
+# Solo para ver si otro programa ya usa un puerto; tokio ya lo trae.
+socket2 = "0.6"
 tokio.workspace = true
 tokio-rustls.workspace = true
 tokio-tungstenite.workspace = true

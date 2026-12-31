@@ -8,7 +8,8 @@
 //! WebSocket no van comprimidos aunque los dos extremos sepan hacerlo, y uno de más de 64 MB cierra
 //! la conexión.
 //!
-//! Una petición capturada se puede volver a enviar con [`replay()`].
+//! Una petición capturada se puede volver a enviar con [`replay()`]. Un [`WebhookReceiver`] captura
+//! además los webhooks que se envíen a este equipo.
 
 // Un panic provocado por datos de red corta la conexión sin un error que mostrar al usuario.
 #![cfg_attr(
@@ -31,6 +32,7 @@ mod origin;
 mod replay;
 mod tls;
 mod trust;
+mod webhook;
 mod websocket;
 
 use std::{
@@ -51,7 +53,7 @@ use hyper::{
     server::conn::{http1, http2},
     service::{Service, service_fn},
 };
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use rustls::ServerConfig;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy_bidirectional, join, split},
@@ -73,6 +75,7 @@ use forward::{Forwarder, ResponseBody, Target, Tunnel};
 pub use replay::{ReplayBody, ReplayConfig, ReplayError, ReplayRequest, Replayed, replay};
 pub use tls::HttpsConfig;
 pub use trust::{install_ca, is_ca_installed, uninstall_all_cas, uninstall_ca, user_declined};
+pub use webhook::{WebhookConfig, WebhookReceiver};
 
 /// Tiempo que tienen las respuestas en curso para terminar al cerrar. Un stream SSE no acaba nunca.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
@@ -287,7 +290,7 @@ async fn serve(
     let _ = stream.set_nodelay(true);
     let tunnel = OnceLock::new();
     let service = service_fn(|request| Box::pin(forwarder.forward(request, &tunnel)));
-    let Some((stream, early)) = serve_http1(stream, service, &mut stopping).await else {
+    let Some((stream, early)) = serve_http1(stream, service, None, &mut stopping).await else {
         return;
     };
     let Some(tunnel) = tunnel.into_inner() else {
@@ -454,7 +457,7 @@ async fn serve_tunneled<I>(
     let websocket = OnceLock::new();
     let service =
         service_fn(|request| Box::pin(forwarder.forward_tunneled(request, target, &websocket)));
-    let Some((stream, early)) = serve_http1(stream, service, stopping).await else {
+    let Some((stream, early)) = serve_http1(stream, service, None, stopping).await else {
         return;
     };
     match websocket.into_inner() {
@@ -465,9 +468,13 @@ async fn serve_tunneled<I>(
 
 /// Atiende peticiones hasta que la conexión no admite más. La devuelve sin cerrar, con los bytes
 /// que sobraron, salvo que el cliente se haya ido o el proxy se esté cerrando.
+///
+/// Con `idle_timeout`, corta al cliente que tarde más en enviar las cabeceras de cada petición, y
+/// cuenta también el tiempo que pase sin empezarla.
 async fn serve_http1<I, S>(
     stream: I,
     service: S,
+    idle_timeout: Option<Duration>,
     stopping: &mut watch::Receiver<()>,
 ) -> Option<(I, Bytes)>
 where
@@ -475,10 +482,12 @@ where
     S: Service<Request<Incoming>, Response = Response<ResponseBody>, Error = Infallible> + Unpin,
     S::Future: Unpin,
 {
-    let mut connection = http1::Builder::new()
-        .preserve_header_case(true)
-        .auto_date_header(false)
-        .serve_connection(TokioIo::new(stream), service);
+    let mut builder = http1::Builder::new();
+    builder.preserve_header_case(true).auto_date_header(false);
+    if let Some(limit) = idle_timeout {
+        builder.timer(TokioTimer::new()).header_read_timeout(limit);
+    }
+    let mut connection = builder.serve_connection(TokioIo::new(stream), service);
     let served = select! {
         served = poll_fn(|cx| connection.poll_without_shutdown(cx)) => Some(served),
         _ = stopping.changed() => None,

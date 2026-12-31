@@ -4722,6 +4722,7 @@ dependencies = [
  "rusqlite",
  "rustls",
  "rustls-native-certs",
+ "socket2",
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite",
