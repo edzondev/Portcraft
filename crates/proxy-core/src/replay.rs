@@ -7,7 +7,6 @@ use std::{
     convert::Infallible,
     error::Error,
     fmt, mem,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     ops::Range,
     pin::Pin,
     sync::Arc,
@@ -37,6 +36,7 @@ use crate::{
         Forwarder, Target, check_handshake, has_transfer_coding, host_header, opens_websocket,
         prepare,
     },
+    origin::ToReceiver,
     tls::origin_config,
 };
 
@@ -97,7 +97,7 @@ pub struct ReplayRequest {
     /// El que ya recibió lo que lleva: el de la captura o, si sigue una redirección, el que la envió.
     /// Falta si la captura no tiene una URL válida, y entonces cualquier destino es otro.
     origin: Option<Origin>,
-    /// El receptor de webhooks que la recibió, si es un webhook.
+    /// El receptor de webhooks para el que era, si es un webhook.
     receiver: Option<Origin>,
 }
 
@@ -174,8 +174,9 @@ pub struct Replayed {
 /// otra. Necesita un runtime de Tokio.
 ///
 /// Un webhook vuelve a su receptor, que tiene que guardar lo que recibe en `captures` y seguir en
-/// marcha en el mismo puerto. De un receptor no se sigue ninguna redirección: manda todas las rutas al
-/// mismo destino, que recibiría otra vez lo mismo.
+/// marcha en el mismo puerto. Si se detiene antes de conectar con él, no se envía nada y el
+/// intercambio queda como fallido, aunque otro receptor ocupe su puerto. De un receptor no se sigue
+/// ninguna redirección: manda todas las rutas al mismo destino, que recibiría otra vez lo mismo.
 ///
 /// [`CaptureStore::clear`] no la detiene, pero desde entonces ya no captura nada.
 pub async fn replay(
@@ -185,12 +186,14 @@ pub async fn replay(
     mut stopping: watch::Receiver<()>,
 ) -> Result<Replayed, ReplayError> {
     let (mut destination, mut message) = request.build()?;
-    let on_receiver = destination
-        .local_port()
-        .is_some_and(|port| captures.is_receiving(port));
-    if let Some(port) = request.receiver().filter(|_| !on_receiver) {
-        return Err(ReplayError::ReceiverOff(port));
-    }
+    let receiver = match request.receiver() {
+        None => None,
+        Some(port) => {
+            let mut receivers = captures.receivers().into_iter();
+            let receiver = receivers.find(|receiver| receiver.port() == port);
+            Some(receiver.ok_or(ReplayError::ReceiverOff(port))?)
+        }
+    };
     // El esquema no cambia: una redirección que lo haga sale del origen.
     let origin_tls = match destination.target.scheme {
         Scheme::Http => None,
@@ -203,7 +206,8 @@ pub async fn replay(
         response_timeout: config.response_timeout,
         ..ProxyConfig::default()
     };
-    let forwarder = Forwarder::new(&limits, origin_tls, captures.clone());
+    let is_webhook = receiver.is_some();
+    let forwarder = Forwarder::new(&limits, origin_tls, captures.clone(), receiver);
 
     let mut first = None;
     let mut redirects = 0;
@@ -215,7 +219,8 @@ pub async fn replay(
             Some(request.original),
         );
         let first = *first.get_or_insert(exchange.id());
-        if on_receiver {
+        if is_webhook {
+            // Aunque no llegue a conectar.
             exchange.mark_to_receiver();
         }
         let ended = exchange.ended();
@@ -229,10 +234,14 @@ pub async fn replay(
         .await;
         // La petición la suelta la tarea de su conexión. Hasta entonces, el intercambio sigue en curso.
         let _ = timeout(RELEASE_MARGIN, ended).await;
-        let Some(next) = response.and_then(|response| request.redirected(&response)) else {
+        let Some(response) = response else {
             break (first, None);
         };
-        if on_receiver && next.other_origin().is_none() {
+        let Some(next) = request.redirected(&response) else {
+            break (first, None);
+        };
+        let from_receiver = response.extensions.get::<ToReceiver>().is_some();
+        if from_receiver && next.other_origin().is_none() {
             break (first, None);
         }
         // No tiene permiso para salir de su origen, aunque la primera sí lo tuviera.
@@ -721,17 +730,6 @@ impl Destination {
             .port_u16()
             .unwrap_or_else(|| self.target.usual_port());
         (*scheme, authority.host().to_ascii_lowercase(), port)
-    }
-
-    /// El puerto, si es HTTP y va a una de las direcciones en las que escucha un receptor de webhooks.
-    fn local_port(&self) -> Option<u16> {
-        let (scheme, host, port) = self.origin();
-        let ip = host.trim_start_matches('[').trim_end_matches(']');
-        let is_local = host.trim_end_matches('.') == "localhost"
-            || [Ipv4Addr::LOCALHOST.into(), Ipv6Addr::LOCALHOST.into()]
-                .map(|local: IpAddr| Ok(local))
-                .contains(&ip.parse());
-        (scheme == Scheme::Http && is_local).then_some(port)
     }
 }
 

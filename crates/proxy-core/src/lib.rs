@@ -73,6 +73,7 @@ pub use capture::{
     StreamKind, StreamMessage, StreamMessages,
 };
 use forward::{Forwarder, ResponseBody, Target, Tunnel};
+use origin::Dialed;
 pub use replay::{ReplayBody, ReplayConfig, ReplayError, ReplayRequest, Replayed, replay};
 pub use tls::HttpsConfig;
 pub use trust::{install_ca, is_ca_installed, uninstall_all_cas, uninstall_ca, user_declined};
@@ -220,7 +221,7 @@ async fn accept_with(
     let (stop, stopping) = watch::channel(());
     let accept_loop = tokio::spawn(accept_loop(
         Arc::clone(listener),
-        Forwarder::new(config, origin_tls, captures.clone()),
+        Forwarder::new(config, origin_tls, captures.clone(), None),
         config.max_connections,
         config.connect_timeout,
         stopping,
@@ -315,7 +316,7 @@ async fn serve(
         Tunnel::Detect(authority, origin) => {
             detect(client, authority, origin, &forwarder, &mut stopping).await;
         }
-        Tunnel::Bypass(origin) => copy(client, origin, &mut stopping).await,
+        Tunnel::Bypass(origin) => copy(client, origin.stream, &mut stopping).await,
         Tunnel::WebSocket(websocket) => websocket.relay(client, &mut stopping).await,
     }
 }
@@ -380,7 +381,7 @@ async fn intercept<C>(
 async fn detect<C>(
     mut client: C,
     authority: Authority,
-    origin: TcpStream,
+    origin: Dialed,
     forwarder: &Forwarder,
     stopping: &mut watch::Receiver<()>,
 ) where
@@ -388,12 +389,12 @@ async fn detect<C>(
 {
     let mut early = Vec::new();
     let websocket = select! {
-        websocket = starts_websocket(&mut client, &mut early, &origin) => websocket,
+        websocket = starts_websocket(&mut client, &mut early, &origin.stream) => websocket,
         _ = stopping.changed() => return,
     };
     let client = unread(client, early.into());
     if !websocket {
-        return copy(client, origin, stopping).await;
+        return copy(client, origin.stream, stopping).await;
     }
     let forwarder = forwarder.starting_with(origin);
     let target = Target {

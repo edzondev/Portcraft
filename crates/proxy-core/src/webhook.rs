@@ -160,8 +160,7 @@ impl WebhookReceiver {
                 "el destino de los webhooks no puede ser el propio receptor",
             ));
         }
-        let port = local_addrs.first().map_or(0, SocketAddr::port);
-        let receiving = captures.receiving(port);
+        let receiving = captures.receiving(&local_addrs);
         let (stop, stopping) = watch::channel(());
         Ok(Self {
             local_addrs,

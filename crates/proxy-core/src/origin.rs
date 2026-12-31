@@ -26,6 +26,8 @@ use tokio::{
 use tokio_rustls::TlsConnector;
 use tower_service::Service;
 
+use crate::capture::{CaptureStore, Receiver};
+
 type BoxError = Box<dyn Error + Send + Sync>;
 
 #[derive(Clone)]
@@ -36,14 +38,33 @@ pub(crate) struct OriginConnector {
     connect_timeout: Duration,
     write_timeout: Duration,
     /// Conexión ya abierta que se usa la próxima vez, en lugar de abrir otra.
-    open: Arc<Mutex<Option<TcpStream>>>,
+    open: Arc<Mutex<Option<Dialed>>>,
+    /// Sabe qué receptores de webhooks están en marcha.
+    captures: CaptureStore,
+    /// Si está, no se envía nada a nadie más.
+    only: Option<Receiver>,
 }
+
+/// Una conexión TCP recién abierta.
+#[derive(Debug)]
+pub(crate) struct Dialed {
+    pub(crate) stream: TcpStream,
+    /// Es con un receptor de webhooks: ver [`ToReceiver`].
+    to_receiver: bool,
+}
+
+/// Lo llevan las conexiones con un receptor de webhooks, sea cual sea el nombre del host. También si
+/// empezó o se paró mientras se conectaba: quien ocupe después su puerto no debe recibir lo mismo.
+#[derive(Clone)]
+pub(crate) struct ToReceiver;
 
 impl OriginConnector {
     pub(crate) fn new(
         connect_timeout: Duration,
         write_timeout: Duration,
         tls: Option<Arc<ClientConfig>>,
+        captures: CaptureStore,
+        only: Option<Receiver>,
     ) -> Self {
         let mut http = HttpConnector::new();
         http.set_nodelay(true);
@@ -55,42 +76,73 @@ impl OriginConnector {
             connect_timeout,
             write_timeout,
             open: Arc::default(),
+            captures,
+            only,
         }
     }
 
-    /// Un conector aparte que empieza por usar `stream`. Quien lo reciba solo puede hablar con ese
+    /// Un conector aparte que empieza por usar `origin`. Quien lo reciba solo puede hablar con ese
     /// origen.
-    pub(crate) fn starting_with(&self, stream: TcpStream) -> Self {
+    pub(crate) fn starting_with(&self, origin: Dialed) -> Self {
         Self {
-            open: Arc::new(Mutex::new(Some(stream))),
+            open: Arc::new(Mutex::new(Some(origin))),
             ..self.clone()
         }
     }
 
     /// Conexión TCP sin más, para los túneles que no se interceptan.
-    pub(crate) async fn dial(&self, uri: Uri) -> Result<TcpStream, BoxError> {
+    pub(crate) async fn dial(&self, uri: Uri) -> Result<Dialed, BoxError> {
         let open = self
             .open
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
-        match open {
-            Some(stream) => Ok(stream),
-            None => Ok(self.http.clone().call(uri).await?.into_inner()),
+        if let Some(open) = open {
+            return Ok(open);
         }
+        let before = self.captures.receivers();
+        let stream = self.http.clone().call(uri).await?.into_inner();
+        let after = self.captures.receivers();
+        // Solo falla si la conexión ya se cortó.
+        let peer = stream.peer_addr().ok();
+        let is_peer = |receiver: &Receiver| peer.is_some_and(|peer| receiver.listens_on(peer));
+        if let Some(only) = &self.only {
+            // Si sigue en marcha desde antes de conectar, nadie más ha podido tener su puerto.
+            let is_running =
+                |receivers: &[Receiver]| receivers.iter().any(|receiver| receiver.is(only));
+            if !(is_peer(only) && is_running(&before) && is_running(&after)) {
+                return Err(
+                    "el receptor de webhooks se detuvo antes de recibirla, y no se envió".into(),
+                );
+            }
+        }
+        Ok(Dialed {
+            to_receiver: before.iter().chain(&after).any(is_peer),
+            stream,
+        })
     }
 
-    async fn connect(self, uri: Uri) -> Result<TokioIo<Box<dyn OriginStream>>, BoxError> {
+    async fn connect(self, uri: Uri) -> Result<OriginConnection, BoxError> {
         let https = uri.scheme() == Some(&Scheme::HTTPS);
         let host = uri.host().unwrap_or_default().trim_matches(['[', ']']);
         let server_name = ServerName::try_from(host.to_owned());
+        let Dialed {
+            stream,
+            to_receiver,
+        } = self.dial(uri).await?;
+        let connection = |stream| {
+            TokioIo::new(Origin {
+                stream,
+                to_receiver,
+            })
+        };
         let stream = Guarded {
-            inner: self.dial(uri).await?,
+            inner: stream,
             write_timeout: self.write_timeout,
             stalled: None,
         };
         if !https {
-            return Ok(TokioIo::new(Box::new(stream)));
+            return Ok(connection(Box::new(stream)));
         }
         let tls = self.tls.ok_or("no está configurada la salida por HTTPS")?;
         let stream = timeout(self.connect_timeout, tls.connect(server_name?, stream))
@@ -101,12 +153,12 @@ impl OriginConnector {
                     format!("el origen no completó el TLS en {:?}", self.connect_timeout),
                 )
             })??;
-        Ok(TokioIo::new(Box::new(stream)))
+        Ok(connection(Box::new(stream)))
     }
 }
 
 impl Service<Uri> for OriginConnector {
-    type Response = TokioIo<Box<dyn OriginStream>>;
+    type Response = OriginConnection;
     type Error = BoxError;
     type Future = Pin<Box<dyn Future<Output = Result<Self::Response, BoxError>> + Send>>;
 
@@ -119,14 +171,65 @@ impl Service<Uri> for OriginConnector {
     }
 }
 
+type OriginConnection = TokioIo<Origin>;
+
 /// Conexión con el origen, con o sin TLS.
-pub(crate) trait OriginStream: AsyncRead + AsyncWrite + Send + Unpin {}
+pub(crate) struct Origin {
+    stream: Box<dyn OriginStream>,
+    to_receiver: bool,
+}
+
+trait OriginStream: AsyncRead + AsyncWrite + Send + Unpin {}
 
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> OriginStream for T {}
 
-impl Connection for Box<dyn OriginStream> {
+impl Connection for Origin {
     fn connected(&self) -> Connected {
-        Connected::new()
+        if self.to_receiver {
+            Connected::new().extra(ToReceiver)
+        } else {
+            Connected::new()
+        }
+    }
+}
+
+impl AsyncWrite for Origin {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
+impl AsyncRead for Origin {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buf)
     }
 }
 

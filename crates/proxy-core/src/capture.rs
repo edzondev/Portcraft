@@ -21,6 +21,7 @@ mod storage;
 use std::{
     collections::VecDeque,
     env, fmt, io,
+    net::SocketAddr,
     path::PathBuf,
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError,
@@ -279,8 +280,8 @@ struct Inner {
     storage: Storage,
     recent: Mutex<Recent>,
     events: broadcast::Sender<CaptureEvent>,
-    /// Puertos de los receptores de webhooks en marcha que guardan aquí lo que reciben.
-    receivers: Mutex<Vec<u16>>,
+    /// Los receptores de webhooks en marcha que guardan aquí lo que reciben.
+    receivers: Mutex<Vec<Receiver>>,
 }
 
 /// Entradas ordenadas por id: se añaden al final y se expulsan por el principio.
@@ -299,23 +300,42 @@ struct Entry {
     detail: ExchangeDetail,
     /// `None` cuando la entrada sale del store: nadie podría ver los mensajes que lleguen después.
     messages: Option<MessageLog>,
-    /// Si la recibió un receptor de webhooks: es un webhook o la repetición de uno.
+    /// Si es para un receptor de webhooks, tanto si la capturó él como quien se la envió: el proxy o
+    /// una repetición.
     to_receiver: bool,
 }
 
-/// Un receptor de webhooks en marcha. Deja de constar al soltarlo.
+/// Un receptor de webhooks y las direcciones en las que escucha. Otro que las ocupe después no es el
+/// mismo.
+#[derive(Clone, Debug)]
+pub(crate) struct Receiver(Arc<[SocketAddr]>);
+
+impl Receiver {
+    pub(crate) fn listens_on(&self, addr: SocketAddr) -> bool {
+        self.0.contains(&addr)
+    }
+
+    /// El mismo en todas sus direcciones.
+    pub(crate) fn port(&self) -> u16 {
+        self.0.first().map_or(0, SocketAddr::port)
+    }
+
+    pub(crate) fn is(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+/// Mantiene un receptor entre los que están en marcha. Tiene que durar menos que sus puertos: así, si
+/// consta antes y después de conectar con una dirección suya, la conexión es con él.
 #[derive(Debug)]
 pub(crate) struct Receiving {
     store: CaptureStore,
-    port: u16,
+    receiver: Receiver,
 }
 
 impl Drop for Receiving {
     fn drop(&mut self) {
-        let mut ports = lock(&self.store.0.receivers);
-        if let Some(index) = ports.iter().position(|port| *port == self.port) {
-            ports.swap_remove(index);
-        }
+        lock(&self.store.0.receivers).retain(|receiver| !receiver.is(&self.receiver));
     }
 }
 
@@ -384,21 +404,22 @@ impl CaptureStore {
         Some(messages)
     }
 
-    /// Anota que un receptor de webhooks escucha en `port`.
-    pub(crate) fn receiving(&self, port: u16) -> Receiving {
-        lock(&self.0.receivers).push(port);
+    /// Anota que un receptor de webhooks ya escucha en estas direcciones.
+    pub(crate) fn receiving(&self, addrs: &[SocketAddr]) -> Receiving {
+        let receiver = Receiver(addrs.into());
+        lock(&self.0.receivers).push(receiver.clone());
         Receiving {
             store: self.clone(),
-            port,
+            receiver,
         }
     }
 
-    /// Si ahora mismo escucha en `port` un receptor de webhooks.
-    pub(crate) fn is_receiving(&self, port: u16) -> bool {
-        lock(&self.0.receivers).contains(&port)
+    /// Los receptores de webhooks que están ahora en marcha.
+    pub(crate) fn receivers(&self) -> Vec<Receiver> {
+        lock(&self.0.receivers).clone()
     }
 
-    /// Si un intercambio lo recibió un receptor de webhooks. `None` si ya se descartó.
+    /// Si un intercambio era para un receptor de webhooks. `None` si ya se descartó.
     pub(crate) fn went_to_receiver(&self, id: ExchangeId) -> Option<bool> {
         self.entry(id).map(|entry| lock(&entry).to_receiver)
     }
@@ -693,7 +714,7 @@ impl Exchange {
         }
     }
 
-    /// La petición va a un receptor de webhooks.
+    /// La petición es para un receptor de webhooks.
     pub(crate) fn mark_to_receiver(&self) {
         lock(&self.entry).to_receiver = true;
     }

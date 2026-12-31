@@ -183,7 +183,24 @@ fn only_what_the_receiver_gets_is_a_webhook(cx: &mut TestAppContext) {
         assert_eq!(traffic.visible, [0, 3]);
         traffic.set_scope(Scope::Hook("/pagos".to_owned()));
         assert_eq!(traffic.visible, [0]);
+        traffic.only_hooks = false;
+        traffic.set_scope(Scope::All);
     });
+
+    // Las dos filas llevan lo mismo, y a otro programa que ocupe el puerto no le llega ninguna.
+    let ids: Vec<_> = rows(&mut app, 4).iter().map(|row| row.id).collect();
+    app.click(STOP);
+    app.until("el receptor apagado", |app| app.button(START));
+    let other = app.wait(TcpListener::bind(("127.0.0.1", port))).unwrap();
+    for id in &ids[2..] {
+        app.edit(*id);
+        assert!(app.button(RECEIVER_OFF).is_some());
+        app.click("Send");
+        app.read(|studio| assert!(studio.replay.is_none()));
+        app.cx.simulate_keystrokes("escape");
+    }
+    assert!(app.wait(async { timeout(Duration::ZERO, other.accept()).await.is_err() }));
+    assert_eq!(rows(&mut app, 4).len(), 4);
     app.close();
 }
 
