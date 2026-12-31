@@ -257,27 +257,63 @@ pub(super) enum BodyRedaction {
     Impossible,
 }
 
-pub(super) fn body(headers: &HeaderMap) -> BodyRedaction {
-    let (mut json, mut form) = (false, false);
-    for name in content_types(headers) {
-        // También `application/problem+json` y `application/x-ndjson`. Los eventos SSE suelen
-        // llevar JSON.
-        json |= name.ends_with(b"json") || name == EVENT_STREAM;
-        form |= name == b"application/x-www-form-urlencoded";
-    }
-    let state = match (json, form) {
-        (false, false) => return BodyRedaction::Unneeded,
-        (true, false) if !is_compressed(headers) => State::Json(Json::Outside),
-        (false, true) if !is_compressed(headers) => State::Form(Form::Name),
-        _ => return BodyRedaction::Impossible,
-    };
-    BodyRedaction::Mask(Masker::new(state))
+/// Lo que dicen de un cuerpo las cabeceras con las que salió. Va aparte de ellas porque `Connection`
+/// puede nombrarlas, y entonces no llegan a quien captura o repite el cuerpo.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct BodyFormat {
+    json: bool,
+    form: bool,
+    is_event_stream: bool,
+    is_compressed: bool,
 }
 
-const EVENT_STREAM: &[u8] = b"text/event-stream";
+impl BodyFormat {
+    pub(crate) fn of(headers: &HeaderMap) -> Self {
+        let mut format = Self {
+            is_compressed: is_compressed(headers),
+            ..Self::default()
+        };
+        for name in content_types(headers) {
+            let is_event_stream = name == b"text/event-stream";
+            format.is_event_stream |= is_event_stream;
+            // También `application/problem+json` y `application/x-ndjson`. Los eventos SSE suelen
+            // llevar JSON.
+            format.json |= name.ends_with(b"json") || is_event_stream;
+            format.form |= name == b"application/x-www-form-urlencoded";
+        }
+        format
+    }
 
-pub(super) fn is_event_stream(headers: &HeaderMap) -> bool {
-    content_types(headers).any(|name| name == EVENT_STREAM)
+    /// El del cuerpo que se envía en lugar de este con `headers`. Si no dicen su tipo, es el mismo.
+    pub(crate) fn replaced_with(self, headers: &HeaderMap) -> Self {
+        let sent = Self::of(headers);
+        if headers.contains_key(CONTENT_TYPE) {
+            return sent;
+        }
+        Self {
+            is_compressed: sent.is_compressed,
+            ..self
+        }
+    }
+
+    pub(super) fn is_event_stream(self) -> bool {
+        self.is_event_stream
+    }
+
+    /// Se pueden separar sus eventos.
+    pub(super) fn has_readable_events(self) -> bool {
+        self.is_event_stream && !self.is_compressed
+    }
+
+    pub(super) fn redaction(self) -> BodyRedaction {
+        let state = match (self.json, self.form) {
+            (false, false) => return BodyRedaction::Unneeded,
+            (true, false) if !self.is_compressed => State::Json(Json::Outside),
+            (false, true) if !self.is_compressed => State::Form(Form::Name),
+            _ => return BodyRedaction::Impossible,
+        };
+        BodyRedaction::Mask(Masker::new(state))
+    }
 }
 
 /// Tipos que anuncian las cabeceras, en minúsculas y sin parámetros.
@@ -300,7 +336,7 @@ fn content_types(headers: &HeaderMap) -> impl Iterator<Item = Vec<u8>> {
 }
 
 /// Lo que solo se comprime para la transferencia cuenta igual: la copia se hace antes de deshacerlo.
-pub(super) fn is_compressed(headers: &HeaderMap) -> bool {
+fn is_compressed(headers: &HeaderMap) -> bool {
     has_transfer_coding(headers)
         || headers
             .get_all(CONTENT_ENCODING)
@@ -507,7 +543,7 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, content_type.parse().unwrap());
         let whole = {
-            let BodyRedaction::Mask(mut masker) = super::body(&headers) else {
+            let BodyRedaction::Mask(mut masker) = BodyFormat::of(&headers).redaction() else {
                 panic!("{content_type} no se tapa");
             };
             let mut data = body.as_bytes().to_vec();
@@ -515,7 +551,7 @@ mod tests {
             data
         };
         // La red puede cortar el cuerpo en cualquier punto.
-        let BodyRedaction::Mask(mut masker) = super::body(&headers) else {
+        let BodyRedaction::Mask(mut masker) = BodyFormat::of(&headers).redaction() else {
             unreachable!()
         };
         let mut bytes = body.as_bytes().to_vec();
@@ -792,7 +828,7 @@ mod tests {
             if let Some(encoding) = encoding {
                 headers.insert(CONTENT_ENCODING, encoding.parse().unwrap());
             }
-            match super::body(&headers) {
+            match BodyFormat::of(&headers).redaction() {
                 BodyRedaction::Unneeded => "guardar",
                 BodyRedaction::Impossible => "descartar",
                 BodyRedaction::Mask(masker) => match masker.state {
@@ -828,7 +864,10 @@ mod tests {
             let mut headers = HeaderMap::new();
             headers.insert(CONTENT_TYPE, JSON.parse().unwrap());
             headers.insert(TRANSFER_ENCODING, coding.parse().unwrap());
-            let impossible = matches!(super::body(&headers), BodyRedaction::Impossible);
+            let impossible = matches!(
+                BodyFormat::of(&headers).redaction(),
+                BodyRedaction::Impossible
+            );
             assert_eq!(impossible, expected, "{coding}");
         }
     }

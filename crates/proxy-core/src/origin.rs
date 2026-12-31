@@ -26,7 +26,7 @@ use tokio::{
 use tokio_rustls::TlsConnector;
 use tower_service::Service;
 
-use crate::capture::{CaptureStore, Receiver};
+use crate::capture::{CaptureStore, Link, Receiver};
 
 type BoxError = Box<dyn Error + Send + Sync>;
 
@@ -56,14 +56,16 @@ pub(crate) enum Purpose {
 #[derive(Debug)]
 pub(crate) struct Dialed {
     pub(crate) stream: TcpStream,
-    /// Es con un receptor de webhooks: ver [`ToReceiver`].
-    to_receiver: bool,
+    /// Si es con un receptor de webhooks.
+    to_receiver: Option<ToReceiver>,
 }
 
 /// Lo llevan las conexiones con un receptor de webhooks, sea cual sea el nombre del host. También si
 /// empezó o se paró mientras se conectaba: quien ocupe después su puerto no debe recibir lo mismo.
-#[derive(Clone)]
-pub(crate) struct ToReceiver;
+///
+/// Las de una repetición llevan además lo que comparten con él, si está en marcha.
+#[derive(Clone, Debug)]
+pub(crate) struct ToReceiver(pub(crate) Option<Arc<Link>>);
 
 impl OriginConnector {
     pub(crate) fn new(
@@ -123,14 +125,17 @@ impl OriginConnector {
                 );
             }
         }
-        if matches!(self.purpose, Purpose::Replay(_)) {
-            for receiver in after.iter().filter(|receiver| is_peer(receiver)) {
-                receiver.expect_replay(stream.local_addr()?);
-            }
-        }
+        let to_receiver = if before.iter().chain(&after).any(is_peer) {
+            Some(ToReceiver(match self.purpose {
+                Purpose::Proxy => None,
+                Purpose::Replay(_) => self.captures.announce(&stream, true)?,
+            }))
+        } else {
+            None
+        };
         Ok(Dialed {
-            to_receiver: before.iter().chain(&after).any(is_peer),
             stream,
+            to_receiver,
         })
     }
 
@@ -188,7 +193,7 @@ type OriginConnection = TokioIo<Origin>;
 /// Conexión con el origen, con o sin TLS.
 pub(crate) struct Origin {
     stream: Box<dyn OriginStream>,
-    to_receiver: bool,
+    to_receiver: Option<ToReceiver>,
 }
 
 trait OriginStream: AsyncRead + AsyncWrite + Send + Unpin {}
@@ -197,10 +202,9 @@ impl<T: AsyncRead + AsyncWrite + Send + Unpin> OriginStream for T {}
 
 impl Connection for Origin {
     fn connected(&self) -> Connected {
-        if self.to_receiver {
-            Connected::new().extra(ToReceiver)
-        } else {
-            Connected::new()
+        match &self.to_receiver {
+            Some(to_receiver) => Connected::new().extra(to_receiver.clone()),
+            None => Connected::new(),
         }
     }
 }

@@ -31,7 +31,7 @@ use url::Url;
 
 use crate::{
     CaptureStore, CapturedBody, ExchangeId, Header, Protocol, ProxyConfig, REDACTED, Scheme,
-    capture::{Exchange, Source, remove_credentials, to_usize},
+    capture::{BodyFormat, Exchange, Source, Tap, remove_credentials, to_usize},
     forward::{
         Forwarder, Target, check_handshake, has_transfer_coding, host_header, opens_websocket,
         prepare, tap,
@@ -99,6 +99,8 @@ pub struct ReplayRequest {
     origin: Option<Origin>,
     /// El receptor de webhooks para el que era, si es un webhook.
     receiver: Option<Origin>,
+    /// El del cuerpo de la captura. Puede que `headers` no lo diga, y hay que tapar lo que se complete.
+    format: BodyFormat,
 }
 
 /// Cuerpo de una petición que se va a repetir.
@@ -225,10 +227,11 @@ pub async fn replay(
             // Aunque no llegue a conectar.
             exchange.mark_to_receiver();
         }
+        let format = request.format.replaced_with(message.headers());
         let ended = exchange.ended();
         let response = receive(
             &forwarder,
-            message,
+            tap(message, format, &exchange),
             exchange,
             config.response_timeout,
             &mut stopping,
@@ -263,13 +266,12 @@ pub async fn replay(
 /// era un stream.
 async fn receive(
     forwarder: &Forwarder,
-    message: Request<Source>,
+    message: Request<Tap>,
     exchange: Arc<Exchange>,
     idle_timeout: Duration,
     stopping: &mut watch::Receiver<()>,
 ) -> Option<response::Parts> {
     let requested = message.headers().clone();
-    let message = tap(message, &exchange);
     let sent = select! {
         sent = forwarder.send(message, &exchange) => sent.map_err(|(_, reason)| reason),
         _ = stopping.changed() => Err(STOPPED.to_owned()),
@@ -330,6 +332,7 @@ impl ReplayRequest {
     pub async fn new(captures: &CaptureStore, id: ExchangeId) -> Option<Self> {
         let detail = captures.get_detail(id)?;
         let to_receiver = captures.went_to_receiver(id)?;
+        let format = captures.request_format(id)?;
         let summary = detail.summary;
         let mut request = Request::new(Chunks::default());
         *request.method_mut() = summary.method.parse().ok()?;
@@ -399,6 +402,7 @@ impl ReplayRequest {
             method: request.method().clone(),
             original: id,
             whole_server,
+            format,
         })
     }
 

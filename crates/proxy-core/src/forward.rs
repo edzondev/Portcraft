@@ -40,7 +40,7 @@ use tokio::{
 
 use crate::{
     ProxyConfig,
-    capture::{CaptureStore, Exchange, Scheme, Side, Source, Tap},
+    capture::{BodyFormat, CaptureStore, Exchange, Link, Scheme, Side, Source, Tap},
     error_chain,
     origin::{Dialed, OriginConnector, Purpose, ToReceiver},
     tls::{Interceptor, normalize_host},
@@ -195,7 +195,8 @@ impl Forwarder {
         // capturarlo para que se vea el que recibe el origen.
         request.headers_mut().insert(HOST, host.clone());
         let exchange = self.captures.begin(&request, Scheme::Http, &host, None);
-        let mut request = tap(request.map(Either::Left), &exchange);
+        let format = BodyFormat::of(request.headers());
+        let mut request = tap(request.map(Either::Left), format, &exchange);
         prepare(&mut request);
         // Un `Connection: host` lo habría quitado.
         request.headers_mut().entry(HOST).or_insert(host);
@@ -284,7 +285,8 @@ impl Forwarder {
             request.headers_mut().insert(HOST, requested);
         }
         let exchange = self.captures.begin(&request, target.scheme, &host, None);
-        let mut request = tap(request.map(Either::Left), &exchange);
+        let format = BodyFormat::of(request.headers());
+        let mut request = tap(request.map(Either::Left), format, &exchange);
         prepare(&mut request);
         if request.version() == Version::HTTP_2 {
             adapt_to_http1(&mut request);
@@ -315,7 +317,8 @@ impl Forwarder {
             }
             Err((status, reason)) => {
                 let response = error_response(status, &unreachable(&reason));
-                exchange.respond(status, response.headers());
+                let headers = response.headers();
+                exchange.respond(status, headers, BodyFormat::of(headers));
                 exchange.finish(Err(reason));
                 (response, None)
             }
@@ -367,7 +370,12 @@ impl Forwarder {
                 "el origen cambió de protocolo sin que nadie se lo pidiera".to_owned(),
             ));
         }
-        exchange.respond(response.status(), response.headers());
+        let headers = response.headers();
+        // Con las que envió el origen, igual que en `tap`.
+        let to_receiver = response.extensions().get::<ToReceiver>();
+        let link = to_receiver.and_then(|to_receiver| to_receiver.0.as_deref());
+        let format = Link::answered(link, headers);
+        exchange.respond(response.status(), headers, format);
         *response.version_mut() = Version::HTTP_11;
         let exchange = Arc::clone(exchange);
         if switches_protocol(&response) {
@@ -376,8 +384,7 @@ impl Forwarder {
             return Ok((response, Some(WebSocket { origin, exchange })));
         }
         let (mut parts, body) = response.into_parts();
-        // Con las cabeceras que envió el origen, igual que en `tap`.
-        let body = Tap::new(Either::Left(body), Side::Response, &parts.headers, exchange);
+        let body = Tap::new(Either::Left(body), Side::Response, format, exchange);
         remove_hop_by_hop(&mut parts.headers);
         Ok((Response::from_parts(parts, Either::Left(body)), None))
     }
@@ -390,12 +397,14 @@ fn client(connector: OriginConnector) -> Client<OriginConnector, Upload> {
         .build(connector)
 }
 
-/// Prepara la copia del cuerpo de una petición. Va antes de [`prepare`]: `Connection` puede nombrar la
-/// cabecera que dice qué hay que tapar.
-pub(crate) fn tap(request: Request<Source>, exchange: &Arc<Exchange>) -> Request<Tap> {
-    let (parts, body) = request.into_parts();
-    let body = Tap::new(body, Side::Request, &parts.headers, Arc::clone(exchange));
-    Request::from_parts(parts, body)
+/// Prepara la copia del cuerpo de una petición. `format` es el que dicen sus cabeceras antes de
+/// [`prepare`]: `Connection` puede nombrar la que dice qué hay que tapar.
+pub(crate) fn tap(
+    request: Request<Source>,
+    format: BodyFormat,
+    exchange: &Arc<Exchange>,
+) -> Request<Tap> {
+    request.map(|body| Tap::new(body, Side::Request, format, Arc::clone(exchange)))
 }
 
 fn unreachable(reason: &str) -> String {

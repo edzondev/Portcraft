@@ -32,7 +32,7 @@ use tokio::{
 
 use super::{Held, WebhookTarget};
 use crate::{
-    capture::{Exchange, Side, Tap},
+    capture::{BodyFormat, Exchange, Link, Side, Tap},
     error_chain,
     forward::remove_hop_by_hop,
     replay::Chunks,
@@ -91,6 +91,7 @@ impl Drop for Unfinished {
 
 /// Entrega `webhook` y devuelve la respuesta en cuanto llegan sus cabeceras; si dice que lo acepta,
 /// también tiene que estar enviado entero. No sigue redirecciones: llevarían a donde diga el destino.
+/// Va con el formato de su cuerpo, que puede no estar ya en sus cabeceras.
 ///
 /// La respuesta se captura entera aunque el remitente se vaya, y hasta entonces ocupa `slot`. Si el
 /// destino agota `limit` a mitad de respuesta, avisa por `cut` de que hay que cortar al remitente.
@@ -101,7 +102,7 @@ pub(super) async fn deliver(
     limit: Duration,
     slot: Arc<OwnedSemaphorePermit>,
     cut: Arc<Notify>,
-) -> Result<Response<Relay>, Undelivered> {
+) -> Result<(Response<Relay>, BodyFormat), Undelivered> {
     let (answer, answered) = oneshot::channel();
     deliveries.spawn(async move {
         let _slot = slot;
@@ -122,6 +123,7 @@ pub(super) async fn deliver(
                 &target,
                 address(&target, parts, body.bytes)?,
                 body.room,
+                &exchange,
                 limit,
                 &mut deadline,
             )
@@ -129,6 +131,7 @@ pub(super) async fn deliver(
         };
         let Sent {
             response,
+            format,
             connection,
             whole,
         } = match sent.await {
@@ -139,12 +142,10 @@ pub(super) async fn deliver(
                 return;
             }
         };
-        exchange.respond(response.status(), response.headers());
+        exchange.respond(response.status(), response.headers(), format);
         let accepted = response.status().is_success();
         let (mut parts, body) = response.into_parts();
         let (is_empty, length) = (body.is_end_stream(), body.size_hint().exact());
-        // Con las cabeceras que envió el destino: `Connection` puede nombrar la que dice qué hay que
-        // tapar en el cuerpo.
         let mut body = Tap::new(
             Answer {
                 body,
@@ -154,7 +155,7 @@ pub(super) async fn deliver(
                 ended: false,
             },
             Side::Response,
-            &parts.headers,
+            format,
             Arc::clone(&exchange),
         );
         remove_hop_by_hop(&mut parts.headers);
@@ -195,7 +196,7 @@ pub(super) async fn deliver(
         }
         let relay = Relay { frames, is_empty };
         // Si el remitente ya no está, la respuesta se recibe igual.
-        let _ = answer.send(Ok(Response::from_parts(parts, relay)));
+        let _ = answer.send(Ok((Response::from_parts(parts, relay), format)));
         let last = select! {
             last = relay_frames(&mut body, &sender) => last,
             () = &mut deadline => {
@@ -311,6 +312,8 @@ impl Body for Relay {
 #[derive(Debug)]
 struct Sent {
     response: Response<Incoming>,
+    /// El que dio el destino al cuerpo: `Connection` puede nombrar la cabecera que lo dice.
+    format: BodyFormat,
     connection: JoinSet<()>,
     /// Avisa cuando la petición está enviada entera. Falla si la conexión se cierra antes.
     whole: oneshot::Receiver<()>,
@@ -379,6 +382,7 @@ async fn send(
     target: &WebhookTarget,
     request: Request<Chunks>,
     room: Option<OwnedSemaphorePermit>,
+    exchange: &Exchange,
     limit: Duration,
     deadline: &mut Pin<Box<Sleep>>,
 ) -> Result<Sent, Undelivered> {
@@ -394,6 +398,10 @@ async fn send(
         // No es un 504: el destino no ha recibido nada.
         () = &mut *deadline => return Err(unreachable(format!(" en {limit:?}"))),
     };
+    // El destino puede ser otro receptor de la misma captura.
+    let link = exchange
+        .announce(&stream)
+        .map_err(|error| unreachable(format!(": {error}")))?;
     let failed = |error: hyper::Error| {
         bad_gateway(format!(
             "{authority} no contestó bien: {}",
@@ -430,6 +438,7 @@ async fn send(
         )));
     }
     Ok(Sent {
+        format: Link::answered(link.as_deref(), response.headers()),
         response,
         connection: task,
         whole,

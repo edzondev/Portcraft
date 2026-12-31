@@ -36,7 +36,7 @@ use tokio::{
 
 use crate::{
     ACCEPT_RETRY, SHUTDOWN_GRACE,
-    capture::{CaptureStore, Receiver, Receiving, Side, Tap, to_usize},
+    capture::{BodyFormat, CaptureStore, Receiver, Receiving, Side, Tap, to_usize},
     close, error_chain, http1_server,
     replay::Chunks,
     serve_http1,
@@ -342,7 +342,7 @@ async fn accept_loop(
                     connections.spawn(async move {
                         serve(stream, sender, slot, &shared, stopping).await;
                         // Otro cliente puede usar después la misma dirección.
-                        shared.receiver.forget_replay(sender);
+                        shared.receiver.forget(sender);
                     });
                 }
                 Err(_) => sleep(ACCEPT_RETRY).await,
@@ -555,9 +555,10 @@ async fn receive(
 ) -> Result<Response<Reply>, Infallible> {
     let shared = connection.shared;
     let config = &shared.config;
-    // Se mira con la petición aquí, y no al aceptar la conexión: una repetición se anota después de
-    // conectar y antes de enviarla.
-    let is_replay = shared.receiver.is_replay(connection.sender);
+    // Se mira con la petición aquí, y no al aceptar la conexión: se anuncia después de conectar y antes
+    // de enviarla.
+    let link = shared.receiver.link(connection.sender);
+    let is_replay = link.as_ref().is_some_and(|link| link.is_replay());
     let exchange = shared
         .captures
         .begin_webhook(&request, &connection.host, is_replay);
@@ -573,7 +574,7 @@ async fn receive(
     let body = Tap::new(
         Either::Left(body),
         Side::Request,
-        &headers,
+        BodyFormat::of(&headers),
         Arc::clone(&exchange),
     );
     // Al volver ya se ha soltado el cuerpo: está en la captura antes de entregarlo y de responder.
@@ -609,7 +610,12 @@ async fn receive(
                 Arc::clone(&connection.cut),
             );
             match answer.await {
-                Ok(response) => return Ok(response.map(Either::Right)),
+                Ok((response, format)) => {
+                    if let Some(link) = link {
+                        link.answer(format);
+                    }
+                    return Ok(response.map(Either::Right));
+                }
                 Err(undelivered) => Some(Rejection::Undelivered(undelivered)),
             }
         }
@@ -640,12 +646,13 @@ async fn receive(
             *response.body_mut() = format!("{message}\n").into();
         }
     }
-    exchange.respond(response.status(), response.headers());
+    let format = BodyFormat::of(response.headers());
+    exchange.respond(response.status(), response.headers(), format);
     let (parts, body) = response.into_parts();
     let body = Tap::new(
         Either::Right(Chunks(body)),
         Side::Response,
-        &parts.headers,
+        format,
         exchange,
     );
     Ok(Response::from_parts(parts, Either::Left(body)))

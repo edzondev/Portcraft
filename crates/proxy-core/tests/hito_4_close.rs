@@ -1,24 +1,24 @@
 //! Cierre del hito 4.
 //!
 //! 1. Repetir un webhook deja una sola fila, la del replay. Lo que reciba el receptor no añade otra, ni
-//!    escribe en disco, aunque llegue después de vaciar la captura.
+//!    escribe en disco, aunque llegue después de vaciar la captura o pase por más de un receptor.
 //! 2. Lo que se tapa de un cuerpo lo deciden las cabeceras originales, también las que nombra
-//!    `Connection`.
+//!    `Connection`, aunque quien captura no las reciba.
 //! 3. Lo que va a un receptor de webhooks se anota aunque no llegue la respuesta.
 //! 4. El plazo de entrega de un webhook tiene un máximo.
 //! 5. Los webhooks que esperan a entregarse comparten un límite de memoria.
 
 use std::{
-    fs, io,
+    fs, io, mem,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
     time::Duration,
 };
 
 use proxy_core::{
-    CaptureConfig, CaptureEvent, CaptureStore, ExchangeId, ExchangeState, ExchangeSummary, Proxy,
-    ProxyConfig, ReplayConfig, ReplayError, ReplayRequest, Replayed, WebhookConfig,
-    WebhookReceiver, replay,
+    CaptureConfig, CaptureEvent, CaptureStore, CapturedBody, ExchangeId, ExchangeState,
+    ExchangeSummary, Proxy, ProxyConfig, REDACTED, ReplayBody, ReplayConfig, ReplayError,
+    ReplayRequest, Replayed, WebhookConfig, WebhookReceiver, replay,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -373,6 +373,200 @@ async fn headers_named_by_connection_still_decide_what_is_hidden() {
         assert_eq!(captured, r#"{"token":"******"}"#);
     }
     proxy.shutdown().await.unwrap();
+}
+
+fn text(body: &CapturedBody) -> &str {
+    str::from_utf8(body.preview()).unwrap()
+}
+
+/// Lo que se completa se tapa como lo que había, aunque la repetición no lleve ya la cabecera que decía
+/// qué era. También al repetir la repetición, que nunca la tuvo.
+#[tokio::test]
+async fn a_completed_value_is_hidden_again_without_its_content_type() {
+    let origin = TcpListener::bind(LOOPBACK).await.unwrap();
+    let addr = origin.local_addr().unwrap();
+    let store = store().await;
+    let proxy = Proxy::start_with(
+        LOOPBACK.parse().unwrap(),
+        ProxyConfig::default(),
+        store.clone(),
+    )
+    .await
+    .unwrap();
+    for (content_type, before, after) in [
+        ("application/json", r#"{"token":""#, r#""}"#),
+        ("application/x-www-form-urlencoded", "a=1&token=", "&b=2"),
+    ] {
+        store.clear();
+        let body = format!("{before}s3cr3t{after}");
+        let request = format!(
+            "POST http://{addr}/ HTTP/1.1\r\nHost: a\r\nConnection: close, Content-Type\r\n\
+             Content-Type: {content_type}\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let client = connect(proxy.local_addr(), request.as_bytes()).await;
+        let (mut stream, _) = within("la petición", origin.accept()).await.unwrap();
+        read_message(&mut stream).await.unwrap();
+        answer(&mut stream).await;
+        read_all(client).await;
+        until_idle(&store).await;
+
+        let mut id = store.list_summaries()[0].id;
+        for _ in 0..2 {
+            let mut request = draft(&store, id).await;
+            let ReplayBody::Text(marked) = &request.body else {
+                panic!("{:?}", request.body);
+            };
+            assert_eq!(*marked, format!("{before}{REDACTED}{after}"));
+            request.body = ReplayBody::Text(format!("{before}nu3v0{after}"));
+            let (_running, sending) = start_replay(&store, request);
+            let (mut stream, _) = within("el replay", origin.accept()).await.unwrap();
+            let received = read_message(&mut stream).await.unwrap();
+            assert!(!received.contains("content-type"), "{received}");
+            answer(&mut stream).await;
+            id = within("el replay", sending)
+                .await
+                .unwrap()
+                .unwrap()
+                .exchange;
+            let sent = store.get_detail(id).unwrap().request_body;
+            assert_eq!(text(&sent), format!("{before}*****{after}"));
+        }
+    }
+    proxy.shutdown().await.unwrap();
+}
+
+/// La única fila de una repetición es la de quien la envía, que no ve las cabeceras que el receptor quita
+/// de la respuesta del destino. Con dos receptores seguidos, el primero tampoco las ve.
+#[tokio::test]
+async fn the_answer_to_a_replayed_webhook_is_hidden_by_its_original_headers() {
+    let destination = TcpListener::bind(LOOPBACK).await.unwrap();
+    let last = forwarding_to(&destination);
+    let (answers, mut next) = mpsc::unbounded_channel::<String>();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = destination.accept().await {
+            read_message(&mut stream).await.unwrap();
+            let response = next.recv().await.unwrap();
+            stream.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+    let json = r#"{"token":"s3cr3t"}"#;
+    let hidden = r#"{"token":"******"}"#;
+    // Las comillas sueltas de un evento no pueden destapar el siguiente.
+    let events = format!("data: 5\" \n\ndata: {json}\n\n");
+    let cases = [
+        ("Content-Type: application/json", json, hidden.to_owned()),
+        (
+            "Content-Type: text/event-stream",
+            &events,
+            events.replace(json, hidden),
+        ),
+        // No se puede leer: no se guarda.
+        (
+            "Content-Type: application/json\r\nContent-Encoding: x",
+            json,
+            String::new(),
+        ),
+    ];
+    for chained in [false, true] {
+        let store = store().await;
+        let mut receiver = WebhookReceiver::start(last.clone(), store.clone())
+            .await
+            .unwrap();
+        let mut others = Vec::new();
+        if chained {
+            let config = WebhookConfig {
+                forward_to: Some(format!("127.0.0.1:{}", receiver.port()).parse().unwrap()),
+                ..config()
+            };
+            let first = WebhookReceiver::start(config, store.clone()).await.unwrap();
+            others.push(mem::replace(&mut receiver, first));
+        }
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, receiver.port()));
+        for (headers, body, expected) in &cases {
+            store.clear();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nConnection: close, Content-Type, Content-Encoding\r\n{headers}\r\n\
+                 Content-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            answers.send(response.clone()).unwrap();
+            let received = send(addr, &webhook("/pagos", 4)).await;
+            assert!(received.ends_with(body), "{received}");
+            until_idle(&store).await;
+            let originals = store.list_summaries();
+            assert_eq!(originals.len(), if chained { 2 } else { 1 });
+
+            answers.send(response).unwrap();
+            let replayed = repeat(&store, draft(&store, originals[0].id).await).await;
+            assert_eq!(store.list_summaries().len(), originals.len() + 1);
+            for row in originals.iter().chain([&replayed]) {
+                let detail = store.get_detail(row.id).unwrap();
+                assert_eq!(text(&detail.response_body), expected, "{headers}: {row:?}");
+                assert_eq!(detail.response_body.size(), body.len() as u64);
+                assert_eq!(row.stream, originals[0].stream);
+                assert_eq!(row.state, ExchangeState::Completed);
+            }
+            // La captura enseña lo que recibió, sin las que no le llegan.
+            let headers = store.get_detail(replayed.id).unwrap().response_headers;
+            assert!(headers.iter().all(|header| header.name != "content-type"));
+        }
+        receiver.shutdown().await.unwrap();
+        for other in others {
+            other.shutdown().await.unwrap();
+        }
+    }
+}
+
+/// Un receptor puede entregar a otro de la misma captura: también sabe que es una repetición.
+#[tokio::test]
+async fn a_replay_through_two_receivers_is_a_single_row_and_stays_in_memory() {
+    let directory = directory("chained_receivers");
+    let capture = CaptureConfig {
+        directory: directory.clone(),
+        ..CaptureConfig::default()
+    };
+    let store = CaptureStore::open(capture).await.unwrap();
+    let destination = TcpListener::bind(LOOPBACK).await.unwrap();
+    let last_config = forwarding_to(&destination);
+    let mut deliveries = answering(destination);
+    let last = WebhookReceiver::start(last_config, store.clone())
+        .await
+        .unwrap();
+    let first_config = WebhookConfig {
+        forward_to: Some(format!("127.0.0.1:{}", last.port()).parse().unwrap()),
+        ..config()
+    };
+    let first = WebhookReceiver::start(first_config, store.clone())
+        .await
+        .unwrap();
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, first.port()));
+    send(addr, &webhook("/pagos", LARGE)).await;
+    deliveries.recv().await.unwrap();
+    until_idle(&store).await;
+    // Lo que envía un cliente sí consta en los dos.
+    let originals = store.list_summaries();
+    assert_eq!(originals.len(), 2);
+    let flush = async || {
+        for row in &originals {
+            let body = store.get_detail(row.id).unwrap().request_body;
+            assert_eq!(body.read(0, usize::MAX).await.unwrap().len(), LARGE);
+        }
+    };
+    flush().await;
+    let before = stored_bytes(&directory);
+    assert_eq!(before, 2 * LARGE as i64);
+
+    let row = repeat(&store, draft(&store, originals[0].id).await).await;
+    within("la entrega", deliveries.recv()).await.unwrap();
+    assert_eq!((row.status, row.webhook), (Some(202), true));
+    until_idle(&store).await;
+    let rows: Vec<_> = store.list_summaries().iter().map(|row| row.id).collect();
+    assert_eq!(rows, [originals[0].id, originals[1].id, row.id]);
+    flush().await;
+    assert_eq!(stored_bytes(&directory), before);
+    first.shutdown().await.unwrap();
+    last.shutdown().await.unwrap();
 }
 
 /// Ni la respuesta ni una conexión nueva hacen falta para saber que va al receptor.

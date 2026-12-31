@@ -19,7 +19,7 @@ mod sse;
 mod storage;
 
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     env, fmt, io,
     net::SocketAddr,
     path::PathBuf,
@@ -31,12 +31,16 @@ use std::{
 };
 
 use hyper::{HeaderMap, Request, StatusCode, Version, header::HeaderValue};
-use tokio::sync::{broadcast, watch};
+use tokio::{
+    net::TcpStream,
+    sync::{broadcast, watch},
+};
 
 pub use body::CapturedBody;
 pub(crate) use body::{Source, Tap, to_usize};
 use messages::MessageLog;
 pub use messages::{Direction, MessageKind, StreamMessage, StreamMessages};
+pub(crate) use redact::BodyFormat;
 use redact::Masker;
 use storage::Storage;
 
@@ -305,6 +309,8 @@ struct Entry {
     /// Si es para un receptor de webhooks, tanto si la capturó él como quien se la envió: el proxy o
     /// una repetición.
     to_receiver: bool,
+    /// Con el que se capturó el cuerpo de la petición. Sus cabeceras pueden no decirlo.
+    request_format: BodyFormat,
 }
 
 /// Un receptor de webhooks y las direcciones en las que escucha. Otro que las ocupe después no es el
@@ -315,9 +321,36 @@ pub(crate) struct Receiver(Arc<Listening>);
 #[derive(Debug)]
 struct Listening {
     addrs: Vec<SocketAddr>,
-    /// Direcciones locales de las repeticiones que han conectado con él. Lo que llegue desde ellas ya
-    /// está en la captura.
-    replays: Mutex<HashSet<SocketAddr>>,
+    /// Conexiones que le ha anunciado quien las abrió, por su dirección local.
+    links: Mutex<HashMap<SocketAddr, Arc<Link>>>,
+}
+
+/// Lo que comparten un receptor y quien le envía algo desde esta misma captura, sin que pase por su
+/// conexión. Solo sirve para una petición: la del proxy no se anuncia, porque lleva varias.
+#[derive(Debug)]
+pub(crate) struct Link {
+    /// Lo que envía es una repetición, que ya consta en la captura.
+    is_replay: bool,
+    /// El de la respuesta del destino. El receptor quita de ella las cabeceras que nombra `Connection`.
+    answer: OnceLock<BodyFormat>,
+}
+
+impl Link {
+    pub(crate) fn is_replay(&self) -> bool {
+        self.is_replay
+    }
+
+    /// Hay que llamarlo antes de responder.
+    pub(crate) fn answer(&self, format: BodyFormat) {
+        // Solo falla si ya había otro, y no hay más que una respuesta.
+        let _ = self.answer.set(format);
+    }
+
+    /// Formato de una respuesta que llega con `headers`, por `link` si es de un receptor.
+    pub(crate) fn answered(link: Option<&Self>, headers: &HeaderMap) -> BodyFormat {
+        link.and_then(|link| link.answer.get().copied())
+            .unwrap_or_else(|| BodyFormat::of(headers))
+    }
 }
 
 impl Receiver {
@@ -334,20 +367,16 @@ impl Receiver {
         Arc::ptr_eq(&self.0, &other.0)
     }
 
-    /// Anota la dirección local de una repetición, antes de que envíe nada.
-    ///
-    /// La quita el receptor cuando termina con la conexión, y no quien repite: puede irse antes de que la
-    /// atienda, y lo que hubiera enviado llega igual.
-    pub(crate) fn expect_replay(&self, from: SocketAddr) {
-        lock(&self.0.replays).insert(from);
+    /// Lo que se anunció de la conexión que llega desde esa dirección, si se anunció: ver
+    /// [`CaptureStore::announce`].
+    pub(crate) fn link(&self, from: SocketAddr) -> Option<Arc<Link>> {
+        lock(&self.0.links).get(&from).cloned()
     }
 
-    pub(crate) fn is_replay(&self, from: SocketAddr) -> bool {
-        lock(&self.0.replays).contains(&from)
-    }
-
-    pub(crate) fn forget_replay(&self, from: SocketAddr) {
-        lock(&self.0.replays).remove(&from);
+    /// Lo llama el receptor cuando termina con la conexión, y no quien la abrió: puede irse antes de que
+    /// la atienda, y lo que hubiera enviado llega igual.
+    pub(crate) fn forget(&self, from: SocketAddr) {
+        lock(&self.0.links).remove(&from);
     }
 }
 
@@ -434,7 +463,7 @@ impl CaptureStore {
     pub(crate) fn receiving(&self, addrs: &[SocketAddr]) -> Receiving {
         let receiver = Receiver(Arc::new(Listening {
             addrs: addrs.to_vec(),
-            replays: Mutex::default(),
+            links: Mutex::default(),
         }));
         lock(&self.0.receivers).push(receiver.clone());
         Receiving {
@@ -448,9 +477,34 @@ impl CaptureStore {
         lock(&self.0.receivers).clone()
     }
 
+    /// Si al otro lado de `stream` hay un receptor de esta captura, le anuncia la conexión. Hay que
+    /// hacerlo antes de enviar nada por ella.
+    pub(crate) fn announce(
+        &self,
+        stream: &TcpStream,
+        is_replay: bool,
+    ) -> io::Result<Option<Arc<Link>>> {
+        let peer = stream.peer_addr()?;
+        let mut receivers = self.receivers().into_iter();
+        let Some(receiver) = receivers.find(|receiver| receiver.listens_on(peer)) else {
+            return Ok(None);
+        };
+        let link = Arc::new(Link {
+            is_replay,
+            answer: OnceLock::new(),
+        });
+        lock(&receiver.0.links).insert(stream.local_addr()?, Arc::clone(&link));
+        Ok(Some(link))
+    }
+
     /// Si un intercambio era para un receptor de webhooks. `None` si ya se descartó.
     pub(crate) fn went_to_receiver(&self, id: ExchangeId) -> Option<bool> {
         self.entry(id).map(|entry| lock(&entry).to_receiver)
+    }
+
+    /// Formato con el que se capturó el cuerpo de una petición. `None` si ya se descartó.
+    pub(crate) fn request_format(&self, id: ExchangeId) -> Option<BodyFormat> {
+        self.entry(id).map(|entry| lock(&entry).request_format)
     }
 
     fn entry(&self, id: ExchangeId) -> Option<Arc<Mutex<Entry>>> {
@@ -564,6 +618,7 @@ impl CaptureStore {
             },
             messages: (cause != Cause::Unlisted).then(MessageLog::default),
             to_receiver: webhook,
+            request_format: BodyFormat::default(),
         }));
 
         let exchange = Arc::new(Exchange {
@@ -776,16 +831,24 @@ impl Exchange {
         entry.detail.summary.webhook |= self.cause == Cause::Replay;
     }
 
+    /// Como [`CaptureStore::announce`], para entregar a otro servidor lo que ha recibido un receptor.
+    pub(crate) fn announce(&self, stream: &TcpStream) -> io::Result<Option<Arc<Link>>> {
+        self.store.announce(stream, self.cause != Cause::Client)
+    }
+
     pub(crate) fn is_stream(&self) -> bool {
         lock(&self.entry).detail.summary.stream.is_some()
     }
 
-    /// Con un status 101, lo que sigue es un WebSocket.
-    pub(crate) fn respond(&self, status: StatusCode, headers: &HeaderMap) {
+    /// Con un status 101, lo que sigue es un WebSocket. `format` es el del cuerpo, que `headers` puede no
+    /// decir.
+    pub(crate) fn respond(&self, status: StatusCode, headers: &HeaderMap, format: BodyFormat) {
         let stream = if status == StatusCode::SWITCHING_PROTOCOLS {
             Some(StreamKind::WebSocket)
         } else {
-            redact::is_event_stream(headers).then_some(StreamKind::ServerSentEvents)
+            format
+                .is_event_stream()
+                .then_some(StreamKind::ServerSentEvents)
         };
         let mut headers = self.store.copy_headers(headers);
         let mut entry = lock(&self.entry);
@@ -948,7 +1011,11 @@ mod tests {
     fn websocket(store: &CaptureStore) -> Arc<Exchange> {
         let host = HeaderValue::from_static("a.example");
         let exchange = store.begin(&Request::new(()), Scheme::Http, &host, None);
-        exchange.respond(StatusCode::SWITCHING_PROTOCOLS, &HeaderMap::new());
+        exchange.respond(
+            StatusCode::SWITCHING_PROTOCOLS,
+            &HeaderMap::new(),
+            BodyFormat::default(),
+        );
         exchange
     }
 
@@ -1061,7 +1128,7 @@ mod tests {
                 let exchange = store.begin(&Request::new(()), Scheme::Http, &host, replay_of);
                 for (side, size) in sent {
                     let body: Source = Either::Right(Chunks(vec![b'x'; size].into()));
-                    let body = Tap::new(body, side, &HeaderMap::new(), Arc::clone(&exchange));
+                    let body = Tap::new(body, side, BodyFormat::default(), Arc::clone(&exchange));
                     body.collect().await.unwrap();
                 }
                 exchange.id

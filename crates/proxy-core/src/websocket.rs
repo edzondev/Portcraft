@@ -365,7 +365,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::{CaptureConfig, CaptureStore, ExchangeState, Scheme};
+    use crate::{CaptureConfig, CaptureStore, ExchangeState, Scheme, capture::BodyFormat};
 
     /// Lo que caben los búferes entre el proxy y cada extremo.
     const BUFFER: usize = 1024;
@@ -386,7 +386,11 @@ mod tests {
             let store = CaptureStore::open(CaptureConfig::default()).await.unwrap();
             let host = HeaderValue::from_static("a.example");
             let exchange = store.begin(&Request::new(()), Scheme::Http, &host, None);
-            exchange.respond(StatusCode::SWITCHING_PROTOCOLS, &HeaderMap::new());
+            exchange.respond(
+                StatusCode::SWITCHING_PROTOCOLS,
+                &HeaderMap::new(),
+                BodyFormat::default(),
+            );
             let (client, client_side) = duplex(BUFFER);
             let (origin, origin_side) = duplex(BUFFER);
             let (stop, mut stopping) = watch::channel(());
