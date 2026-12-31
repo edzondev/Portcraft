@@ -3,8 +3,9 @@
 use std::{
     convert::Infallible,
     error::Error,
+    future::poll_fn,
     io, iter,
-    pin::Pin,
+    pin::{Pin, pin},
     sync::{Arc, Mutex, OnceLock, PoisonError},
     task::{Context, Poll},
     time::Duration,
@@ -20,26 +21,31 @@ use hyper::{
         PROXY_AUTHENTICATE, PROXY_AUTHORIZATION, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_EXTENSIONS,
         SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_PROTOCOL, TE, TRANSFER_ENCODING, UPGRADE,
     },
-    http::uri::{self, Authority, PathAndQuery, Uri},
+    http::{
+        Extensions,
+        uri::{self, Authority, PathAndQuery, Uri},
+    },
     upgrade,
 };
 use hyper_util::{
-    client::legacy::Client,
+    client::legacy::{
+        Client,
+        connect::{CaptureConnection, capture_connection},
+    },
     rt::{TokioExecutor, TokioTimer},
 };
 use ring::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
 use rustls::{ClientConfig, ServerConfig};
 use tokio::{
-    net::TcpStream,
     select,
     time::{Instant, sleep},
 };
 
 use crate::{
     ProxyConfig,
-    capture::{CaptureStore, Exchange, Scheme, Side, Source, Tap},
+    capture::{CaptureStore, Exchange, Receiver, Scheme, Side, Source, Tap},
     error_chain,
-    origin::OriginConnector,
+    origin::{Dialed, OriginConnector, ToReceiver},
     tls::{Interceptor, normalize_host},
     websocket::WebSocket,
 };
@@ -54,9 +60,9 @@ pub(crate) enum Tunnel {
     Intercept(Authority, Arc<ServerConfig>),
     /// Igual que `Bypass`, salvo que el cliente abra un WebSocket sin cifrar: un navegador usa un
     /// túnel también para `ws://`.
-    Detect(Authority, TcpStream),
+    Detect(Authority, Dialed),
     /// Copiar los bytes hacia este origen y desde él.
-    Bypass(TcpStream),
+    Bypass(Dialed),
     WebSocket(WebSocket),
 }
 
@@ -122,14 +128,21 @@ pub(crate) struct Forwarder {
 }
 
 impl Forwarder {
-    /// `origin_tls` verifica a los orígenes y solo hace falta si hay peticiones a `https://`.
+    /// `origin_tls` verifica a los orígenes y solo hace falta si hay peticiones a `https://`. Con
+    /// `only`, no envía nada a quien no sea ese receptor de webhooks.
     pub(crate) fn new(
         config: &ProxyConfig,
         origin_tls: Option<Arc<ClientConfig>>,
         captures: CaptureStore,
+        only: Option<Receiver>,
     ) -> Self {
-        let connector =
-            OriginConnector::new(config.connect_timeout, config.response_timeout, origin_tls);
+        let connector = OriginConnector::new(
+            config.connect_timeout,
+            config.response_timeout,
+            origin_tls,
+            captures.clone(),
+            only,
+        );
         Self {
             client: client(connector.clone()),
             connector,
@@ -144,7 +157,7 @@ impl Forwarder {
 
     /// Un reenviador para las peticiones de un solo túnel, que aprovecha la conexión que ya tiene
     /// con su origen.
-    pub(crate) fn starting_with(&self, origin: TcpStream) -> Self {
+    pub(crate) fn starting_with(&self, origin: Dialed) -> Self {
         let connector = self.connector.starting_with(origin);
         Self {
             client: client(connector.clone()),
@@ -314,7 +327,8 @@ impl Forwarder {
     }
 
     /// Envía una petición a su origen. Si no hay respuesta, devuelve el status que debe ver un cliente
-    /// y el motivo, y no anota el fallo en `exchange`.
+    /// y el motivo, y no anota el fallo en `exchange`. Sí anota si la conexión es con un receptor de
+    /// webhooks, conteste o no.
     ///
     /// Con un WebSocket, las cabeceras de la respuesta son las que envió el origen, sin comprobar.
     pub(crate) async fn send(
@@ -331,9 +345,19 @@ impl Forwarder {
             inner: Tap::new(body, Side::Request, &parts.headers, Arc::clone(exchange)),
             wait: wait.clone(),
         };
-        let request = Request::from_parts(parts, body);
+        let mut request = Request::from_parts(parts, body);
+        let connection = capture_connection(&mut request);
+        let mut sending = pin!(self.client.request(request));
+        // La conexión se conoce antes de enviar nada por ella, y la respuesta puede no llegar.
+        let sent = poll_fn(|cx| {
+            let sent = sending.as_mut().poll(cx);
+            if reaches_receiver(&connection) {
+                exchange.mark_to_receiver();
+            }
+            sent
+        });
         let mut response = select! {
-            response = self.client.request(request) => response.map_err(|error| failure(&error))?,
+            response = sent => response.map_err(|error| failure(&error))?,
             () = wait.exceeds(self.response_timeout) => return Err((
                 StatusCode::GATEWAY_TIMEOUT,
                 format!("sin respuesta en {:?}", self.response_timeout),
@@ -365,6 +389,14 @@ fn client(connector: OriginConnector) -> Client<OriginConnector, Upload> {
         .pool_timer(TokioTimer::new())
         .http1_preserve_header_case(true)
         .build(connector)
+}
+
+fn reaches_receiver(connection: &CaptureConnection) -> bool {
+    let mut extras = Extensions::new();
+    if let Some(connected) = connection.connection_metadata().as_ref() {
+        connected.get_extras(&mut extras);
+    }
+    extras.get::<ToReceiver>().is_some()
 }
 
 fn unreachable(reason: &str) -> String {

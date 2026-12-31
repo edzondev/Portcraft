@@ -21,6 +21,7 @@ mod storage;
 use std::{
     collections::VecDeque,
     env, fmt, io,
+    net::SocketAddr,
     path::PathBuf,
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError,
@@ -217,6 +218,8 @@ pub struct ExchangeSummary {
     pub state: ExchangeState,
     /// El intercambio que repite. Falta si la petición la envió un cliente.
     pub replay_of: Option<ExchangeId>,
+    /// Si entró por un [`WebhookReceiver`](crate::WebhookReceiver), y no por el proxy.
+    pub webhook: bool,
 }
 
 /// Cabecera capturada. El nombre está en minúsculas y los bytes que no son UTF-8 aparecen como `�`.
@@ -277,6 +280,8 @@ struct Inner {
     storage: Storage,
     recent: Mutex<Recent>,
     events: broadcast::Sender<CaptureEvent>,
+    /// Los receptores de webhooks en marcha que guardan aquí lo que reciben.
+    receivers: Mutex<Vec<Receiver>>,
 }
 
 /// Entradas ordenadas por id: se añaden al final y se expulsan por el principio.
@@ -295,6 +300,43 @@ struct Entry {
     detail: ExchangeDetail,
     /// `None` cuando la entrada sale del store: nadie podría ver los mensajes que lleguen después.
     messages: Option<MessageLog>,
+    /// Si es para un receptor de webhooks, tanto si la capturó él como quien se la envió: el proxy o
+    /// una repetición.
+    to_receiver: bool,
+}
+
+/// Un receptor de webhooks y las direcciones en las que escucha. Otro que las ocupe después no es el
+/// mismo.
+#[derive(Clone, Debug)]
+pub(crate) struct Receiver(Arc<[SocketAddr]>);
+
+impl Receiver {
+    pub(crate) fn listens_on(&self, addr: SocketAddr) -> bool {
+        self.0.contains(&addr)
+    }
+
+    /// El mismo en todas sus direcciones.
+    pub(crate) fn port(&self) -> u16 {
+        self.0.first().map_or(0, SocketAddr::port)
+    }
+
+    pub(crate) fn is(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+/// Mantiene un receptor entre los que están en marcha. Tiene que durar menos que sus puertos: así, si
+/// consta antes y después de conectar con una dirección suya, la conexión es con él.
+#[derive(Debug)]
+pub(crate) struct Receiving {
+    store: CaptureStore,
+    receiver: Receiver,
+}
+
+impl Drop for Receiving {
+    fn drop(&mut self) {
+        lock(&self.store.0.receivers).retain(|receiver| !receiver.is(&self.receiver));
+    }
 }
 
 impl CaptureStore {
@@ -314,6 +356,7 @@ impl CaptureStore {
                 entries: VecDeque::new(),
             }),
             events: broadcast::Sender::new(EVENT_CAPACITY),
+            receivers: Mutex::default(),
         })))
     }
 
@@ -361,6 +404,26 @@ impl CaptureStore {
         Some(messages)
     }
 
+    /// Anota que un receptor de webhooks ya escucha en estas direcciones.
+    pub(crate) fn receiving(&self, addrs: &[SocketAddr]) -> Receiving {
+        let receiver = Receiver(addrs.into());
+        lock(&self.0.receivers).push(receiver.clone());
+        Receiving {
+            store: self.clone(),
+            receiver,
+        }
+    }
+
+    /// Los receptores de webhooks que están ahora en marcha.
+    pub(crate) fn receivers(&self) -> Vec<Receiver> {
+        lock(&self.0.receivers).clone()
+    }
+
+    /// Si un intercambio era para un receptor de webhooks. `None` si ya se descartó.
+    pub(crate) fn went_to_receiver(&self, id: ExchangeId) -> Option<bool> {
+        self.entry(id).map(|entry| lock(&entry).to_receiver)
+    }
+
     fn entry(&self, id: ExchangeId) -> Option<Arc<Mutex<Entry>>> {
         let recent = lock(&self.0.recent);
         let index = recent
@@ -397,6 +460,26 @@ impl CaptureStore {
         host: &HeaderValue,
         replay_of: Option<ExchangeId>,
     ) -> Arc<Exchange> {
+        self.register(request, scheme, host, replay_of, false)
+    }
+
+    /// Como [`CaptureStore::begin`], para una petición que llega al receptor de webhooks.
+    pub(crate) fn begin_webhook<B>(
+        &self,
+        request: &Request<B>,
+        host: &HeaderValue,
+    ) -> Arc<Exchange> {
+        self.register(request, Scheme::Http, host, None, true)
+    }
+
+    fn register<B>(
+        &self,
+        request: &Request<B>,
+        scheme: Scheme,
+        host: &HeaderValue,
+        replay_of: Option<ExchangeId>,
+        webhook: bool,
+    ) -> Arc<Exchange> {
         let path = request
             .uri()
             .path_and_query()
@@ -429,6 +512,7 @@ impl CaptureStore {
             response_size: 0,
             state: ExchangeState::InProgress,
             replay_of,
+            webhook,
         };
         let entry = Arc::new(Mutex::new(Entry {
             detail: ExchangeDetail {
@@ -439,6 +523,7 @@ impl CaptureStore {
                 response_body: CapturedBody::default(),
             },
             messages: (cause != Cause::ForgottenReplay).then(MessageLog::default),
+            to_receiver: webhook,
         }));
 
         let exchange = Arc::new(Exchange {
@@ -627,6 +712,11 @@ impl Exchange {
             // Falla al cerrarse, que es lo que se espera.
             let _ = open.changed().await;
         }
+    }
+
+    /// La petición es para un receptor de webhooks.
+    pub(crate) fn mark_to_receiver(&self) {
+        lock(&self.entry).to_receiver = true;
     }
 
     pub(crate) fn is_stream(&self) -> bool {

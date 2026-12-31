@@ -25,6 +25,7 @@ pub enum Scope {
     Host(String),
     App(String),
     Domain(String),
+    /// Los webhooks que llegaron a esta ruta.
     Hook(String),
 }
 
@@ -69,6 +70,8 @@ pub struct UiExchangeSummary {
     pub state: ExchangeState,
     /// Id del intercambio que repite, si es un replay. Puede que ya no se conserve.
     pub replay_of: Option<u64>,
+    /// Si entró por el receptor de webhooks, y no por el proxy.
+    pub from_webhook: bool,
 }
 
 /// Clave de los controles de puertos locales. La URL conserva la autoridad original.
@@ -100,12 +103,10 @@ impl UiExchangeSummary {
         }
     }
 
+    /// Si es un webhook, su ruta sin los parámetros: con ella se agrupan los de cada servicio.
     pub fn webhook(&self) -> Option<&str> {
-        self.path
-            .strip_prefix("/api/webhooks/")
-            .or_else(|| self.path.strip_prefix("/hooks/"))
-            .and_then(|s| s.split(['/', '?']).next())
-            .filter(|s| !s.is_empty())
+        let path = self.path.split('?').next();
+        path.filter(|_| self.from_webhook)
     }
 
     pub fn domain(&self) -> &str {

@@ -11,6 +11,7 @@ mod studio;
 #[cfg(test)]
 mod tests;
 mod traffic;
+mod webhooks;
 
 use gpui::{
     App, AppContext, Bounds, TaskExt, TitlebarOptions, WindowBounds, WindowOptions, px, size,

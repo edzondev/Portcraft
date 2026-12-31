@@ -36,7 +36,7 @@ use tokio::{
 
 use crate::{
     ACCEPT_RETRY, SHUTDOWN_GRACE,
-    capture::{CaptureStore, Scheme, Side, Tap},
+    capture::{CaptureStore, Receiving, Side, Tap},
     close, error_chain, http1_server,
     replay::Chunks,
     serve_http1,
@@ -160,11 +160,14 @@ impl WebhookReceiver {
                 "el destino de los webhooks no puede ser el propio receptor",
             ));
         }
+        let receiving = captures.receiving(&local_addrs);
         let (stop, stopping) = watch::channel(());
         Ok(Self {
             local_addrs,
             stop,
-            accept_loop: tokio::spawn(accept_loop(listeners, config, captures, stopping)),
+            accept_loop: tokio::spawn(accept_loop(
+                listeners, receiving, config, captures, stopping,
+            )),
         })
     }
 
@@ -292,6 +295,7 @@ fn explain(port: u16, error: &io::Error) -> io::Error {
 
 async fn accept_loop(
     listeners: Vec<TcpListener>,
+    receiving: Receiving,
     config: WebhookConfig,
     captures: CaptureStore,
     mut stopping: watch::Receiver<()>,
@@ -324,6 +328,8 @@ async fn accept_loop(
         }
     }
 
+    // Antes de dejar el puerto a otro programa: una repetición no debe ir a parar a él.
+    drop(receiving);
     drop(listeners);
     let mut pending = JoinSet::new();
     let all_closed = async {
@@ -516,7 +522,7 @@ async fn receive(
     let config = &connection.config;
     let exchange = connection
         .captures
-        .begin(&request, Scheme::Http, &connection.host, None);
+        .begin_webhook(&request, &connection.host);
     let (parts, body) = request.into_parts();
     let format = webhook_format(&parts);
     // La captura ya tiene las cabeceras originales, que son también las que recibe el destino.

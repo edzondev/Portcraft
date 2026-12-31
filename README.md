@@ -27,7 +27,7 @@ Open the sample session, find two `POST /v1/orders` requests and choose **Compar
 - Read HTTP request and response headers and bodies side by side.
 - Follow WebSocket messages in both directions and inspect server-sent events as they arrive.
 - Replay a request against your own test server and compare the result with the original. Portcraft records the replay as a separate, linked exchange.
-- The [webhook receiver](crates/proxy-core/src/webhook.rs) in the Rust core can accept a delivery and forward it to a local service. The sample session uses simulated traffic.
+- [Receive webhooks](#receiving-webhooks) on a local port and forward them to a service on your PC. The sample session uses simulated traffic.
 
 ## Build from source
 
@@ -58,6 +58,12 @@ Run `cargo run -p ui-gpui` to start the local proxy on `127.0.0.1:9090`. Point j
 **Remove certificate…** removes trust and deletes the key. You can also remove **Portcraft Local CA** in `certmgr.msc`. Portcraft checks trust at startup. Changing trust closes active proxy connections. Reopen any Proxy Shell windows afterwards.
 
 Clients that use their own trust store or pin a certificate can reject the connection. Non-HTTP tunnels such as SSH may stop working in this mode. Portcraft still verifies the upstream certificate and returns `502` if it is invalid.
+
+### Receiving webhooks
+
+**Receive webhooks**, in the sidebar, opens a receiver on the port you choose, 9091 by default. It only listens on this PC, on `127.0.0.1` and `::1`, so webhooks from the internet need a tunnel. It accepts `POST` requests with JSON or a form, captures them and answers `200`. Set a local destination such as `localhost:3000/api/webhooks` to deliver them there and return its response instead.
+
+A row is a webhook because it came in through the receiver, whatever its path. A replay goes back through it, so the receiver has to be running on the same port. Portcraft does not send the replay otherwise, because another program could be using that port. It does not follow redirects within the receiver either, because that would deliver the same webhook again.
 
 ### Before replaying
 

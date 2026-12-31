@@ -27,7 +27,7 @@ Abre la sesión de ejemplo, busca dos peticiones `POST /v1/orders` y elige **Com
 - Lee las cabeceras y los cuerpos de las peticiones y respuestas HTTP.
 - Sigue los mensajes de WebSocket en ambas direcciones y los eventos SSE a medida que llegan.
 - Repite una petición contra tu servidor de pruebas y compara el resultado con el original. Portcraft guarda la repetición como un intercambio nuevo enlazado al anterior.
-- El [receptor de webhooks](crates/proxy-core/src/webhook.rs) del núcleo en Rust puede recibir una entrega y reenviarla a un servicio local. La sesión de ejemplo usa tráfico simulado.
+- [Recibe webhooks](#recibir-webhooks) en un puerto local y reenvíalos a un servicio de tu equipo. La sesión de ejemplo usa tráfico simulado.
 
 ## Compilar desde el código fuente
 
@@ -58,6 +58,12 @@ Ejecuta `cargo run -p ui-gpui` para abrir el proxy local en `127.0.0.1:9090`. Pu
 **Remove certificate…** retira la confianza y borra la clave. También puedes quitar **Portcraft Local CA** en `certmgr.msc`. Portcraft revisa la confianza al abrir. Cambiarla corta las conexiones activas del proxy. Vuelve a abrir las ventanas de Proxy Shell.
 
 Los clientes con almacén de confianza propio o certificado fijo pueden rechazar la conexión. Los túneles de otros protocolos, como SSH, pueden dejar de funcionar. Portcraft verifica el certificado del servidor y responde `502` si es inválido.
+
+### Recibir webhooks
+
+**Receive webhooks**, en la barra lateral, abre un receptor en el puerto que elijas, 9091 por defecto. Solo escucha en este equipo, en `127.0.0.1` y `::1`: los webhooks de Internet necesitan un túnel. Acepta peticiones `POST` con JSON o un formulario, las captura y responde `200`. Si indicas un destino local, como `localhost:3000/api/webhooks`, las entrega ahí y devuelve su respuesta.
+
+Una fila es un webhook porque entró por el receptor, sea cual sea su ruta. Al repetirla vuelve a pasar por él, así que tiene que estar activo en el mismo puerto. Si no lo está, Portcraft no la envía, porque ese puerto puede ser ahora de otro programa. Tampoco sigue las redirecciones dentro del receptor, que entregarían otra vez el mismo webhook.
 
 ### Antes de repetir una petición
 

@@ -169,6 +169,7 @@ pub fn row(summary: ExchangeSummary) -> UiExchangeSummary {
         millis: summary.duration_ms,
         state: summary.state,
         replay_of: summary.replay_of.map(|id| id.0),
+        from_webhook: summary.webhook,
     }
 }
 

@@ -360,7 +360,8 @@ async fn fixture_streams_have_messages_from_any_position() {
 #[test]
 fn totals_follow_updates_and_evictions() {
     let hook = |id, bytes, state| UiExchangeSummary {
-        path: "/hooks/github".into(),
+        path: "/pagos?tienda=1".into(),
+        from_webhook: true,
         bytes,
         state,
         ..pending(id)
@@ -369,6 +370,7 @@ fn totals_follow_updates_and_evictions() {
     state.ingest(vec![hook(0, 0, ExchangeState::InProgress)]);
     state.ingest(vec![hook(0, 70, ExchangeState::Completed)]);
     assert_eq!(state.visible_bytes, 70);
+    assert_eq!(state.hooks["/pagos"], 1);
     state.ingest(vec![completed(1, 200), completed(2, 200)]);
     assert_eq!(state.visible_bytes, 0);
     assert!(state.hooks.is_empty());

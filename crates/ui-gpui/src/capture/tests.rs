@@ -807,6 +807,7 @@ fn summary(scheme: proxy_core::Scheme) -> ExchangeSummary {
         response_size: 0,
         state: ExchangeState::InProgress,
         replay_of: None,
+        webhook: false,
     }
 }
 
