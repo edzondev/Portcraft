@@ -13,8 +13,8 @@ pub use proxy_core::{
 
 /// `None` si el intercambio ya no se conserva.
 pub type DetailFuture = Pin<Box<dyn Future<Output = Option<UiExchangeDetail>> + Send>>;
-/// La petición y la respuesta enteras. `None` si el intercambio ya no se conserva.
-pub type ContentFuture = Pin<Box<dyn Future<Output = Option<[Content; 2]>> + Send>>;
+/// `None` si el intercambio ya no se conserva.
+pub type ContentFuture = Pin<Box<dyn Future<Output = Option<Exchange>> + Send>>;
 /// `None` si el intercambio ya no se conserva.
 pub type MessagesFuture = Pin<Box<dyn Future<Output = Option<StreamMessages>> + Send>>;
 
@@ -34,8 +34,8 @@ pub trait TrafficSource {
     fn poll(&mut self) -> Vec<UiExchangeSummary>;
     /// Se ejecuta fuera del hilo de UI.
     fn detail(&self, row: &UiExchangeSummary) -> DetailFuture;
-    /// Todo lo que hay de un intercambio, que pueden ser muchos megabytes. Se ejecuta fuera del hilo
-    /// de UI.
+    /// Todo lo que hay de un intercambio, que pueden ser muchos megabytes, y su fila en ese momento:
+    /// `row` puede ser anterior. Se ejecuta fuera del hilo de UI.
     fn content(&self, row: &UiExchangeSummary) -> ContentFuture;
     /// Mensajes de un stream a partir de la posición `from`. Se ejecuta fuera del hilo de UI.
     fn stream_messages(&self, row: &UiExchangeSummary, from: u64) -> MessagesFuture;
@@ -118,8 +118,14 @@ impl UiExchangeSummary {
             .map_or(&self.host, |(name, _)| name)
     }
 
+    /// Lo que va detrás del host en la URL. El `*` con el que `OPTIONS` pregunta por el servidor
+    /// entero no es una ruta.
+    pub fn url_path(&self) -> &str {
+        self.path.strip_prefix('*').unwrap_or(&self.path)
+    }
+
     pub fn url(&self) -> String {
-        format!("{}://{}{}", self.scheme, self.host, self.path)
+        format!("{}://{}{}", self.scheme, self.host, self.url_path())
     }
 
     pub fn in_progress(&self) -> bool {
@@ -160,6 +166,13 @@ pub struct Content {
     pub size: usize,
     /// A `body` le falta el final, aunque tenga todo lo que pasó: la transferencia se pudo cortar.
     pub incomplete: bool,
+}
+
+/// Un intercambio con todo lo que tiene la captura de él, leído de una vez.
+pub struct Exchange {
+    pub row: UiExchangeSummary,
+    /// La petición y la respuesta.
+    pub content: [Content; 2],
 }
 
 /// Parte de un cuerpo que se enseña en el detalle.
@@ -381,11 +394,14 @@ impl Traffic {
         self.rows[index] = row;
     }
 
-    /// Descarta las mismas filas que el store: las que quedan a más de `limit` ids de la última.
+    /// Descarta las más antiguas, igual que el store. Hay que contarlas: los ids se saltan los de las
+    /// repeticiones que siguieron en marcha después de limpiar.
     fn evict(&mut self) -> usize {
-        let oldest = self.next_id.saturating_sub(self.limit as u64);
         let mut evicted = 0;
-        while let Some(row) = self.rows.pop_front_if(|row| row.id < oldest) {
+        while self.rows.len() > self.limit
+            && let Some(row) = self.rows.pop_front()
+        {
+            self.selected = self.selected.filter(|&id| id != row.id);
             decrement(&mut self.hosts, &row.host_key());
             decrement(&mut self.domains, row.domain());
             if let Some(app) = &row.app {
@@ -400,7 +416,6 @@ impl Traffic {
                 evicted += 1;
             }
         }
-        self.selected = self.selected.filter(|&id| id >= oldest);
         evicted
     }
 

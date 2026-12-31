@@ -174,9 +174,8 @@ impl<'a> App<'a> {
         self.wait(stream.write_all(response.as_bytes())).unwrap();
     }
 
-    /// Captura una petición, la abre para repetirla y completa la credencial que falta. Devuelve su
-    /// id y el formulario.
-    fn complete(&mut self, origin: &TcpListener, url: &str) -> (u64, Entity<Form>) {
+    /// Envía una petición por el proxy. Devuelve la conexión del cliente.
+    fn send(&mut self, url: &str, headers: &str) -> TcpStream {
         let proxy = self.until("el proxy", |app| {
             app.read(|studio| match studio.feed {
                 Feed::Live { address, .. } => address,
@@ -184,29 +183,66 @@ impl<'a> App<'a> {
             })
         });
         let request = format!(
-            "POST {url}/ HTTP/1.1\r\nHost: localhost\r\nAuthorization: capturado\r\nContent-Length: 4\r\nConnection: close\r\n\r\nhola"
+            "POST {url}/ HTTP/1.1\r\nHost: localhost\r\n{headers}Content-Length: 4\r\nConnection: close\r\n\r\nhola"
         );
         let mut client = self.wait(TcpStream::connect(proxy)).unwrap();
         self.wait(client.write_all(request.as_bytes())).unwrap();
-        let (_, stream) = self.receive(origin);
-        self.answer(stream, "200 OK");
-        self.wait(client.read_to_end(&mut Vec::new())).unwrap();
+        client
+    }
 
-        let id = self.until("la petición", |app| {
-            app.read(|studio| {
-                let row = studio.traffic.row(0)?;
-                (!row.in_progress()).then_some(row.id)
-            })
-        });
+    /// La única fila de la tabla, cuando ya está como dice `ready`.
+    fn row(&mut self, ready: impl Fn(&UiExchangeSummary) -> bool) -> UiExchangeSummary {
+        self.until("la petición", |app| {
+            app.read(|studio| studio.traffic.row(0).filter(|row| ready(row)).cloned())
+        })
+    }
+
+    /// Abre una petición y el formulario para repetirla.
+    fn edit(&mut self, id: u64) -> Entity<Form> {
         let studio = self.studio.clone();
         studio.update_in(self.cx, |studio, window, cx| studio.inspect(id, window, cx));
         self.click("Replay");
-        let form = self.until("el formulario", |app| {
+        self.until("el formulario", |app| {
             app.read(|studio| studio.draft.clone())
-        });
+        })
+    }
+
+    /// Captura una petición, la abre para repetirla y completa la credencial que falta. Devuelve su
+    /// id y el formulario.
+    fn complete(&mut self, origin: &TcpListener, url: &str) -> (u64, Entity<Form>) {
+        let mut client = self.send(url, "Authorization: capturado\r\n");
+        let (_, stream) = self.receive(origin);
+        self.answer(stream, "200 OK");
+        self.wait(client.read_to_end(&mut Vec::new())).unwrap();
+        let id = self.row(|row| !row.in_progress()).id;
+        let form = self.edit(id);
         // El cursor ya está en lo que falta.
         self.cx.simulate_input("completado");
         (id, form)
+    }
+
+    /// Cómo están los dos lados del Diff, en cuanto son como dice `ready`, y todo lo que enseña.
+    fn compared(
+        &mut self,
+        ready: impl Fn(&[ExchangeState; 2]) -> bool,
+    ) -> ([ExchangeState; 2], String) {
+        self.until("la comparación", |app| {
+            app.studio.read_with(app.cx, |studio, cx| {
+                let Some(Tool::Diff(diff)) = &studio.tool else {
+                    return None;
+                };
+                let (sides, sections) = diff.read(cx).compared()?;
+                let states = sides.clone().map(|side| side.unwrap().state);
+                let mut shown = String::new();
+                for section in sections {
+                    for (_, line) in section.file.source_lines() {
+                        shown.extend([line, "\n"]);
+                    }
+                    shown.extend(section.notice.clone());
+                }
+                ready(&states).then_some((states, shown))
+            })
+        })
     }
 }
 
@@ -252,6 +288,88 @@ fn clearing_forgets_what_was_completed_for_a_replay_in_progress(cx: &mut TestApp
             assert!(studio.replay.is_none() && studio.draft.is_none() && studio.tool.is_none());
         });
     }
+    app.close();
+}
+
+/// El original puede acabar después que su replay, y entonces ya no hay más tráfico que avise de nada.
+#[gpui::test]
+fn an_original_that_fails_after_its_replay_is_compared_as_it_ended(cx: &mut TestAppContext) {
+    const WAITING: &str = "The response is still in progress.";
+    let mut app = App::open(cx);
+    let (origin, url) = app.origin();
+    // Acaba antes de abrir el Diff o con él a la vista.
+    for comparing in [false, true] {
+        let mut client = app.send(&url, "");
+        let (_, original) = app.receive(&origin);
+        let id = app.row(UiExchangeSummary::in_progress).id;
+        // El cuerpo se captura cuando acaba de enviarse, y el origen lo puede tener antes.
+        app.until("el cuerpo de la petición", |app| {
+            let draft = app.read(|studio| studio.replays.as_ref().unwrap().draft(id));
+            let body = app.wait(draft)?.body;
+            matches!(body, ReplayBody::Text(_)).then_some(())
+        });
+        app.edit(id);
+        app.click("Send");
+        let (_, replay) = app.receive(&origin);
+        app.answer(replay, "200 OK");
+        app.until("el final del replay", |app| {
+            app.button("Compare with original")
+        });
+        if comparing {
+            app.click("Compare with original");
+            let (states, shown) = app.compared(|_| true);
+            assert_eq!(
+                states,
+                [ExchangeState::InProgress, ExchangeState::Completed]
+            );
+            assert!(shown.contains(WAITING), "{shown}");
+        }
+
+        drop(original);
+        app.wait(client.read_to_end(&mut Vec::new())).unwrap();
+        let ExchangeState::Failed(reason) = app.row(|row| !row.in_progress()).state else {
+            panic!("no falló");
+        };
+        if !comparing {
+            app.click("Compare with original");
+        }
+        let (states, shown) =
+            app.compared(|[original, _]| !comparing || *original != ExchangeState::InProgress);
+        assert!(shown.contains(&reason), "{shown}");
+        assert!(!shown.contains(WAITING), "{shown}");
+        assert_eq!(
+            states,
+            [ExchangeState::Failed(reason), ExchangeState::Completed]
+        );
+        app.click("Clear traffic");
+    }
+    app.close();
+}
+
+/// Un cuerpo comprimido se envía como se capturó. El que se escribe en su lugar no lo está.
+#[gpui::test]
+fn another_body_is_not_sent_as_if_it_were_compressed(cx: &mut TestAppContext) {
+    let mut app = App::open(cx);
+    let (origin, url) = app.origin();
+    let (id, _) = app.complete(&origin, &url);
+    let draft = app.read(|studio| studio.replays.as_ref().unwrap().draft(id));
+    let mut request = app.wait(draft).unwrap();
+    request.headers = parse_headers("x-id: 1\nContent-Encoding: gzip\nx-other: 2").unwrap();
+    request.body = ReplayBody::Binary(vec![0x1f, 0x8b, 0].into());
+    let studio = app.studio.clone();
+    studio.update_in(app.cx, |studio, window, cx| {
+        studio.edit(request, window, cx);
+    });
+    app.click("Write another body");
+    app.cx.simulate_input("hola");
+    app.click("Send");
+    let (request, stream) = app.receive(&origin);
+    assert!(
+        request.contains("\r\nx-id: 1\r\nx-other: 2\r\n"),
+        "{request}"
+    );
+    assert!(!request.contains("content-encoding"), "{request}");
+    app.answer(stream, "200 OK");
     app.close();
 }
 

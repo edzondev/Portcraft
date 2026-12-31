@@ -134,9 +134,11 @@ impl Form {
             },
             ReplayBody::Unavailable { size } => Body::Captured {
                 info: match to_usize(size) {
-                    0 => "This body has not been captured yet.".to_owned(),
+                    0 => "The capture did not have this body. If it was still being sent, cancel \
+                          and replay it again."
+                        .to_owned(),
                     size => format!(
-                        "The capture does not have this body ({}).",
+                        "This body cannot be repeated from the capture ({}).",
                         table::size_label(size)
                     ),
                 },
@@ -241,10 +243,19 @@ impl Form {
         });
     }
 
+    /// Pone otro cuerpo, vacío, en lugar del capturado. No estará comprimido, aunque lo estuviera ese.
     fn write_body(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let field = Self::field(String::new(), window, cx);
         field.update(cx, |field, cx| field.focus(window, cx));
         self.body = Body::Text(field);
+        self.headers.update(cx, |headers, cx| {
+            let text = headers.value();
+            let kept = text.split_inclusive('\n').filter(|line| {
+                let name = line.split_once(':').map_or("", |(name, _)| name);
+                !name.trim().eq_ignore_ascii_case("content-encoding")
+            });
+            headers.replace_all(kept.collect::<String>(), window, cx);
+        });
         self.check(cx);
     }
 
@@ -436,8 +447,7 @@ enum Progress {
         stop: Option<watch::Sender<()>>,
     },
     Done {
-        /// El original y el replay. Falta el que ya no esté en la captura.
-        rows: Box<[Option<UiExchangeSummary>; 2]>,
+        exchange: ExchangeId,
         /// Redirección que el usuario tiene que confirmar.
         redirect: Option<ReplayRequest>,
     },
@@ -551,7 +561,7 @@ impl Studio {
         result: Result<Result<Replayed, ReplayError>, JoinError>,
         cx: &mut Context<Self>,
     ) {
-        let (Some(replay), Some(replays)) = (&mut self.replay, &self.replays) else {
+        let Some(replay) = &mut self.replay else {
             return;
         };
         cx.notify();
@@ -560,10 +570,7 @@ impl Studio {
             return;
         }
         replay.progress = match result {
-            Ok(Ok(Replayed { exchange, redirect })) => Progress::Done {
-                rows: Box::new([ExchangeId(replay.original), exchange].map(|id| replays.row(id))),
-                redirect,
-            },
+            Ok(Ok(Replayed { exchange, redirect })) => Progress::Done { exchange, redirect },
             Ok(Err(error)) => Progress::NotSent(error.to_string()),
             Err(_) => Progress::NotSent("the proxy stopped".to_owned()),
         };
@@ -573,14 +580,17 @@ impl Studio {
     pub(super) fn replay_band(&self, cx: &Context<Self>) -> Option<Div> {
         let replay = self.replay.as_ref()?;
         let original = replay.original;
+        // Se miran cada vez: el original puede acabar después que el replay, y salir los dos de la
+        // captura.
+        let captured = |id| self.replays.as_ref()?.row(id);
         let (color, text) = match &replay.progress {
             Progress::Running { stop: Some(_) } => (TEXT, format!("Replaying #{original}…")),
             Progress::Running { stop: None } => {
                 (MUTED, format!("Stopping the replay of #{original}…"))
             }
             Progress::NotSent(reason) => (CORAL, format!("Could not replay #{original}: {reason}")),
-            Progress::Done { rows, redirect } => {
-                let (color, outcome) = outcome(rows[1].as_ref(), redirect.as_ref());
+            Progress::Done { exchange, redirect } => {
+                let (color, outcome) = outcome(captured(*exchange).as_ref(), redirect.as_ref());
                 (color, format!("Replay of #{original}: {outcome}"))
             }
         };
@@ -608,8 +618,12 @@ impl Studio {
                 }));
             }
             Progress::NotSent(_) => band,
-            Progress::Done { rows, redirect } => band
-                .when(redirect.is_some(), |band| {
+            Progress::Done { exchange, redirect } => {
+                let id = exchange.0;
+                // Puede no estar en la tabla: en pausa no llega, y un filtro la puede ocultar.
+                let listed = self.traffic.visible.binary_search(&id).is_ok();
+                let sides = [ExchangeId(original), *exchange].map(captured);
+                band.when(redirect.is_some(), |band| {
                     let review = cx.listener(|this, _, window, cx| {
                         let last = this.replay.as_ref().map(|replay| &replay.progress);
                         if let Some(Progress::Done { redirect, .. }) = last
@@ -620,20 +634,16 @@ impl Studio {
                     });
                     band.child(button("replay", "Review redirect").on_click(review))
                 })
-                .when_some(rows[1].as_ref().map(|row| row.id), |band, id| {
-                    // Puede no estar en la tabla: en pausa no llega, y un filtro la puede ocultar.
-                    let listed = self.traffic.visible.binary_search(&id).is_ok();
+                .when(listed, |band| {
                     let open = cx.listener(move |this, _, window, cx| this.inspect(id, window, cx));
-                    band.when(listed, |band| {
-                        band.child(button("search", "View replay").on_click(open))
-                    })
+                    band.child(button("search", "View replay").on_click(open))
                 })
-                .when(rows.iter().all(Option::is_some), |band| {
-                    let rows = rows.clone();
+                .when(sides.iter().all(Option::is_some), |band| {
                     let open =
-                        cx.listener(move |this, _, _, cx| this.compare(*rows.clone(), 1, cx));
+                        cx.listener(move |this, _, _, cx| this.compare(sides.clone(), 1, cx));
                     band.child(button("compare", "Compare with original").on_click(open))
-                }),
+                })
+            }
         };
         let edit = cx.listener(|this, _, window, cx| {
             let form = this.replay.as_ref().and_then(|replay| replay.form.clone());

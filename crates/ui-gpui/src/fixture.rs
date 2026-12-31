@@ -2,8 +2,8 @@
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::traffic::{
-    BODY_LIMIT, Content, ContentFuture, DetailFuture, Direction, ExchangeState, MessageKind,
-    MessagesFuture, StreamKind, StreamMessage, StreamMessages, TrafficSource, UiBody,
+    BODY_LIMIT, Content, ContentFuture, DetailFuture, Direction, Exchange, ExchangeState,
+    MessageKind, MessagesFuture, StreamKind, StreamMessage, StreamMessages, TrafficSource, UiBody,
     UiExchangeDetail, UiExchangeSummary, UiMessage,
 };
 
@@ -115,12 +115,13 @@ impl TrafficSource for Fixture {
     fn content(&self, row: &UiExchangeSummary) -> ContentFuture {
         let row = row.clone();
         Box::pin(async move {
-            Some(Fixture::messages(&row).map(|(headers, body)| Content {
+            let content = Fixture::messages(&row).map(|(headers, body)| Content {
                 headers,
                 size: body.len(),
                 body: body.into_bytes(),
                 incomplete: false,
-            }))
+            });
+            Some(Exchange { row, content })
         })
     }
 

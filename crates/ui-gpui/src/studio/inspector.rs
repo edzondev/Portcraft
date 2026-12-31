@@ -188,7 +188,11 @@ impl Inspector {
         }
         let socket = row.stream == Some(StreamKind::WebSocket);
         let mut headers = detail.response.headers.lines();
-        let compressed = headers.any(|line| line.starts_with("content-encoding:"));
+        let compressed = headers.any(|line| match line.split_once(": ") {
+            Some(("content-encoding", coding)) => !coding.eq_ignore_ascii_case("identity"),
+            Some(("transfer-encoding", codings)) => !codings.eq_ignore_ascii_case("chunked"),
+            _ => false,
+        });
         let no_messages = match (socket, row.in_progress()) {
             (true, true) => "No messages yet",
             (true, false) => "No messages",

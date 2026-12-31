@@ -10,8 +10,8 @@ use proxy_core::{
 use tokio::sync::broadcast::{Receiver, error::TryRecvError};
 
 use crate::traffic::{
-    BODY_LIMIT, Content, ContentFuture, DetailFuture, ExchangeState, MessagesFuture, StreamKind,
-    TrafficSource, UiBody, UiExchangeDetail, UiExchangeSummary, UiMessage,
+    BODY_LIMIT, Content, ContentFuture, DetailFuture, Exchange, ExchangeState, MessagesFuture,
+    StreamKind, TrafficSource, UiBody, UiExchangeDetail, UiExchangeSummary, UiMessage,
 };
 
 /// Eventos que se procesan de una vez, para que una ráfaga no detenga el hilo de UI.
@@ -128,7 +128,10 @@ impl TrafficSource for Capture {
             {
                 response.incomplete = response.body.len() < response.size;
             }
-            Some([request, response])
+            Some(Exchange {
+                row: self::row(summary),
+                content: [request, response],
+            })
         })
     }
 

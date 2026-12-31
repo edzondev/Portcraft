@@ -5,7 +5,7 @@ use gpui::WeakEntity;
 use gpui_component::diff::{Diff, DiffFile, DiffHunkSeparator, DiffMode, DiffState};
 
 use super::{
-    compare::{Exchange, Section, compare},
+    compare::{Section, compare},
     inspector::styles,
     *,
 };
@@ -53,6 +53,15 @@ impl Comparison {
         view
     }
 
+    /// Los dos lados y sus diferencias, cuando ya se han comparado.
+    #[cfg(test)]
+    pub fn compared(&self) -> Option<(&[Option<UiExchangeSummary>; 2], &[Section])> {
+        match &self.outcome {
+            Outcome::Ready { sections, .. } => Some((&self.sides, sections)),
+            _ => None,
+        }
+    }
+
     pub fn contains(&self, id: u64) -> bool {
         self.sides.iter().flatten().any(|row| row.id == id)
     }
@@ -68,16 +77,19 @@ impl Comparison {
         self.compare(source, cx);
     }
 
-    /// Vuelve a comparar si alguno de los dos ha terminado o ha empezado a responder.
+    /// Vuelve a comparar si alguno de los dos ha terminado o ha empezado a responder. `rows` son las
+    /// filas que acaban de llegar: en pausa, la tabla puede no tenerlas.
     pub fn refresh(
         &mut self,
-        traffic: &Traffic,
+        rows: &[UiExchangeSummary],
         source: &dyn TrafficSource,
         cx: &mut Context<Self>,
     ) {
         let mut changed = false;
         for side in self.sides.iter_mut().flatten() {
-            if let Some(row) = traffic.get(side.id)
+            // Uno terminado ya no cambia: lo que llegue de él es anterior.
+            if side.in_progress()
+                && let Some(row) = rows.iter().rfind(|row| row.id == side.id)
                 && (row.status, &row.state) != (side.status, &side.state)
             {
                 *side = row.clone();
@@ -91,37 +103,36 @@ impl Comparison {
 
     fn compare(&mut self, source: &dyn TrafficSource, cx: &mut Context<Self>) {
         cx.notify();
-        let [Some(left), Some(right)] = self.sides.clone() else {
+        let [Some(left), Some(right)] = &self.sides else {
             self.outcome = Outcome::Choosing;
             return;
         };
-        let contents = [&left, &right].map(|row| source.content(row));
-        let sections = cx.background_spawn(async move {
-            let [left_content, right_content] = contents;
-            let left = Exchange {
-                row: left,
-                content: left_content.await?,
-            };
-            let right = Exchange {
-                row: right,
-                content: right_content.await?,
-            };
-            Some(compare([&left, &right]))
+        let [left, right] = [left, right].map(|row| source.content(row));
+        let compared = cx.background_spawn(async move {
+            let (left, right) = (left.await?, right.await?);
+            let sections = compare([&left, &right]);
+            Some(([left.row, right.row], sections))
         });
         self.outcome = Outcome::Comparing;
         self.comparing = cx.spawn(async move |view, cx| {
-            let sections = sections.await;
+            let compared = compared.await;
             // Solo falla si se cerró la comparación.
-            let _ = view.update(cx, |view, cx| view.show(sections, cx));
+            let _ = view.update(cx, |view, cx| view.show(compared, cx));
         });
     }
 
-    fn show(&mut self, sections: Option<Vec<Section>>, cx: &mut Context<Self>) {
+    fn show(
+        &mut self,
+        compared: Option<([UiExchangeSummary; 2], Vec<Section>)>,
+        cx: &mut Context<Self>,
+    ) {
         cx.notify();
-        let Some(sections) = sections else {
+        let Some((rows, sections)) = compared else {
             self.outcome = Outcome::Gone;
             return;
         };
+        // Las que se compararon: las que se eligieron pueden ser anteriores.
+        self.sides = rows.map(Some);
         let files: Vec<_> = sections
             .iter()
             .map(|section| section.file.clone())
@@ -165,7 +176,7 @@ impl Comparison {
                     .child(mono(format!("#{}", row.id)).text_color(rgb(DIM)))
                     .child(mono(row.method.clone()))
                     .child(
-                        mono(format!("{}{}", row.host, row.path))
+                        mono(format!("{}{}", row.host, row.url_path()))
                             .min_w_0()
                             .truncate()
                             .text_color(rgb(MUTED)),

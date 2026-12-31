@@ -23,6 +23,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use base64::prelude::{BASE64_STANDARD, Engine};
 use futures_util::{SinkExt, StreamExt};
 use http_body_util::{BodyExt, Empty, Full, combinators::BoxBody};
 use hyper::{
@@ -55,6 +56,7 @@ use tokio_tungstenite::{
     WebSocketStream, accept_hdr_async,
     tungstenite::{
         Message,
+        handshake::derive_accept_key,
         protocol::{CloseFrame, frame::coding::CloseCode},
     },
 };
@@ -110,7 +112,8 @@ fn ok(body: impl Into<Bytes>) -> Response<Body> {
 fn redirect(status: u16, location: &str) -> Response<Body> {
     Response::builder()
         .status(status)
-        .header("location", location)
+        // `from_str` solo admite ASCII, y por la red puede llegar cualquier byte.
+        .header("location", location.as_bytes())
         .body(full("aparta"))
         .unwrap()
 }
@@ -766,6 +769,8 @@ async fn redirects_within_the_origin_are_followed() {
     let mut origin = Origin::start(|request| match request.uri().path() {
         "/entrar" => redirect(302, "/inicio?x=1"),
         "/mover" => redirect(307, "guardar"),
+        // Como lo envían muchos servidores, sin codificar.
+        "/buscar" => redirect(302, "/año?q=ñ"),
         _ => ok("dentro"),
     })
     .await;
@@ -773,6 +778,7 @@ async fn redirects_within_the_origin_are_followed() {
     for (path, next, method, body) in [
         ("/entrar", "/inicio?x=1", "GET", ""),
         ("/mover", "/guardar", "POST", "datos"),
+        ("/buscar", "/a%C3%B1o?q=%C3%B1", "GET", ""),
     ] {
         let head = format!(
             "POST http://{0}{path} HTTP/1.1\r\nHost: {0}\r\nAuthorization: a\r\n\
@@ -1202,6 +1208,7 @@ async fn an_unfinished_upload_is_not_an_empty_body() {
     assert!(ReplayRequest::new(&setup.store, id).await.is_none());
 }
 
+/// Los trailers no se capturan, así que tampoco se anuncian: el origen los echaría en falta.
 #[tokio::test]
 async fn a_chunked_upload_is_repeated_with_its_length() {
     let mut origin = Origin::start(|_| ok("")).await;
@@ -1209,18 +1216,140 @@ async fn a_chunked_upload_is_repeated_with_its_length() {
     let mut client = TcpStream::connect(setup.proxy.local_addr()).await.unwrap();
     let request = format!(
         "POST http://{0}/ HTTP/1.1\r\nHost: {0}\r\nTransfer-Encoding: chunked\r\n\
-         Connection: close\r\n\r\n4\r\nhola\r\n3\r\n, a\r\n0\r\n\r\n",
+         Trailer: x-suma\r\nConnection: close\r\n\r\n\
+         4\r\nhola\r\n3\r\n, a\r\n0\r\nx-suma: 1\r\n\r\n",
         origin.addr
     );
     client.write_all(request.as_bytes()).await.unwrap();
     client.read_to_end(&mut Vec::new()).await.unwrap();
     let id = setup.finished(setup.last()).await.id;
-    assert_eq!(origin.next().await.body(), "hola, a");
+    let seen = origin.next().await;
+    assert_eq!(seen.body(), "hola, a");
+    assert_eq!(seen.headers()["trailer"], "x-suma");
     setup.replayed(setup.draft(id).await).await;
     let seen = origin.next().await;
     assert_eq!(seen.body(), "hola, a");
     assert_eq!(seen.headers()["content-length"], "7");
-    assert!(!seen.headers().contains_key("transfer-encoding"));
+    for name in ["transfer-encoding", "trailer"] {
+        assert!(!seen.headers().contains_key(name), "{name}");
+    }
+}
+
+/// Lo que va dentro del `chunked` sigue comprimido, y es el origen quien lo deshace. Repetido con su
+/// longitud y sin decir nada, lo tomaría por el contenido.
+#[tokio::test]
+async fn a_body_encoded_for_its_transfer_has_to_be_replaced() {
+    const GZIP: &[u8] = b"\x1f\x8b\x08\x00secreto-comprimido";
+    let mut origin = Origin::start(|_| ok("")).await;
+    let setup = Setup::start("transfer_encoding").await;
+    for (content_type, encoding) in [
+        ("application/octet-stream", "gzip, chunked"),
+        ("text/plain", "GZIP\r\nTransfer-Encoding: Chunked"),
+        ("application/json", "gzip,chunked"),
+    ] {
+        let mut client = TcpStream::connect(setup.proxy.local_addr()).await.unwrap();
+        let head = format!(
+            "POST http://{0}/ HTTP/1.1\r\nHost: {0}\r\nContent-Type: {content_type}\r\n\
+             Transfer-Encoding: {encoding}\r\nConnection: close\r\n\r\n{1:x}\r\n",
+            origin.addr,
+            GZIP.len()
+        );
+        let request = [head.as_bytes(), GZIP, b"\r\n0\r\n\r\n"].concat();
+        client.write_all(&request).await.unwrap();
+        client.read_to_end(&mut Vec::new()).await.unwrap();
+        let id = setup.finished(setup.last()).await.id;
+        let seen = origin.next().await;
+        assert_eq!(seen.body(), GZIP);
+        assert!(seen.headers().get_all("transfer-encoding").iter().count() > 0);
+        // Un JSON puede llevar secretos, y así no se pueden buscar.
+        let captured = setup.store.get_detail(id).unwrap().request_body;
+        let kept = content_type != "application/json";
+        assert_eq!(captured.preview() == GZIP, kept, "{content_type}");
+        assert_eq!(captured.is_truncated(), !kept, "{content_type}");
+
+        let draft = setup.draft(id).await;
+        let ReplayBody::Unavailable { size } = draft.body else {
+            panic!("{content_type}: {:?}", draft.body);
+        };
+        assert_eq!(size, GZIP.len() as u64);
+        let error = setup.replay(draft.clone()).await.unwrap_err();
+        assert!(matches!(error, ReplayError::Incomplete(_)), "{error:?}");
+        origin.assert_quiet();
+
+        let request = changed(&draft, |request| {
+            request.body = ReplayBody::Text("hola".to_owned());
+        });
+        setup.replayed(request).await;
+        let seen = origin.next().await;
+        assert_eq!(seen.body(), "hola");
+        assert_eq!(seen.headers()["content-length"], "4");
+        assert!(!seen.headers().contains_key("transfer-encoding"));
+    }
+}
+
+/// Un `*` pregunta por el servidor entero y no es una ruta. En una URL es no tener ninguna: pegado al
+/// host sería otro host, y pegado al puerto, uno que no existe (RFC 9112 §3.2.4).
+#[tokio::test]
+async fn requests_for_the_whole_server_are_repeated_as_they_were() {
+    let (ca, acceptor) = origin_tls();
+    let origin = TcpListener::bind(LOOPBACK).await.unwrap();
+    let addr = origin.local_addr().unwrap();
+    let setup = Setup::start_with("asterisk", Some(&ca), |_| {}).await;
+    let (sender, mut heads) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = origin.accept().await {
+            let mut stream = acceptor.accept(stream).await.unwrap();
+            sender.send(read_head(&mut stream).await).unwrap();
+            let response = b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
+            stream.write_all(response).await.unwrap();
+        }
+    });
+    let mut received = async |method: &str, target: &str| {
+        let head = timeout(LIMIT, heads.recv()).await;
+        let head = head.expect("no llegó al origen").unwrap();
+        let line = format!("{method} {target} HTTP/1.1\r\n");
+        assert!(head.starts_with(&line), "{head}");
+        let host = format!("\r\nhost: {addr}\r\n");
+        assert!(head.to_ascii_lowercase().contains(&host), "{head}");
+    };
+
+    // Solo está definido para `OPTIONS`, pero hay protocolos que lo usan con otros.
+    for method in ["OPTIONS", "M-SEARCH"] {
+        let tunnel = setup.tunnel(addr, "http/1.1").await;
+        let head = format!("{method} * HTTP/1.1\r\nHost: {addr}\r\n");
+        let id = setup.capture_on(tunnel, &head, b"").await;
+        received(method, "*").await;
+        let draft = setup.draft(id).await;
+        assert_eq!(draft.url, format!("https://{addr}"));
+        assert_eq!(draft.other_origin(), None);
+        let summary = setup.replayed(draft.clone()).await;
+        received(method, "*").await;
+        let original = setup.store.get_summary(id).unwrap();
+        assert_eq!(
+            (&summary.host, &summary.path),
+            (&original.host, &original.path)
+        );
+
+        // Una barra, en cambio, es una ruta como otra cualquiera.
+        for path in ["/", "/*", "/?a=1", &format!("/?url={}", draft.url)] {
+            let request = changed(&draft, |request| request.url.push_str(path));
+            assert_eq!(setup.replayed(request).await.path, path);
+            received(method, path).await;
+        }
+    }
+
+    // Si se borra la ruta, solo `OPTIONS` pasa a preguntar por el servidor entero.
+    for (method, target) in [("OPTIONS", "*"), ("GET", "/")] {
+        let tunnel = setup.tunnel(addr, "http/1.1").await;
+        let head = format!("{method} /ruta HTTP/1.1\r\nHost: {addr}\r\n");
+        let id = setup.capture_on(tunnel, &head, b"").await;
+        received(method, "/ruta").await;
+        let request = changed(&setup.draft(id).await, |request| {
+            request.url = format!("https://{addr}");
+        });
+        assert_eq!(setup.replayed(request).await.path, target);
+        received(method, target).await;
+    }
 }
 
 #[tokio::test]
@@ -1288,13 +1417,16 @@ async fn events_are_captured_while_the_replay_is_open() {
     assert_eq!(body.preview(), b"data: uno\n\ndata: dos\n\n");
 }
 
-/// Handshake de un WebSocket con la clave del RFC 6455 §1.3.
+/// La del RFC 6455 §1.3.
+const CAPTURED_KEY: &str = "dGhlIHNhbXBsZSBub25jZQ==";
+
+/// Handshake de un WebSocket.
 fn handshake(origin: SocketAddr) -> String {
     format!(
         "GET http://{origin}/socket HTTP/1.1\r\nHost: {origin}\r\n\
          Connection: keep-alive, Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
-         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Extensions: \
-         permessage-deflate\r\nAuthorization: a\r\n\r\n"
+         Sec-WebSocket-Key: {CAPTURED_KEY}\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\
+         Authorization: a\r\n\r\n"
     )
 }
 
@@ -1327,10 +1459,6 @@ async fn a_websocket_is_opened_again_and_closed_cleanly() {
         let received = received.unwrap();
         assert_eq!(received.uri(), "/socket");
         assert_eq!(received.headers()["authorization"], "a");
-        assert_eq!(
-            received.headers()["sec-websocket-key"],
-            "dGhlIHNhbXBsZSBub25jZQ=="
-        );
         assert!(!received.headers().contains_key("sec-websocket-extensions"));
 
         server.send(Message::text("hola")).await.unwrap();
@@ -1487,6 +1615,87 @@ async fn a_websocket_that_a_client_would_reject_is_not_listened_to() {
         let messages = setup.store.get_messages(summary.id, 0).unwrap();
         assert!(messages.messages.is_empty(), "{messages:?}");
     }
+}
+
+/// Si se repitiera, un 101 de otra conexión también demostraría que el origen leyó esta petición
+/// (RFC 6455 §4.1).
+#[tokio::test]
+async fn every_websocket_is_opened_with_a_new_key() {
+    let setup = Setup::start("websocket_key").await;
+    let origin = TcpListener::bind(LOOPBACK).await.unwrap();
+    let mut request = rejected_handshake(&setup, &origin).await;
+    assert_eq!(value(&request.headers, "sec-websocket-key"), None);
+    // Tampoco sale la que se escriba a mano: se calcula, como el resto de lo que es de la conexión.
+    request.headers.push(Header {
+        name: "Sec-WebSocket-Key".to_owned(),
+        value: CAPTURED_KEY.to_owned(),
+    });
+
+    let mut keys = vec![CAPTURED_KEY.to_owned()];
+    let mut response = String::new();
+    for stale in [false, true] {
+        let serving = async {
+            let (mut stream, _) = origin.accept().await.unwrap();
+            let head = read_head(&mut stream).await;
+            let sent: Vec<_> = head
+                .lines()
+                .filter_map(|line| line.split_once(": "))
+                .filter(|(name, _)| name.eq_ignore_ascii_case("sec-websocket-key"))
+                .map(|(_, key)| key.to_owned())
+                .collect();
+            let [key] = &sent[..] else { panic!("{head}") };
+            assert_eq!(BASE64_STANDARD.decode(key).unwrap().len(), 16, "{key}");
+            assert!(!keys.contains(key), "{key}");
+            if !stale {
+                response = format!(
+                    "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n\
+                     Upgrade: websocket\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+                    derive_accept_key(key.as_bytes())
+                );
+            }
+            keys.extend(sent);
+            // El 101 y un cierre.
+            let response = [response.as_bytes(), b"\x88\x02\x03\xe8"].concat();
+            stream.write_all(&response).await.unwrap();
+            // Con datos por leer, Windows corta la conexión.
+            let _ = stream.read_to_end(&mut Vec::new()).await;
+        };
+        let (summary, ()) = timeout(LIMIT, async {
+            tokio::join!(setup.replayed(request.clone()), serving)
+        })
+        .await
+        .expect("no se cerró");
+        assert_eq!(summary.status, Some(101));
+        if stale {
+            let expected = "no corresponde a la sec-websocket-key enviada";
+            assert!(reason(&summary).contains(expected), "{summary:?}");
+        } else {
+            assert_eq!(summary.state, ExchangeState::Completed);
+        }
+    }
+}
+
+/// Basta con cambiar el esquema: lo que falta del handshake se calcula.
+#[tokio::test]
+async fn any_get_can_be_repeated_as_a_websocket() {
+    let origin = Origin::start(|_| ok("")).await;
+    let setup = Setup::start("to_websocket").await;
+    let id = setup.capture_get(origin.addr).await;
+    let listener = TcpListener::bind(LOOPBACK).await.unwrap();
+    let url = format!("ws://{}/", listener.local_addr().unwrap());
+    let request = setup.draft_to(id, url).await;
+    let serving = async {
+        let mut server = accept_websocket(&listener).await;
+        server.close(None).await.unwrap();
+        while let Some(Ok(_)) = server.next().await {}
+    };
+    let (summary, ()) = timeout(LIMIT, async {
+        tokio::join!(setup.replayed(request), serving)
+    })
+    .await
+    .expect("no se cerró");
+    assert_eq!(summary.state, ExchangeState::Completed);
+    assert_eq!(summary.stream, Some(StreamKind::WebSocket));
 }
 
 #[tokio::test]

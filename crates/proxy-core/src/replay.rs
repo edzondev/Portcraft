@@ -14,23 +14,28 @@ use std::{
     time::Duration,
 };
 
+use base64::prelude::{BASE64_STANDARD, Engine};
 use http_body_util::{BodyExt, Either};
 use hyper::{
     HeaderMap, Method, Request, StatusCode, Uri, Version,
     body::{Body, Bytes, Frame, SizeHint},
     header::{
         CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH, COOKIE, HOST, HeaderName, HeaderValue,
-        LOCATION, TRANSFER_ENCODING, UPGRADE,
+        LOCATION, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_VERSION, TRAILER, TRANSFER_ENCODING, UPGRADE,
     },
     http::{response, uri::PathAndQuery},
 };
+use ring::rand::{SecureRandom, SystemRandom};
 use tokio::{select, sync::watch, time::timeout};
 use url::Url;
 
 use crate::{
     CaptureStore, CapturedBody, ExchangeId, Header, Protocol, ProxyConfig, REDACTED, Scheme,
     capture::{Exchange, Source, remove_credentials, to_usize},
-    forward::{Forwarder, Target, check_handshake, host_header, opens_websocket, prepare},
+    forward::{
+        Forwarder, Target, check_handshake, has_transfer_coding, host_header, opens_websocket,
+        prepare,
+    },
     tls::origin_config,
 };
 
@@ -74,10 +79,11 @@ impl Default for ReplayConfig {
 /// Petición que se va a repetir. Se puede cambiar antes de enviarla con [`replay`].
 #[derive(Clone)]
 pub struct ReplayRequest {
-    /// URL completa. Con `ws` o `wss` abre un WebSocket.
+    /// URL completa. Con `ws` o `wss` abre un WebSocket. Si acaba en el host, un `OPTIONS` pregunta por
+    /// el servidor entero, y no por su `/`. Con otro método solo lo hace si también lo hacía la captura.
     pub url: String,
-    /// Las que se calculan al enviar (`content-length`, `connection`…) se ignoran. Sin `host` se usa
-    /// el de la URL.
+    /// Las que se calculan al enviar (`content-length`, `connection`, `sec-websocket-key`…) se
+    /// ignoran. Sin `host` se usa el de la URL.
     pub headers: Vec<Header>,
     pub body: ReplayBody,
     /// Permite enviarla a [`ReplayRequest::other_origin`]. Solo debe activarlo una decisión del
@@ -85,6 +91,8 @@ pub struct ReplayRequest {
     pub any_host: bool,
     method: Method,
     original: ExchangeId,
+    /// El destino de la captura es un `*`: el servidor entero, y no una ruta suya.
+    whole_server: bool,
     /// El que ya recibió lo que lleva: el de la captura o, si sigue una redirección, el que la envió.
     /// Falta si la captura no tiene una URL válida, y entonces cualquier destino es otro.
     origin: Option<Origin>,
@@ -96,8 +104,8 @@ pub enum ReplayBody {
     /// Donde la captura tapó algo hay un [`REDACTED`], que no se envía.
     Text(String),
     Binary(Bytes),
-    /// La captura no lo tiene entero, o no se sabe qué tapó. Hay que sustituirlo por otro cuerpo,
-    /// que puede estar vacío.
+    /// La captura no lo tiene entero, no se sabe qué tapó o está comprimido para la transferencia, que
+    /// aquí no se repite. Hay que sustituirlo por otro cuerpo, que puede estar vacío.
     Unavailable {
         /// Bytes que tenía. Es 0 si todavía se está enviando.
         size: u64,
@@ -300,11 +308,21 @@ impl ReplayRequest {
             }
         }
         let websocket = detail.request_body.size() == 0 && opens_websocket(&request);
+        let encoded = has_transfer_coding(request.headers());
         prepare(&mut request);
         let sent = request.headers_mut();
-        // El cambio de protocolo lo dice la URL, y la longitud, el cuerpo.
-        for name in [CONNECTION, UPGRADE, CONTENT_LENGTH, TRANSFER_ENCODING] {
+        // El cambio de protocolo lo dice la URL, y la longitud, el cuerpo. Los trailers no se capturan.
+        for name in [
+            CONNECTION,
+            UPGRADE,
+            CONTENT_LENGTH,
+            TRANSFER_ENCODING,
+            TRAILER,
+        ] {
             sent.remove(name);
+        }
+        if websocket {
+            sent.remove(SEC_WEBSOCKET_KEY);
         }
         if sent.get(HOST).is_some_and(|host| host == &summary.host) {
             sent.remove(HOST);
@@ -315,7 +333,7 @@ impl ReplayRequest {
         if summary.protocol == Protocol::Http2 {
             join_cookies(&mut headers);
         }
-        let body = ReplayBody::captured(&detail.request_body).await;
+        let body = ReplayBody::captured(&detail.request_body, encoded).await;
         if matches!(body, ReplayBody::Unavailable { .. }) {
             // El que lo sustituya no estará comprimido.
             headers.retain(|header| header.name != CONTENT_ENCODING.as_str());
@@ -327,7 +345,9 @@ impl ReplayRequest {
             (Scheme::Http, true) => "ws",
             (Scheme::Https, true) => "wss",
         };
-        let url = format!("{scheme}://{}{}", summary.host, summary.path);
+        let whole_server = summary.path == "*";
+        let path = if whole_server { "" } else { &summary.path };
+        let url = format!("{scheme}://{}{path}", summary.host);
         Some(Self {
             origin: Destination::parse(&url).ok().map(|url| url.origin()),
             url,
@@ -336,6 +356,7 @@ impl ReplayRequest {
             any_host: false,
             method: request.method().clone(),
             original: id,
+            whole_server,
         })
     }
 
@@ -392,9 +413,16 @@ impl ReplayRequest {
         let length = body.len();
         let mut request = Request::new(Either::Right(Chunks(body)));
         *request.method_mut() = self.method.clone();
+        let path = match &destination.path {
+            // Así se escribe en una URL (RFC 9112 §3.2.4).
+            None if self.whole_server || self.method == Method::OPTIONS => {
+                Some(PathAndQuery::from_static("*"))
+            }
+            path => path.clone(),
+        };
         *request.uri_mut() = destination
             .target
-            .uri(destination.path.clone())
+            .uri(path)
             .map_err(|_| Destination::invalid("no se puede enviar"))?;
         let headers = request.headers_mut();
         for header in &self.headers {
@@ -405,6 +433,11 @@ impl ReplayRequest {
         if destination.websocket {
             headers.insert(CONNECTION, HeaderValue::from_static("Upgrade"));
             headers.insert(UPGRADE, HeaderValue::from_static("websocket"));
+            headers.insert(SEC_WEBSOCKET_KEY, websocket_key()?);
+            // La única que hay. Falta si la petición capturada no abría un WebSocket.
+            headers
+                .entry(SEC_WEBSOCKET_VERSION)
+                .or_insert(HeaderValue::from_static("13"));
             if !opens_websocket(&request) {
                 return Err(ReplayError::Invalid(
                     "un WebSocket se abre con un GET sin cuerpo".to_owned(),
@@ -433,7 +466,8 @@ impl ReplayRequest {
             StatusCode::TEMPORARY_REDIRECT | StatusCode::PERMANENT_REDIRECT => false,
             _ => return None,
         };
-        let location = response.headers.get(LOCATION)?.to_str().ok()?;
+        // `HeaderValue::to_str` solo admite ASCII, y hay servidores que no codifican el resto.
+        let location = str::from_utf8(response.headers.get(LOCATION)?.as_bytes()).ok()?;
         let mut url = Url::parse(&self.url).ok()?.join(location).ok()?;
         url.set_fragment(None);
         let from = Destination::parse(&self.url).ok()?;
@@ -445,6 +479,7 @@ impl ReplayRequest {
         let mut next = Self {
             url: url.into(),
             any_host: false,
+            whole_server: false,
             origin: Some(from.origin()),
             ..self.clone()
         };
@@ -495,6 +530,17 @@ fn join_cookies(headers: &mut Vec<Header>) {
     headers.extend(joined);
 }
 
+/// Una clave nueva para abrir un WebSocket. Con la de otra conexión, su 101 también valdría para esta
+/// (RFC 6455 §4.1).
+fn websocket_key() -> Result<HeaderValue, ReplayError> {
+    let mut nonce = [0; 16];
+    let filled = SystemRandom::new().fill(&mut nonce);
+    filled
+        .ok()
+        .and_then(|()| HeaderValue::try_from(BASE64_STANDARD.encode(nonce)).ok())
+        .ok_or_else(|| ReplayError::Invalid("no se pudo generar la sec-websocket-key".to_owned()))
+}
+
 fn append(headers: &mut HeaderMap, header: &Header) -> Result<(), ReplayError> {
     let Header { name, value } = header;
     let invalid = |reason| ReplayError::Invalid(format!("la cabecera {name:?} {reason}"));
@@ -514,9 +560,11 @@ fn append(headers: &mut HeaderMap, header: &Header) -> Result<(), ReplayError> {
 }
 
 impl ReplayBody {
-    async fn captured(body: &CapturedBody) -> Self {
+    /// `encoded` indica que los bytes capturados no son los del contenido: ver
+    /// [`has_transfer_coding`].
+    async fn captured(body: &CapturedBody, encoded: bool) -> Self {
         let unavailable = Self::Unavailable { size: body.size() };
-        if body.is_pending() || body.is_truncated() {
+        if encoded || body.is_pending() || body.is_truncated() {
             return unavailable;
         }
         let (Ok(bytes), Some(hidden)) = (body.read(0, usize::MAX).await, body.hidden()) else {
@@ -537,7 +585,7 @@ impl ReplayBody {
             Self::Text(text) => Ok(Bytes::copy_from_slice(text.as_bytes())),
             Self::Binary(bytes) => Ok(bytes.clone()),
             Self::Unavailable { .. } => Err(ReplayError::Incomplete(
-                "el cuerpo, que la captura no tiene".to_owned(),
+                "el cuerpo, que no se puede repetir desde la captura".to_owned(),
             )),
         }
     }
@@ -576,16 +624,15 @@ struct Destination {
     /// `ws` y `wss` son HTTP y HTTPS con otro nombre.
     target: Target,
     websocket: bool,
+    /// Falta si la URL acaba en el host.
     path: Option<PathAndQuery>,
     host: HeaderValue,
 }
 
 impl Destination {
     fn parse(url: &str) -> Result<Self, ReplayError> {
-        let uri: Uri = url
-            .trim()
-            .parse()
-            .map_err(|_| Self::invalid("está mal escrita"))?;
+        let url = url.trim();
+        let uri: Uri = url.parse().map_err(|_| Self::invalid("está mal escrita"))?;
         let parts = uri.into_parts();
         let scheme = parts.scheme.map(|scheme| scheme.as_str().to_lowercase());
         let (scheme, websocket) = match scheme.as_deref() {
@@ -612,11 +659,14 @@ impl Destination {
         if authority.port().is_none() && authority.as_str() != authority.host() {
             return Err(Self::invalid("el puerto no es un número de 0 a 65535"));
         }
+        // `Uri` pone una barra a la que acaba en el host.
+        let rest = url.split_once("://").map(|(_, rest)| rest);
+        let has_path = rest != Some(authority.as_str());
         Ok(Self {
             host: host_header(&authority).ok_or_else(|| Self::invalid("el host no es válido"))?,
             target: Target { scheme, authority },
             websocket,
-            path: parts.path_and_query,
+            path: parts.path_and_query.filter(|_| has_path),
         })
     }
 

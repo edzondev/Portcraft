@@ -8,6 +8,7 @@ use hyper::{
 };
 
 use super::REDACTED;
+use crate::forward::has_transfer_coding;
 
 /// Nombres que casi siempre llevan una credencial, en minúsculas y sin separadores. Las contraseñas
 /// van aparte porque su nombre varía mucho: `newPassword`, `password_confirmation`…
@@ -256,11 +257,13 @@ fn content_types(headers: &HeaderMap) -> impl Iterator<Item = Vec<u8>> {
         })
 }
 
+/// Lo que solo se comprime para la transferencia cuenta igual: la copia se hace antes de deshacerlo.
 pub(super) fn is_compressed(headers: &HeaderMap) -> bool {
-    headers
-        .get_all(CONTENT_ENCODING)
-        .iter()
-        .any(|encoding| !encoding.as_bytes().eq_ignore_ascii_case(b"identity"))
+    has_transfer_coding(headers)
+        || headers
+            .get_all(CONTENT_ENCODING)
+            .iter()
+            .any(|encoding| !encoding.as_bytes().eq_ignore_ascii_case(b"identity"))
 }
 
 /// Tapa con `*` los valores sensibles de un cuerpo que llega a trozos.
@@ -434,6 +437,8 @@ impl Masker {
 
 #[cfg(test)]
 mod tests {
+    use hyper::header::TRANSFER_ENCODING;
+
     use super::*;
 
     fn masked(content_type: &str, body: &str) -> String {
@@ -696,5 +701,14 @@ mod tests {
         }
         assert_eq!(redaction(&["text/plain", JSON], Some("br")), "descartar");
         assert_eq!(redaction(&["text/plain"], Some("br")), "guardar");
+
+        // Comprimido solo para la transferencia, tampoco se puede leer.
+        for (coding, expected) in [("chunked", false), ("gzip, chunked", true)] {
+            let mut headers = HeaderMap::new();
+            headers.insert(CONTENT_TYPE, JSON.parse().unwrap());
+            headers.insert(TRANSFER_ENCODING, coding.parse().unwrap());
+            let impossible = matches!(super::body(&headers), BodyRedaction::Impossible);
+            assert_eq!(impossible, expected, "{coding}");
+        }
     }
 }

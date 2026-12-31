@@ -384,6 +384,9 @@ impl Studio {
             Some((row.id, row.status, row.state.clone()))
         };
         let before = shown(&self.traffic);
+        if let (Some(Tool::Diff(diff)), Feed::Live { source, .. }) = (&self.tool, &self.feed) {
+            diff.update(cx, |diff, cx| diff.refresh(&rows, source.as_ref(), cx));
+        }
         let evicted = self.traffic.ingest(rows);
         self.viewport.update(cx, |view, cx| {
             if follow && !view.moving() {
@@ -395,11 +398,6 @@ impl Studio {
         });
         if shown(&self.traffic) != before {
             self.load_detail(window, cx);
-        }
-        if let (Some(Tool::Diff(diff)), Feed::Live { source, .. }) = (&self.tool, &self.feed) {
-            diff.update(cx, |diff, cx| {
-                diff.refresh(&self.traffic, source.as_ref(), cx)
-            });
         }
         cx.notify();
     }

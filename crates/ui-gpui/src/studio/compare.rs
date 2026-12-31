@@ -5,7 +5,7 @@ use gpui_component::diff::DiffFile;
 use similar::{DiffOp, TextDiff};
 
 use super::table::size_label;
-use crate::traffic::{Content, ExchangeState, StreamKind, UiExchangeSummary, is_binary};
+use crate::traffic::{Content, Exchange, ExchangeState, StreamKind, is_binary};
 
 /// Líneas de los dos lados que el visor puede tener en una sección sin que la interfaz se resienta.
 const MAX_LINES: usize = 400_000;
@@ -33,13 +33,6 @@ const BINARY: &str =
 const TOO_LARGE: &str = "These are different, but too large to compare line by line.";
 const INCOMPLETE: &str = "The capture does not have the whole body: it is still being sent, it was cut \
     short, there was no room for it, or it could not hide the secrets it may contain.";
-
-/// Un intercambio con todo lo que tiene la captura de él.
-pub(super) struct Exchange {
-    pub row: UiExchangeSummary,
-    /// La petición y la respuesta.
-    pub content: [Content; 2],
-}
 
 /// Una parte de los dos intercambios.
 pub(super) struct Section {

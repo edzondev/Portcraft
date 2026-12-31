@@ -495,6 +495,16 @@ fn items(headers: &HeaderMap, name: HeaderName) -> impl Iterator<Item = &str> {
         .map(str::trim)
 }
 
+/// Si el cuerpo lleva para la transferencia algo más que el `chunked` que quita hyper: los bytes que
+/// pasan por aquí no son su contenido, sino lo que tiene que deshacer quien lo reciba (RFC 9112 §6.1).
+pub(crate) fn has_transfer_coding(headers: &HeaderMap) -> bool {
+    let mut codings = items(headers, TRANSFER_ENCODING)
+        // `identity` es no codificarlo. Ya no existe, pero hay servidores que lo envían.
+        .filter(|coding| !coding.is_empty() && !coding.eq_ignore_ascii_case("identity"));
+    let is_chunked = |coding: &str| coding.eq_ignore_ascii_case("chunked");
+    !codings.next().is_none_or(is_chunked) || codings.next().is_some()
+}
+
 /// Deja en la petición solo lo que tiene que llegar al origen.
 pub(crate) fn prepare(request: &mut Request<Source>) {
     if opens_websocket(request) {
@@ -605,6 +615,30 @@ mod tests {
             headers.append(name, value.parse().unwrap());
         }
         headers
+    }
+
+    #[test]
+    fn only_one_chunked_is_not_a_transfer_coding() {
+        for (lines, expected) in [
+            ("content-encoding: gzip", false),
+            ("transfer-encoding: chunked", false),
+            ("transfer-encoding: , Chunked", false),
+            ("transfer-encoding: identity", false),
+            (
+                "transfer-encoding: identity\ntransfer-encoding: chunked",
+                false,
+            ),
+            ("transfer-encoding: gzip", true),
+            ("transfer-encoding: gzip, chunked", true),
+            (
+                "transfer-encoding: deflate\ntransfer-encoding: chunked",
+                true,
+            ),
+            // hyper solo quita uno.
+            ("transfer-encoding: chunked, chunked", true),
+        ] {
+            assert_eq!(has_transfer_coding(&headers(lines)), expected, "{lines}");
+        }
     }
 
     /// Con la clave y la respuesta del ejemplo de la RFC 6455 (§1.3).

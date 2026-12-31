@@ -136,7 +136,7 @@ async fn fixture_content_is_complete_and_its_replays_are_linked() {
     let mut fixture = Fixture::default();
     let rows = fixture.take_batch(200);
     let large = rows.iter().find(|row| row.bytes > BODY_LIMIT).unwrap();
-    let [_, response] = fixture.content(large).await.unwrap();
+    let [_, response] = fixture.content(large).await.unwrap().content;
     assert_eq!(
         (response.body.len(), response.size),
         (large.bytes, large.bytes)
@@ -174,6 +174,20 @@ fn rows_are_limited_and_selection_and_hosts_follow_evictions() {
     assert_eq!(state.visible, [3, 4, 5, 6, 7]);
     assert_eq!(state.hosts.values().sum::<usize>(), 5);
     assert!(!state.hosts.contains_key("localhost:5173"));
+}
+
+/// Un id que no llega nunca no ocupa el sitio de ninguna.
+#[test]
+fn rows_are_limited_by_their_number_and_not_by_their_ids() {
+    let mut state = Traffic::new(2);
+    state.ingest(vec![completed(7, 200)]);
+    state.select(7);
+    assert_eq!(state.ingest(vec![completed(9, 200)]), 0);
+    assert_eq!(state.visible, [7, 9]);
+    assert_eq!(state.selected().unwrap().id, 7);
+    assert_eq!(state.ingest(vec![completed(10, 200)]), 1);
+    assert_eq!(state.visible, [9, 10]);
+    assert!(state.selected().is_none());
 }
 
 fn pending(id: u64) -> UiExchangeSummary {
@@ -360,6 +374,22 @@ fn totals_follow_updates_and_evictions() {
     assert!(state.hooks.is_empty());
     assert_eq!(state.apps.values().sum::<usize>(), 2);
     assert_eq!(state.domains.values().sum::<usize>(), 2);
+}
+
+/// `OPTIONS *` pregunta por el servidor entero. Pegado al puerto, el `*` lo estropearía.
+#[test]
+fn a_request_for_the_whole_server_has_a_url_without_a_path() {
+    let row = UiExchangeSummary {
+        method: "OPTIONS".into(),
+        scheme: "https".into(),
+        host: "api.example:8443".into(),
+        path: "*".into(),
+        ..completed(0, 204)
+    };
+    assert_eq!(row.url(), "https://api.example:8443");
+    let path = "/".into();
+    let root = UiExchangeSummary { path, ..row };
+    assert_eq!(root.url(), "https://api.example:8443/");
 }
 
 #[test]

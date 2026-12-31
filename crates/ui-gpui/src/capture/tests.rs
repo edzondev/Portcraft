@@ -276,8 +276,9 @@ async fn a_body_without_its_end_is_incomplete_even_if_no_byte_is_missing() {
     let mut app = App::start("cut", 10).await;
     let content = async |app: &App| {
         let row = app.traffic.row(app.traffic.len() - 1).unwrap();
-        let content = app.source.content(row).await.unwrap();
-        (row.state.clone(), content)
+        let read = app.source.content(row).await.unwrap();
+        assert_eq!(&read.row, row);
+        (read.row.state, read.content)
     };
 
     // La respuesta se corta después de unos bytes, antes del primero o en mitad de unos eventos.
@@ -385,6 +386,67 @@ async fn evicted_exchanges_disappear_from_the_list_and_have_no_detail() {
         .await;
     assert_eq!(app.paths(), ["/1", "/2"]);
     assert!(app.traffic.selected().is_none());
+}
+
+/// Un replay sigue en marcha aunque se vacíe la captura. Lo que haga después no está en ella, pero
+/// gasta ids.
+#[tokio::test]
+async fn a_forgotten_replay_does_not_push_out_any_row() {
+    let mut app = App::start("forgotten", 2).await;
+    let listener = TcpListener::bind(LOOPBACK).await.unwrap();
+    let (origin, _task) = origin(response("200 OK", b"ok")).await;
+    let receive = async || {
+        let (mut stream, _) = timeout(LIMIT, listener.accept()).await.unwrap().unwrap();
+        read_request(&mut stream).await;
+        stream
+    };
+    get(app.address, origin, "/repetida").await;
+    app.poll_until(finished).await;
+    let mut draft = app.replays.draft(0).await.unwrap();
+    draft.url = format!("http://{}/", listener.local_addr().unwrap());
+    draft.any_host = true;
+    let sending = app.replays.send(draft);
+    let mut replayed = receive().await;
+    app.source.clear();
+    app.traffic.clear();
+
+    get(app.address, origin, "/a").await;
+    app.poll_until(finished).await;
+    let first = app.traffic.row(0).unwrap().id;
+    app.traffic.select(first);
+    let redirect = response("307 Temporary Redirect\r\nLocation: /otra", b"");
+    replayed.write_all(&redirect).await.unwrap();
+    let mut followed = receive().await;
+    get(app.address, origin, "/b").await;
+    app.poll_until(|traffic| {
+        finished(traffic) && traffic.visible_rows().any(|row| row.path == "/b")
+    })
+    .await;
+    assert_eq!(app.traffic.visible, [first, first + 2]);
+    assert_eq!(app.paths(), ["/a", "/b"]);
+    assert_eq!(app.traffic.selected().unwrap().id, first);
+
+    // Tampoco cambia nada al volver a leer la captura.
+    app.traffic.toggle_pause(&mut app.source);
+    get(app.address, origin, "/c").await;
+    app.traffic.toggle_pause(&mut app.source);
+    app.poll_until(finished).await;
+    assert_eq!(app.paths(), ["/b", "/c"]);
+    let kept = app.source.store.list_summaries();
+    assert!(
+        app.traffic
+            .visible
+            .iter()
+            .copied()
+            .eq(kept.iter().map(|kept| kept.id.0))
+    );
+
+    followed
+        .write_all(&response("200 OK", b"ok"))
+        .await
+        .unwrap();
+    let replayed = timeout(LIMIT, sending.result).await.unwrap();
+    assert!(replayed.unwrap().unwrap().redirect.is_none());
 }
 
 #[tokio::test]
@@ -542,7 +604,7 @@ async fn websocket_messages_are_shown_while_it_is_open() {
     assert_eq!(row.url(), url);
     app.traffic.select(row.id);
     // Ni la petición ni la respuesta llevan cuerpo, así que no les falta nada.
-    let sides = app.source.content(&row).await.unwrap();
+    let sides = app.source.content(&row).await.unwrap().content;
     assert!(sides.iter().all(|side| !side.incomplete));
 
     client.write_all(b"\x81\x84\0\0\0\0hola").await.unwrap();
@@ -682,7 +744,7 @@ async fn a_replay_is_a_new_row_that_can_be_compared_with_the_original() {
     app.traffic.select(row.id);
     assert_eq!(app.traffic.comparison(), Some(&original));
     for row in [&original, &row] {
-        let [request, response] = app.source.content(row).await.unwrap();
+        let [request, response] = app.source.content(row).await.unwrap().content;
         assert_eq!((request.body.as_slice(), request.size), (&b"hola"[..], 4));
         assert!(response.headers.contains("x-test: si"));
         assert_eq!(response.size, body.len());
