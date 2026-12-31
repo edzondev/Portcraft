@@ -30,7 +30,7 @@ use tokio::{
     time::{Sleep, sleep},
 };
 
-use super::WebhookTarget;
+use super::{Held, WebhookTarget};
 use crate::{
     capture::{Exchange, Side, Tap},
     error_chain,
@@ -64,7 +64,7 @@ impl Deliveries {
 #[derive(Debug)]
 pub(super) struct Webhook {
     pub(super) parts: request::Parts,
-    pub(super) body: Bytes,
+    pub(super) body: Held,
     pub(super) exchange: Arc<Exchange>,
 }
 
@@ -120,7 +120,8 @@ pub(super) async fn deliver(
         let sent = async {
             send(
                 &target,
-                address(&target, parts, body)?,
+                address(&target, parts, body.bytes)?,
+                body.room,
                 limit,
                 &mut deadline,
             )
@@ -320,8 +321,17 @@ struct Sent {
 #[derive(Debug)]
 struct Outgoing {
     stream: TcpStream,
-    /// Cuerpo de la petición y a quién avisar. Falta si ya se ha avisado.
-    pending: Option<(Bytes, oneshot::Sender<()>)>,
+    /// Falta si la petición ya está enviada.
+    pending: Option<Pending>,
+}
+
+#[derive(Debug)]
+struct Pending {
+    body: Bytes,
+    /// La memoria que ocupa `body`, que queda libre a la vez.
+    _room: Option<OwnedSemaphorePermit>,
+    /// A quién avisar cuando esté enviada.
+    whole: oneshot::Sender<()>,
 }
 
 impl AsyncRead for Outgoing {
@@ -347,10 +357,10 @@ impl AsyncWrite for Outgoing {
     /// que lo ha escrito todo. Una petición sin cuerpo se da por enviada desde el principio.
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         ready!(Pin::new(&mut self.stream).poll_flush(cx))?;
-        let is_whole = |(body, _): &mut (Bytes, _)| body.is_empty() || body.is_unique();
-        if let Some((_, whole)) = self.pending.take_if(is_whole) {
+        let is_whole = |pending: &mut Pending| pending.body.is_empty() || pending.body.is_unique();
+        if let Some(pending) = self.pending.take_if(is_whole) {
             // Solo falla si la entrega ya ha terminado.
-            let _ = whole.send(());
+            let _ = pending.whole.send(());
         }
         Poll::Ready(Ok(()))
     }
@@ -368,6 +378,7 @@ impl AsyncWrite for Outgoing {
 async fn send(
     target: &WebhookTarget,
     request: Request<Chunks>,
+    room: Option<OwnedSemaphorePermit>,
     limit: Duration,
     deadline: &mut Pin<Box<Sleep>>,
 ) -> Result<Sent, Undelivered> {
@@ -392,7 +403,11 @@ async fn send(
     let (sent, whole) = oneshot::channel();
     let stream = Outgoing {
         stream,
-        pending: Some((request.body().0.clone(), sent)),
+        pending: Some(Pending {
+            body: request.body().0.clone(),
+            _room: room,
+            whole: sent,
+        }),
     };
     let (mut sender, connection) = http1::Builder::new()
         .preserve_header_case(true)

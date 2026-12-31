@@ -84,15 +84,6 @@ fn parse_headers(text: &str) -> Result<Vec<Header>, String> {
         .collect()
 }
 
-/// A dónde va lo que hay escrito.
-#[derive(Default)]
-struct Route {
-    /// El origen, si es otro: [`ReplayRequest::other_origin`].
-    other_origin: Option<String>,
-    /// El puerto del receptor de webhooks al que vuelve: [`ReplayRequest::receiver`].
-    receiver: Option<u16>,
-}
-
 /// Por qué no se puede enviar lo que hay escrito.
 enum Problem {
     Hidden(Vec<Hidden>),
@@ -117,8 +108,11 @@ pub(super) struct Form {
     headers: Entity<EditorState>,
     body: Body,
     split: Entity<ResizableState>,
-    /// A dónde irá, o por qué no se puede enviar.
-    review: Result<Route, Problem>,
+    /// El origen al que irá, si es otro ([`ReplayRequest::other_origin`]), o por qué no se puede enviar.
+    review: Result<Option<String>, Problem>,
+    /// El puerto del receptor de webhooks al que vuelve, se pueda enviar ya o no:
+    /// [`ReplayRequest::receiver`].
+    receiver: Option<u16>,
 }
 
 impl Form {
@@ -160,7 +154,8 @@ impl Form {
             headers,
             body,
             split: cx.new(|_| Default::default()),
-            review: Ok(Route::default()),
+            review: Ok(None),
+            receiver: None,
         };
         form.check(cx);
         form
@@ -187,10 +182,10 @@ impl Form {
     }
 
     fn check(&mut self, cx: &mut Context<Self>) {
-        self.review = self.request(cx).map(|request| Route {
-            other_origin: request.other_origin(),
-            receiver: request.receiver(),
-        });
+        self.review = self.request(cx).map(|request| request.other_origin());
+        let mut written = self.request.clone();
+        written.url = self.url.read(cx).value().trim().to_owned();
+        self.receiver = written.receiver();
         cx.notify();
     }
 
@@ -281,29 +276,33 @@ impl Form {
         });
     }
 
-    /// Qué falta, o a dónde va si ya se puede enviar.
-    ///
-    /// `receiver_off` es el puerto en el que falta el receptor al que vuelve un webhook.
-    fn notice(&self, busy: bool, receiver_off: Option<u16>, cx: &Context<Self>) -> Div {
-        let notice = line()
+    fn notice() -> Div {
+        line()
             .min_h(px(36.))
             .px(px(14.))
             .gap(px(8.))
             .border_b_1()
             .border_color(rgb(BORDER))
-            .text_size(px(13.));
-        if let Some(port) = receiver_off {
-            return notice.child(
-                div()
-                    .debug_selector(|| "Webhook receiver is off".to_owned())
-                    .min_w_0()
-                    .text_color(rgb(AMBER))
-                    .child(format!(
-                        "This webhook goes back to the receiver on port {port}, which is not \
-                         running. Turn on Receive webhooks with that port to send it."
-                    )),
-            );
-        }
+            .text_size(px(13.))
+    }
+
+    /// Avisa de que en `port` falta el receptor al que vuelve un webhook.
+    fn receiver_notice(port: u16) -> Div {
+        Self::notice().child(
+            div()
+                .debug_selector(|| "Webhook receiver is off".to_owned())
+                .min_w_0()
+                .text_color(rgb(AMBER))
+                .child(format!(
+                    "This webhook goes back to the receiver on port {port}, which is not running. \
+                     Turn on Receive webhooks with that port to send it."
+                )),
+        )
+    }
+
+    /// Qué falta, o a dónde va si ya se puede enviar.
+    fn review_notice(&self, busy: bool, cx: &Context<Self>) -> Div {
+        let notice = Self::notice();
         let (color, text) = match &self.review {
             Err(Problem::Hidden(hidden)) => {
                 let value = |(index, value): (usize, &Hidden)| {
@@ -329,6 +328,7 @@ impl Form {
                     .py(px(5.))
                     .child(
                         div()
+                            .debug_selector(|| "Hidden values".to_owned())
                             .text_color(rgb(AMBER))
                             .child("Hidden in the capture. Complete or remove:"),
                     )
@@ -339,19 +339,14 @@ impl Form {
                 AMBER,
                 "Another replay is in progress. Wait for it or stop it.".to_owned(),
             ),
-            Ok(Route {
-                other_origin: Some(origin),
-                ..
-            }) => (
+            Ok(Some(origin)) => (
                 AMBER,
                 format!(
                     "This goes to a different origin, {origin}. Check that it should receive these \
                      headers and this body."
                 ),
             ),
-            Ok(Route {
-                other_origin: None, ..
-            }) => (
+            Ok(None) => (
                 DIM,
                 "What you write here is only kept in memory, and the capture hides its secrets \
                  again."
@@ -368,15 +363,12 @@ impl Render for Form {
         let studio = studio.as_ref().map(|studio| studio.read(cx));
         let busy = studio.is_some_and(Studio::replaying);
         // Aquí solo se avisa: al enviar lo comprueba `proxy_core::replay`.
-        let receiver = self.review.as_ref().ok().and_then(|route| route.receiver);
-        let receiver_off =
-            receiver.filter(|port| !studio.is_some_and(|studio| studio.receives_on(*port)));
+        let receiver_off = self
+            .receiver
+            .filter(|port| !studio.is_some_and(|studio| studio.receives_on(*port)));
         let ready = self.review.is_ok() && !busy && receiver_off.is_none();
         let send = match &self.review {
-            Ok(Route {
-                other_origin: Some(origin),
-                ..
-            }) => format!("Send to {origin}"),
+            Ok(Some(origin)) => format!("Send to {origin}"),
             _ => "Send".to_owned(),
         };
         let bar = line()
@@ -464,7 +456,11 @@ impl Render for Form {
             .border_t_1()
             .border_color(rgb(BORDER))
             .child(bar)
-            .child(self.notice(busy, receiver_off, cx))
+            .children(receiver_off.map(Self::receiver_notice))
+            // Sin el receptor no se puede enviar, aunque no falte nada más.
+            .when(receiver_off.is_none() || self.review.is_err(), |form| {
+                form.child(self.review_notice(busy, cx))
+            })
             .child(div().flex_1().min_h_0().child(fields))
     }
 }

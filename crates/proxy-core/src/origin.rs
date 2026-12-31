@@ -41,8 +41,15 @@ pub(crate) struct OriginConnector {
     open: Arc<Mutex<Option<Dialed>>>,
     /// Sabe qué receptores de webhooks están en marcha.
     captures: CaptureStore,
-    /// Si está, no se envía nada a nadie más.
-    only: Option<Receiver>,
+    purpose: Purpose,
+}
+
+/// Para quién se conecta.
+#[derive(Clone, Debug)]
+pub(crate) enum Purpose {
+    Proxy,
+    /// Una repetición. Si lleva un receptor de webhooks, no se envía nada a nadie más.
+    Replay(Option<Receiver>),
 }
 
 /// Una conexión TCP recién abierta.
@@ -64,7 +71,7 @@ impl OriginConnector {
         write_timeout: Duration,
         tls: Option<Arc<ClientConfig>>,
         captures: CaptureStore,
-        only: Option<Receiver>,
+        purpose: Purpose,
     ) -> Self {
         let mut http = HttpConnector::new();
         http.set_nodelay(true);
@@ -77,7 +84,7 @@ impl OriginConnector {
             write_timeout,
             open: Arc::default(),
             captures,
-            only,
+            purpose,
         }
     }
 
@@ -106,7 +113,7 @@ impl OriginConnector {
         // Solo falla si la conexión ya se cortó.
         let peer = stream.peer_addr().ok();
         let is_peer = |receiver: &Receiver| peer.is_some_and(|peer| receiver.listens_on(peer));
-        if let Some(only) = &self.only {
+        if let Purpose::Replay(Some(only)) = &self.purpose {
             // Si sigue en marcha desde antes de conectar, nadie más ha podido tener su puerto.
             let is_running =
                 |receivers: &[Receiver]| receivers.iter().any(|receiver| receiver.is(only));
@@ -114,6 +121,11 @@ impl OriginConnector {
                 return Err(
                     "el receptor de webhooks se detuvo antes de recibirla, y no se envió".into(),
                 );
+            }
+        }
+        if matches!(self.purpose, Purpose::Replay(_)) {
+            for receiver in after.iter().filter(|receiver| is_peer(receiver)) {
+                receiver.expect_replay(stream.local_addr()?);
             }
         }
         Ok(Dialed {

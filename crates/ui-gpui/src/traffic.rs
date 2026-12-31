@@ -2,6 +2,7 @@
 //! cambian al expulsar las más antiguas.
 use std::{
     borrow::Cow,
+    cmp::Reverse,
     collections::{BTreeMap, BTreeSet, VecDeque},
     pin::Pin,
     time::SystemTime,
@@ -70,7 +71,7 @@ pub struct UiExchangeSummary {
     pub state: ExchangeState,
     /// Id del intercambio que repite, si es un replay. Puede que ya no se conserve.
     pub replay_of: Option<u64>,
-    /// Si entró por el receptor de webhooks, y no por el proxy.
+    /// Si lo recibió el receptor de webhooks, también al repetirlo. Lo que le envía el proxy no cuenta.
     pub from_webhook: bool,
 }
 
@@ -175,6 +176,10 @@ pub struct Exchange {
     /// La petición y la respuesta.
     pub content: [Content; 2],
 }
+
+/// Rutas de webhook que se listan a la vez. Las elige quien los envía, que puede usar una distinta cada
+/// vez.
+pub const MAX_HOOKS: usize = 20;
 
 /// Parte de un cuerpo que se enseña en el detalle.
 pub(crate) const BODY_LIMIT: usize = 16 * 1024;
@@ -392,11 +397,30 @@ impl Traffic {
             }
             (Err(_), false) => {}
         }
+        // Una repetición puede no saber que va al receptor de webhooks hasta que conecta.
+        if let Some(hook) = self.rows[index].webhook() {
+            decrement(&mut self.hooks, hook);
+        }
+        if let Some(hook) = row.webhook() {
+            *self.hooks.entry(hook.into()).or_default() += 1;
+        }
         self.rows[index] = row;
     }
 
+    /// Las rutas de webhook que se listan, por orden alfabético, y cuántas quedan fuera. Son las que más
+    /// han recibido y la elegida, que tiene que estar a la vista para poder quitarla.
+    pub fn listed_hooks(&self) -> (Vec<(&String, usize)>, usize) {
+        let chosen = |path: &String| matches!(&self.scope, Scope::Hook(hook) if hook == path);
+        let mut hooks: Vec<_> = self.hooks.iter().map(|(path, n)| (path, *n)).collect();
+        hooks.sort_by_key(|(path, count)| (!chosen(path), Reverse(*count)));
+        let hidden = hooks.len().saturating_sub(MAX_HOOKS);
+        hooks.truncate(MAX_HOOKS);
+        hooks.sort();
+        (hooks, hidden)
+    }
+
     /// Descarta las más antiguas, igual que el store. Hay que contarlas: los ids se saltan los de las
-    /// repeticiones que siguieron en marcha después de limpiar.
+    /// repeticiones que siguieron en marcha después de limpiar o que recibió el receptor de webhooks.
     fn evict(&mut self) -> usize {
         let mut evicted = 0;
         while self.rows.len() > self.limit

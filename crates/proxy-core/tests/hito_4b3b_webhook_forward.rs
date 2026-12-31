@@ -742,13 +742,13 @@ async fn a_sender_that_leaves_does_not_cancel_the_delivery() {
     }
 }
 
-/// Los plazos del remitente no cuentan mientras trabaja el destino, y uno sin fin no es un problema.
+/// Los plazos del remitente no cuentan mientras trabaja el destino, y el mayor posible no es un problema.
 #[tokio::test]
 async fn the_destination_has_its_own_timeout() {
     let destination = Destination::slow(OK, SHORT * 2).await;
     let (receiver, _) = start(WebhookConfig {
         read_timeout: SHORT / 2,
-        forward_timeout: Duration::MAX,
+        forward_timeout: Duration::from_secs(24 * 60 * 60),
         ..forwarding_to(&destination.addr.to_string())
     })
     .await;

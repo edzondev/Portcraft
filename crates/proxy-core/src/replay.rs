@@ -34,9 +34,9 @@ use crate::{
     capture::{Exchange, Source, remove_credentials, to_usize},
     forward::{
         Forwarder, Target, check_handshake, has_transfer_coding, host_header, opens_websocket,
-        prepare,
+        prepare, tap,
     },
-    origin::ToReceiver,
+    origin::{Purpose, ToReceiver},
     tls::origin_config,
 };
 
@@ -174,9 +174,10 @@ pub struct Replayed {
 /// otra. Necesita un runtime de Tokio.
 ///
 /// Un webhook vuelve a su receptor, que tiene que guardar lo que recibe en `captures` y seguir en
-/// marcha en el mismo puerto. Si se detiene antes de conectar con él, no se envía nada y el
-/// intercambio queda como fallido, aunque otro receptor ocupe su puerto. De un receptor no se sigue
-/// ninguna redirección: manda todas las rutas al mismo destino, que recibiría otra vez lo mismo.
+/// marcha en el mismo puerto. No lo captura otra vez: consta solo este intercambio. Si se detiene antes
+/// de conectar con él, no se envía nada y el intercambio queda como fallido, aunque otro receptor ocupe
+/// su puerto. De un receptor no se sigue ninguna redirección: manda todas las rutas al mismo destino,
+/// que recibiría otra vez lo mismo.
 ///
 /// [`CaptureStore::clear`] no la detiene, pero desde entonces ya no captura nada.
 pub async fn replay(
@@ -207,7 +208,8 @@ pub async fn replay(
         ..ProxyConfig::default()
     };
     let is_webhook = receiver.is_some();
-    let forwarder = Forwarder::new(&limits, origin_tls, captures.clone(), receiver);
+    let purpose = Purpose::Replay(receiver);
+    let forwarder = Forwarder::new(&limits, origin_tls, captures.clone(), purpose);
 
     let mut first = None;
     let mut redirects = 0;
@@ -267,6 +269,7 @@ async fn receive(
     stopping: &mut watch::Receiver<()>,
 ) -> Option<response::Parts> {
     let requested = message.headers().clone();
+    let message = tap(message, &exchange);
     let sent = select! {
         sent = forwarder.send(message, &exchange) => sent.map_err(|(_, reason)| reason),
         _ = stopping.changed() => Err(STOPPED.to_owned()),
@@ -328,7 +331,7 @@ impl ReplayRequest {
         let detail = captures.get_detail(id)?;
         let to_receiver = captures.went_to_receiver(id)?;
         let summary = detail.summary;
-        let mut request = Request::new(Either::Right(Chunks::default()));
+        let mut request = Request::new(Chunks::default());
         *request.method_mut() = summary.method.parse().ok()?;
         *request.version_mut() = match summary.protocol {
             Protocol::Http10 => Version::HTTP_10,

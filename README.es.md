@@ -61,9 +61,9 @@ Los clientes con almacén de confianza propio o certificado fijo pueden rechazar
 
 ### Recibir webhooks
 
-**Receive webhooks**, en la barra lateral, abre un receptor en el puerto que elijas, 9091 por defecto. Solo escucha en este equipo, en `127.0.0.1` y `::1`: los webhooks de Internet necesitan un túnel. Acepta peticiones `POST` con JSON o un formulario, las captura y responde `200`. Si indicas un destino local, como `localhost:3000/api/webhooks`, las entrega ahí y devuelve su respuesta.
+**Receive webhooks**, en la barra lateral, abre un receptor en el puerto que elijas, 9091 por defecto. Solo escucha en este equipo, en `127.0.0.1` y `::1`: los webhooks de Internet necesitan un túnel. Acepta peticiones `POST` con JSON o un formulario, las captura y responde `200`. Si indicas un destino local, como `localhost:3000/api/webhooks`, las entrega ahí y devuelve su respuesta. Si los webhooks pendientes de entregar suman 64 MB, los nuevos reciben un `503` hasta que haya sitio.
 
-Una fila es un webhook porque entró por el receptor, sea cual sea su ruta. Al repetirla vuelve a pasar por él, así que tiene que estar activo en el mismo puerto. Si no lo está, Portcraft no la envía, porque ese puerto puede ser ahora de otro programa. Tampoco sigue las redirecciones dentro del receptor, que entregarían otra vez el mismo webhook.
+Una fila es un webhook porque entró por el receptor, sea cual sea su ruta. Al repetirla vuelve a pasar por él y aparece como una sola fila, también de webhook, así que tiene que estar activo en el mismo puerto. Si no lo está, Portcraft no la envía, porque ese puerto puede ser ahora de otro programa. Tampoco sigue las redirecciones dentro del receptor, que entregarían otra vez el mismo webhook.
 
 ### Antes de repetir una petición
 

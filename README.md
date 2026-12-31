@@ -61,9 +61,9 @@ Clients that use their own trust store or pin a certificate can reject the conne
 
 ### Receiving webhooks
 
-**Receive webhooks**, in the sidebar, opens a receiver on the port you choose, 9091 by default. It only listens on this PC, on `127.0.0.1` and `::1`, so webhooks from the internet need a tunnel. It accepts `POST` requests with JSON or a form, captures them and answers `200`. Set a local destination such as `localhost:3000/api/webhooks` to deliver them there and return its response instead.
+**Receive webhooks**, in the sidebar, opens a receiver on the port you choose, 9091 by default. It only listens on this PC, on `127.0.0.1` and `::1`, so webhooks from the internet need a tunnel. It accepts `POST` requests with JSON or a form, captures them and answers `200`. Set a local destination such as `localhost:3000/api/webhooks` to deliver them there and return its response instead. If the webhooks waiting for delivery add up to 64 MB, new ones get a `503` until there is room.
 
-A row is a webhook because it came in through the receiver, whatever its path. A replay goes back through it, so the receiver has to be running on the same port. Portcraft does not send the replay otherwise, because another program could be using that port. It does not follow redirects within the receiver either, because that would deliver the same webhook again.
+A row is a webhook because it came in through the receiver, whatever its path. A replay goes back through it and appears as a single row, also a webhook, so the receiver has to be running on the same port. Portcraft does not send the replay otherwise, because another program could be using that port. It does not follow redirects within the receiver either, because that would deliver the same webhook again.
 
 ### Before replaying
 

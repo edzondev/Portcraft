@@ -8,7 +8,7 @@
 //! Solo se capturan las peticiones que el proxy ve y reenvía, y las que se repiten desde la captura.
 //! No aparecen las que rechaza por su cuenta, los túneles `CONNECT` sin interceptar ni los clientes
 //! que no aceptan su certificado. Del receptor de webhooks se captura cada petición, también las que
-//! rechaza.
+//! rechaza, salvo las repeticiones, que ya constan.
 //!
 //! Ningún método necesita un runtime de Tokio, así que se pueden llamar desde el ejecutor de GPUI.
 
@@ -19,7 +19,7 @@ mod sse;
 mod storage;
 
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     env, fmt, io,
     net::SocketAddr,
     path::PathBuf,
@@ -218,7 +218,9 @@ pub struct ExchangeSummary {
     pub state: ExchangeState,
     /// El intercambio que repite. Falta si la petición la envió un cliente.
     pub replay_of: Option<ExchangeId>,
-    /// Si entró por un [`WebhookReceiver`](crate::WebhookReceiver), y no por el proxy.
+    /// Si lo recibió un [`WebhookReceiver`](crate::WebhookReceiver). No cuenta lo que le envía el
+    /// proxy, que consta aparte. Una repetición solo tiene su propia fila, que puede no llevar la marca
+    /// hasta que conecta.
     pub webhook: bool,
 }
 
@@ -308,20 +310,44 @@ struct Entry {
 /// Un receptor de webhooks y las direcciones en las que escucha. Otro que las ocupe después no es el
 /// mismo.
 #[derive(Clone, Debug)]
-pub(crate) struct Receiver(Arc<[SocketAddr]>);
+pub(crate) struct Receiver(Arc<Listening>);
+
+#[derive(Debug)]
+struct Listening {
+    addrs: Vec<SocketAddr>,
+    /// Direcciones locales de las repeticiones que han conectado con él. Lo que llegue desde ellas ya
+    /// está en la captura.
+    replays: Mutex<HashSet<SocketAddr>>,
+}
 
 impl Receiver {
     pub(crate) fn listens_on(&self, addr: SocketAddr) -> bool {
-        self.0.contains(&addr)
+        self.0.addrs.contains(&addr)
     }
 
     /// El mismo en todas sus direcciones.
     pub(crate) fn port(&self) -> u16 {
-        self.0.first().map_or(0, SocketAddr::port)
+        self.0.addrs.first().map_or(0, SocketAddr::port)
     }
 
     pub(crate) fn is(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// Anota la dirección local de una repetición, antes de que envíe nada.
+    ///
+    /// La quita el receptor cuando termina con la conexión, y no quien repite: puede irse antes de que la
+    /// atienda, y lo que hubiera enviado llega igual.
+    pub(crate) fn expect_replay(&self, from: SocketAddr) {
+        lock(&self.0.replays).insert(from);
+    }
+
+    pub(crate) fn is_replay(&self, from: SocketAddr) -> bool {
+        lock(&self.0.replays).contains(&from)
+    }
+
+    pub(crate) fn forget_replay(&self, from: SocketAddr) {
+        lock(&self.0.replays).remove(&from);
     }
 }
 
@@ -330,7 +356,7 @@ impl Receiver {
 #[derive(Debug)]
 pub(crate) struct Receiving {
     store: CaptureStore,
-    receiver: Receiver,
+    pub(crate) receiver: Receiver,
 }
 
 impl Drop for Receiving {
@@ -406,7 +432,10 @@ impl CaptureStore {
 
     /// Anota que un receptor de webhooks ya escucha en estas direcciones.
     pub(crate) fn receiving(&self, addrs: &[SocketAddr]) -> Receiving {
-        let receiver = Receiver(addrs.into());
+        let receiver = Receiver(Arc::new(Listening {
+            addrs: addrs.to_vec(),
+            replays: Mutex::default(),
+        }));
         lock(&self.0.receivers).push(receiver.clone());
         Receiving {
             store: self.clone(),
@@ -460,16 +489,24 @@ impl CaptureStore {
         host: &HeaderValue,
         replay_of: Option<ExchangeId>,
     ) -> Arc<Exchange> {
-        self.register(request, scheme, host, replay_of, false)
+        let requester = replay_of.map_or(Requester::Client, Requester::Replay);
+        self.register(request, scheme, host, requester)
     }
 
-    /// Como [`CaptureStore::begin`], para una petición que llega al receptor de webhooks.
+    /// Como [`CaptureStore::begin`], para una petición que llega al receptor de webhooks. Con
+    /// `is_replay` no registra nada: ya lo hizo la repetición que la envía.
     pub(crate) fn begin_webhook<B>(
         &self,
         request: &Request<B>,
         host: &HeaderValue,
+        is_replay: bool,
     ) -> Arc<Exchange> {
-        self.register(request, Scheme::Http, host, None, true)
+        let requester = if is_replay {
+            Requester::ReplayedWebhook
+        } else {
+            Requester::Webhook
+        };
+        self.register(request, Scheme::Http, host, requester)
     }
 
     fn register<B>(
@@ -477,8 +514,7 @@ impl CaptureStore {
         request: &Request<B>,
         scheme: Scheme,
         host: &HeaderValue,
-        replay_of: Option<ExchangeId>,
-        webhook: bool,
+        requester: Requester,
     ) -> Arc<Exchange> {
         let path = request
             .uri()
@@ -486,11 +522,15 @@ impl CaptureStore {
             .map_or("/", |path| path.as_str());
         let mut recent = lock(&self.0.recent);
         // Con el bloqueo tomado: si la captura se vacía después, se lleva también este.
-        let cause = match replay_of {
-            None => Cause::Client,
-            Some(original) if original < recent.first_id => Cause::ForgottenReplay,
-            Some(_) => Cause::Replay,
+        let (cause, replay_of) = match requester {
+            Requester::Client | Requester::Webhook => (Cause::Client, None),
+            Requester::Replay(original) if original < recent.first_id => {
+                (Cause::Unlisted, Some(original))
+            }
+            Requester::Replay(original) => (Cause::Replay, Some(original)),
+            Requester::ReplayedWebhook => (Cause::Unlisted, None),
         };
+        let webhook = requester == Requester::Webhook;
         let id = ExchangeId(recent.next_id);
         recent.next_id = recent.next_id.saturating_add(1);
         let summary = ExchangeSummary {
@@ -522,7 +562,7 @@ impl CaptureStore {
                 request_body: CapturedBody::default(),
                 response_body: CapturedBody::default(),
             },
-            messages: (cause != Cause::ForgottenReplay).then(MessageLog::default),
+            messages: (cause != Cause::Unlisted).then(MessageLog::default),
             to_receiver: webhook,
         }));
 
@@ -535,7 +575,7 @@ impl CaptureStore {
             outcome: OnceLock::new(),
             open: watch::Sender::new(()),
         });
-        if cause == Cause::ForgottenReplay {
+        if cause == Cause::Unlisted {
             return exchange;
         }
 
@@ -675,14 +715,28 @@ pub(crate) enum Side {
     Response,
 }
 
+/// Quién envía una petición.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Requester {
+    /// Un cliente del proxy.
+    Client,
+    /// Una repetición de este intercambio.
+    Replay(ExchangeId),
+    /// El remitente de un webhook.
+    Webhook,
+    /// Una repetición, vista por el receptor de webhooks al que llega.
+    ReplayedWebhook,
+}
+
 /// Por qué hay un intercambio.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Cause {
-    /// Lo pidió un cliente del proxy.
+    /// Lo pidió un cliente del proxy o el remitente de un webhook.
     Client,
     Replay,
-    /// Repite uno que se descartó al vaciar la captura: no está en ella y nadie sabe de él.
-    ForgottenReplay,
+    /// No está en la captura y nadie sabe de él: repite uno que se descartó al vaciarla, o es lo que un
+    /// receptor de webhooks recibe de una repetición, que ya consta donde se envió.
+    Unlisted,
 }
 
 /// Intercambio en curso. Lo comparten la petición y sus dos cuerpos, y termina al soltarlo el
@@ -714,9 +768,12 @@ impl Exchange {
         }
     }
 
-    /// La petición es para un receptor de webhooks.
+    /// La petición es para un receptor de webhooks. Si es una repetición, su fila es la del webhook: el
+    /// receptor no añade otra.
     pub(crate) fn mark_to_receiver(&self) {
-        lock(&self.entry).to_receiver = true;
+        let mut entry = lock(&self.entry);
+        entry.to_receiver = true;
+        entry.detail.summary.webhook |= self.cause == Cause::Replay;
     }
 
     pub(crate) fn is_stream(&self) -> bool {
@@ -833,7 +890,7 @@ impl Exchange {
 
 impl Drop for Exchange {
     fn drop(&mut self) {
-        if self.cause == Cause::ForgottenReplay {
+        if self.cause == Cause::Unlisted {
             return;
         }
         let duration = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);

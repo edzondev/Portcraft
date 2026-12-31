@@ -166,7 +166,7 @@ impl<B: Body> Tap<B> {
         let store = &exchange.store.0;
         let redaction = match store.bodies {
             // Nadie va a ver la copia.
-            _ if exchange.cause == Cause::ForgottenReplay => BodyRedaction::Impossible,
+            _ if exchange.cause == Cause::Unlisted => BodyRedaction::Impossible,
             BodyPolicy::Full => BodyRedaction::Unneeded,
             BodyPolicy::Omit => BodyRedaction::Impossible,
             BodyPolicy::RedactSecrets => redact::body(headers),
@@ -195,7 +195,7 @@ impl<B: Body> Tap<B> {
                 // debe llegar al disco.
                 max_buffer: match exchange.cause {
                     Cause::Client => BLOCK_SIZE,
-                    Cause::Replay | Cause::ForgottenReplay => usize::MAX,
+                    Cause::Replay | Cause::Unlisted => usize::MAX,
                 },
                 size: 0,
                 room,

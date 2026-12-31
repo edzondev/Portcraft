@@ -36,7 +36,7 @@ use tokio::{
 
 use crate::{
     ACCEPT_RETRY, SHUTDOWN_GRACE,
-    capture::{CaptureStore, Receiving, Side, Tap},
+    capture::{CaptureStore, Receiver, Receiving, Side, Tap, to_usize},
     close, error_chain, http1_server,
     replay::Chunks,
     serve_http1,
@@ -52,8 +52,8 @@ const FREE_PORT_ATTEMPTS: u32 = 10;
 const NO_IPV6: i32 = 10047;
 /// Conexiones que esperan en cada dirección a que haya un hueco. Es lo que usa tokio.
 const BACKLOG: i32 = 1024;
-/// Con un plazo que no cabe en el reloj, hyper haría panic en cada conexión.
-const MAX_READ_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
+/// Límite de los plazos. Con uno que no cabe en el reloj, hyper haría panic en cada conexión.
+const MAX_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Puerto y límites del receptor de webhooks.
 #[derive(Clone, Debug)]
@@ -66,10 +66,16 @@ pub struct WebhookConfig {
     /// pase de ahí se acepta sin guardarse.
     ///
     /// Con [`WebhookConfig::forward_to`], cada cuerpo ocupa memoria hasta que se entrega: no se envía
-    /// nada al destino hasta tenerlo entero.
+    /// nada al destino hasta tenerlo entero. [`WebhookConfig::max_memory`] limita la de todos.
     pub max_body_size: u64,
     /// Conexiones atendidas a la vez (al menos una). Las demás esperan su turno.
     pub max_connections: usize,
+    /// Bytes que pueden sumar los cuerpos que esperan a entregarse a [`WebhookConfig::forward_to`],
+    /// también los que se están recibiendo. Como mucho, 4 GB. El que no cabe recibe un 503, y el
+    /// remitente puede volver a enviarlo; si es menor que `max_body_size`, hay cuerpos que no cabrán
+    /// nunca. Sin destino no se retienen: cada conexión ocupa como mucho los 64 KB de su copia para la
+    /// captura.
+    pub max_memory: usize,
     /// Plazo para recibir las cabeceras de una petición y otro igual para su cuerpo. Una conexión sin
     /// peticiones se cierra también al agotarse, y una en la que el cliente pase ese tiempo sin leer
     /// las respuestas. Como mucho, 24 horas.
@@ -80,6 +86,7 @@ pub struct WebhookConfig {
     /// Plazo para que el destino reciba un webhook y termine de contestarlo. Si se agota antes de que
     /// empiece la respuesta, o si la empezó sin leerlo entero, el remitente recibe un 504; si es después,
     /// se le corta la conexión. Cuenta también el tiempo que el destino espere a que el remitente lea.
+    /// Como mucho, 24 horas.
     pub forward_timeout: Duration,
 }
 
@@ -90,6 +97,7 @@ impl Default for WebhookConfig {
             port: 9091,
             max_body_size: 10 * 1024 * 1024,
             max_connections: 512,
+            max_memory: 64 * 1024 * 1024,
             read_timeout: Duration::from_secs(30),
             forward_to: None,
             forward_timeout: Duration::from_secs(30),
@@ -104,7 +112,8 @@ impl Default for WebhookConfig {
 /// formatos en los que la captura sabe tapar secretos, y responde 200 sin contenido cuando ya están
 /// capturadas. Las demás reciben un 405, un 415 o, si el cuerpo no cabe, un 413, y también se
 /// capturan, sin el cuerpo o con lo que llegara de él: así se ve por qué falla un webhook. No se
-/// captura lo que no llega a ser una petición HTTP.
+/// captura lo que no llega a ser una petición HTTP, ni lo que envía [`replay`](crate::replay()) con la
+/// misma captura, que ya consta ahí.
 ///
 /// Con [`WebhookConfig::forward_to`], lo que se acepta se entrega a ese servidor con el cuerpo y las
 /// cabeceras intactos, para que pueda comprobar su firma. Solo cambian `Host`, la ruta, que es siempre
@@ -135,16 +144,21 @@ impl WebhookReceiver {
     /// No se puede pedir otra dirección: no hay autenticación, así que cualquiera de la red podría
     /// llenar la captura. Si el puerto está ocupado, falla con `AddrInUse`, o con
     /// `PermissionDenied` si está reservado o en uso exclusivo, y un mensaje que se puede mostrar al
-    /// usuario. Falla con `InvalidInput` si `read_timeout` pasa de 24 horas o si el destino es el propio
-    /// receptor.
+    /// usuario. Falla con `InvalidInput` si `read_timeout` o `forward_timeout` pasan de 24 horas o si el
+    /// destino es el propio receptor.
     ///
     /// Necesita un runtime de Tokio activo.
     pub async fn start(config: WebhookConfig, captures: CaptureStore) -> io::Result<Self> {
-        if config.read_timeout > MAX_READ_TIMEOUT {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("read_timeout no puede pasar de {MAX_READ_TIMEOUT:?}"),
-            ));
+        for (name, limit) in [
+            ("read_timeout", config.read_timeout),
+            ("forward_timeout", config.forward_timeout),
+        ] {
+            if limit > MAX_TIMEOUT {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{name} no puede pasar de {MAX_TIMEOUT:?}"),
+                ));
+            }
         }
         let listeners = listen(config.port)?;
         let local_addrs = listeners
@@ -303,8 +317,18 @@ async fn accept_loop(
     let slots = Arc::new(Semaphore::new(
         config.max_connections.clamp(1, Semaphore::MAX_PERMITS),
     ));
-    let config = Arc::new(config);
-    let deliveries = Arc::new(Deliveries::default());
+    // Un permiso por byte. Un cuerpo reúne los suyos en uno solo, que los cuenta con un `u32`.
+    let memory = config
+        .max_memory
+        .min(Semaphore::MAX_PERMITS)
+        .min(to_usize(u32::MAX.into()));
+    let shared = Arc::new(Shared {
+        memory: Arc::new(Semaphore::new(memory)),
+        config,
+        captures,
+        receiver: receiving.receiver.clone(),
+        deliveries: Deliveries::default(),
+    });
     let mut connections = JoinSet::new();
     let mut next = 0;
 
@@ -313,15 +337,13 @@ async fn accept_loop(
             _ = stopping.changed() => break,
             Some(_) = connections.join_next() => {}
             accepted = accept(&listeners, &mut next, &slots) => match accepted {
-                Ok((stream, slot)) => {
-                    connections.spawn(serve(
-                        stream,
-                        slot,
-                        Arc::clone(&config),
-                        captures.clone(),
-                        Arc::clone(&deliveries),
-                        stopping.clone(),
-                    ));
+                Ok((stream, sender, slot)) => {
+                    let (shared, stopping) = (Arc::clone(&shared), stopping.clone());
+                    connections.spawn(async move {
+                        serve(stream, sender, slot, &shared, stopping).await;
+                        // Otro cliente puede usar después la misma dirección.
+                        shared.receiver.forget_replay(sender);
+                    });
                 }
                 Err(_) => sleep(ACCEPT_RETRY).await,
             },
@@ -335,13 +357,13 @@ async fn accept_loop(
     let all_closed = async {
         while connections.join_next().await.is_some() {}
         // Sin conexiones ya no empieza ninguna más. Quedan las de los remitentes que se fueron.
-        pending = deliveries.take();
+        pending = shared.deliveries.take();
         while pending.join_next().await.is_some() {}
     };
     if timeout(SHUTDOWN_GRACE, all_closed).await.is_err() {
         connections.shutdown().await;
         pending.shutdown().await;
-        deliveries.take().shutdown().await;
+        shared.deliveries.take().shutdown().await;
     }
 }
 
@@ -350,16 +372,18 @@ async fn accept_loop(
 ///
 /// Empieza por la dirección `next` y deja en ella la siguiente a la que atendió: si empezara siempre
 /// por la misma, bastaría con que no parara de recibir para que la otra no se atendiera nunca.
+///
+/// Devuelve también la dirección de quien se conecta.
 async fn accept(
     listeners: &[TcpListener],
     next: &mut usize,
     slots: &Arc<Semaphore>,
-) -> io::Result<(TcpStream, OwnedSemaphorePermit)> {
+) -> io::Result<(TcpStream, SocketAddr, OwnedSemaphorePermit)> {
     let slot = Arc::clone(slots)
         .acquire_owned()
         .await
         .map_err(io::Error::other)?;
-    let (stream, _) = poll_fn(|cx| {
+    let (stream, sender) = poll_fn(|cx| {
         let turns = listeners.iter().enumerate().cycle().skip(*next);
         for (index, listener) in turns.take(listeners.len()) {
             if let Poll::Ready(accepted) = listener.poll_accept(cx) {
@@ -370,15 +394,14 @@ async fn accept(
         Poll::Pending
     })
     .await?;
-    Ok((stream, slot))
+    Ok((stream, sender, slot))
 }
 
 async fn serve(
     stream: TcpStream,
+    sender: SocketAddr,
     slot: OwnedSemaphorePermit,
-    config: Arc<WebhookConfig>,
-    captures: CaptureStore,
-    deliveries: Arc<Deliveries>,
+    shared: &Shared,
     mut stopping: watch::Receiver<()>,
 ) {
     // Solo afecta a la latencia: si falla, la conexión sirve igual.
@@ -392,13 +415,12 @@ async fn serve(
     };
     let connection = Connection {
         host,
-        config,
-        captures,
-        deliveries,
+        sender,
+        shared,
         slot: Arc::new(slot),
         cut: Arc::default(),
     };
-    let read_timeout = connection.config.read_timeout;
+    let read_timeout = shared.config.read_timeout;
     let service = service_fn(|request| Box::pin(receive(request, &connection)));
     let mut server = http1_server();
     server
@@ -496,15 +518,27 @@ impl<I: AsyncWrite + Unpin> AsyncWrite for WriteTimeout<I> {
     }
 }
 
+/// Lo que comparten todas las conexiones.
+#[derive(Debug)]
+struct Shared {
+    config: WebhookConfig,
+    captures: CaptureStore,
+    /// El que las atiende, tal como consta en `captures`.
+    receiver: Receiver,
+    deliveries: Deliveries,
+    /// Lo que queda de [`WebhookConfig::max_memory`].
+    memory: Arc<Semaphore>,
+}
+
 /// Lo que necesitan las peticiones de una conexión.
 #[derive(Debug)]
-struct Connection {
+struct Connection<'a> {
     /// Dirección en la que se recibe, y no el `Host` que lleva cada petición, que elige quien la envía:
     /// una repetición va a donde diga la captura.
     host: HeaderValue,
-    config: Arc<WebhookConfig>,
-    captures: CaptureStore,
-    deliveries: Arc<Deliveries>,
+    /// Desde dónde llega.
+    sender: SocketAddr,
+    shared: &'a Shared,
     /// Queda libre cuando acaban la conexión y su última entrega.
     slot: Arc<OwnedSemaphorePermit>,
     /// Avisa de que la respuesta en curso no va a terminar.
@@ -517,12 +551,16 @@ type Reply = Either<Tap, Relay>;
 /// Captura una petición y la responde, con lo que conteste el destino si lo hay.
 async fn receive(
     request: Request<Incoming>,
-    connection: &Connection,
+    connection: &Connection<'_>,
 ) -> Result<Response<Reply>, Infallible> {
-    let config = &connection.config;
-    let exchange = connection
+    let shared = connection.shared;
+    let config = &shared.config;
+    // Se mira con la petición aquí, y no al aceptar la conexión: una repetición se anota después de
+    // conectar y antes de enviarla.
+    let is_replay = shared.receiver.is_replay(connection.sender);
+    let exchange = shared
         .captures
-        .begin_webhook(&request, &connection.host);
+        .begin_webhook(&request, &connection.host, is_replay);
     let (parts, body) = request.into_parts();
     let format = webhook_format(&parts);
     // La captura ya tiene las cabeceras originales, que son también las que recibe el destino.
@@ -541,7 +579,8 @@ async fn receive(
     // Al volver ya se ha soltado el cuerpo: está en la captura antes de entregarlo y de responder.
     let received = match format {
         Ok(_) => {
-            let body = read(body, config.max_body_size, config.forward_to.is_some());
+            let memory = config.forward_to.is_some().then_some(&shared.memory);
+            let body = read(body, config.max_body_size, memory);
             timeout(config.read_timeout, body)
                 .await
                 .unwrap_or(Err(Rejection::TooSlow(config.read_timeout)))
@@ -562,7 +601,7 @@ async fn receive(
                 exchange: Arc::clone(&exchange),
             };
             let answer = deliver(
-                &connection.deliveries,
+                &shared.deliveries,
                 target.clone(),
                 webhook,
                 config.forward_timeout,
@@ -618,6 +657,8 @@ enum Rejection {
     Method,
     ContentType,
     TooLarge,
+    /// No queda memoria para su cuerpo hasta que se entreguen otros.
+    Full,
     TooSlow(Duration),
     /// La conexión se cortó o el cuerpo no es HTTP válido. Contiene el motivo.
     Broken(String),
@@ -648,6 +689,11 @@ impl Rejection {
             Self::TooLarge => (
                 StatusCode::PAYLOAD_TOO_LARGE,
                 format!("El cuerpo del webhook pasa del límite de {max_body_size} bytes"),
+            ),
+            Self::Full => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Portcraft tiene demasiados webhooks sin entregar: vuelve a enviarlo más tarde"
+                    .to_owned(),
             ),
             Self::TooSlow(limit) => (
                 StatusCode::REQUEST_TIMEOUT,
@@ -733,17 +779,31 @@ fn after_quotes(mut text: &[u8]) -> Option<&[u8]> {
     }
 }
 
-/// Lee el cuerpo entero, que se captura al pasar. Solo lo devuelve si `keep`, para entregarlo.
+/// Cuerpo entero de un webhook que se va a entregar.
+#[derive(Debug, Default)]
+struct Held {
+    bytes: Bytes,
+    /// Lo que ocupa. Falta si está vacío.
+    room: Option<OwnedSemaphorePermit>,
+}
+
+/// Lee el cuerpo entero, que se captura al pasar. Solo lo devuelve si hay `memory`, de donde sale lo que
+/// ocupa mientras espera a entregarse.
 ///
 /// Entregarlo según llega ahorraría esa memoria, pero el destino recibiría a medias lo que luego se rechace
 /// y, con el destino caído, la captura no tendría nada que repetir.
-async fn read(mut body: Tap, max_size: u64, keep: bool) -> Result<Bytes, Rejection> {
+async fn read(
+    mut body: Tap,
+    max_size: u64,
+    memory: Option<&Arc<Semaphore>>,
+) -> Result<Held, Rejection> {
     // Es lo que dice `Content-Length`, o cero.
     if body.size_hint().lower() > max_size {
         return Err(Rejection::TooLarge);
     }
     let mut room = max_size;
     let mut whole = Vec::new();
+    let mut held: Option<OwnedSemaphorePermit> = None;
     while let Some(frame) = body.frame().await {
         let frame = frame.map_err(|error| Rejection::Broken(error_chain(&*error)))?;
         // Si no son datos, son los trailers.
@@ -753,11 +813,22 @@ async fn read(mut body: Tap, max_size: u64, keep: bool) -> Result<Bytes, Rejecti
         room = room
             .checked_sub(data.len() as u64)
             .ok_or(Rejection::TooLarge)?;
-        if keep {
+        if let Some(memory) = memory {
+            let size = u32::try_from(data.len()).map_err(|_| Rejection::Full)?;
+            let more = Arc::clone(memory)
+                .try_acquire_many_owned(size)
+                .map_err(|_| Rejection::Full)?;
+            match &mut held {
+                Some(held) => held.merge(more),
+                None => held = Some(more),
+            }
             whole.extend_from_slice(&data);
         }
     }
-    Ok(whole.into())
+    Ok(Held {
+        bytes: whole.into(),
+        room: held,
+    })
 }
 
 #[cfg(test)]

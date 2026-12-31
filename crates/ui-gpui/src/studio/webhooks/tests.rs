@@ -1,5 +1,5 @@
 //! El receptor como lo usa el usuario: en una ventana simulada, con el proxy y los sockets de verdad.
-use std::time::Instant;
+use std::{thread, time::Instant};
 
 use gpui::TestAppContext;
 use tokio::{
@@ -9,13 +9,18 @@ use tokio::{
 };
 
 use super::*;
-use crate::{studio::replay::tests::App, traffic::Scope};
+use crate::{
+    studio::replay::tests::App,
+    traffic::{MAX_HOOKS, Scope},
+};
 
 const LIMIT: Duration = Duration::from_secs(5);
 const START: &str = "Receive webhooks";
 const STOP: &str = "Stop receiving";
 const PROBLEM: &str = "Webhook problem";
 const RECEIVER_OFF: &str = "Webhook receiver is off";
+const HIDDEN: &str = "Hidden values";
+const MORE_PATHS: &str = "More webhook paths";
 
 /// Un puerto que acaba de quedar libre.
 fn free_port(app: &App) -> u16 {
@@ -222,8 +227,8 @@ fn a_webhook_is_forwarded_and_replayed_like_any_other_request(cx: &mut TestAppCo
     assert!(request.starts_with("POST /destino?tienda=1 HTTP/1.1\r\n"));
     app.answer(stream, "200 OK");
 
-    // El replay lo envía Portcraft; lo que entra por el receptor es otro webhook.
-    let rows = rows(&mut app, 3);
+    // El replay pasa por el receptor, y es una sola fila.
+    let rows = rows(&mut app, 2);
     let seen: Vec<_> = rows
         .iter()
         .map(|row| (row.replay_of, row.webhook().is_some(), row.status))
@@ -232,8 +237,7 @@ fn a_webhook_is_forwarded_and_replayed_like_any_other_request(cx: &mut TestAppCo
         seen,
         [
             (None, true, Some(202)),
-            (Some(original.id), false, Some(200)),
-            (None, true, Some(200)),
+            (Some(original.id), true, Some(200)),
         ]
     );
     app.close();
@@ -272,8 +276,126 @@ fn a_webhook_is_only_replayed_while_its_receiver_is_on(cx: &mut TestAppContext) 
     app.until("el receptor en marcha", |app| app.button(STOP));
     assert!(app.button(RECEIVER_OFF).is_none());
     app.click("Send");
-    let rows = rows(&mut app, 3);
+    let rows = rows(&mut app, 2);
     assert!(rows.iter().all(|row| row.status == Some(200)));
+    app.close();
+}
+
+/// El receptor está ocupado y atiende la repetición cuando la captura ya está vacía.
+#[gpui::test]
+fn a_replayed_webhook_does_not_come_back_after_clearing(cx: &mut TestAppContext) {
+    let mut app = App::open(cx);
+    let (destination, url) = app.origin();
+    let port = free_port(&app);
+    app.until("el receptor apagado", |app| app.button(START));
+    let config = WebhookConfig {
+        port,
+        max_connections: 1,
+        forward_to: Some(url.parse().unwrap()),
+        ..WebhookConfig::default()
+    };
+    let studio = app.studio.clone();
+    studio.update(app.cx, |studio, cx| {
+        studio.request_webhooks(Action::Start(config), "Starting…", cx);
+    });
+    app.until("el receptor en marcha", |app| app.button(STOP));
+    let deliver = |app: &App| {
+        let (_, stream) = app.receive(&destination);
+        app.answer(stream, "200 OK");
+    };
+    let client = post(&app, port, "/pagos");
+    deliver(&app);
+    response(&app, client);
+    let id = rows(&mut app, 1).remove(0).id;
+    app.edit(id);
+
+    // Ocupa la única conexión sin llegar a ser una petición.
+    let mut busy = app.wait(TcpStream::connect(("127.0.0.1", port))).unwrap();
+    app.wait(busy.write_all(b"POST / HTTP/1.1\r\n")).unwrap();
+    thread::sleep(Duration::from_millis(100));
+    app.click("Send");
+    app.until("la fila del replay", |app| {
+        app.read(|studio| (studio.traffic.len() == 2).then_some(()))
+    });
+    // De sobra para que conecte y envíe la petición, que se queda en la cola del receptor.
+    thread::sleep(Duration::from_millis(300));
+    app.click("Clear traffic");
+    drop(busy);
+    deliver(&app);
+    app.until("el final del replay", |app| {
+        app.read(|studio| (!studio.replaying()).then_some(()))
+    });
+    // Al reanudar se vuelve a leer la captura entera.
+    app.click("Pause");
+    app.click("Resume");
+    app.cx.executor().advance_clock(POLL_INTERVAL);
+    app.cx.run_until_parked();
+    assert_eq!(app.read(|studio| studio.traffic.len()), 0);
+
+    let client = post(&app, port, "/nuevo");
+    deliver(&app);
+    response(&app, client);
+    let row = rows(&mut app, 1).remove(0);
+    assert_eq!((row.webhook(), row.replay_of), (Some("/nuevo"), None));
+    app.close();
+}
+
+/// Completar los valores no basta si el receptor sigue apagado, y al revés: se dicen las dos cosas.
+#[gpui::test]
+fn a_missing_receiver_does_not_hide_the_missing_values(cx: &mut TestAppContext) {
+    let mut app = App::open(cx);
+    let port = receive_webhooks(&mut app, "");
+    // Lo que falta está en la URL, que es también la que dice si va al receptor.
+    let client = post(&app, port, "/pagos?token=s3cr3t");
+    response(&app, client);
+    let id = rows(&mut app, 1).remove(0).id;
+    app.edit(id);
+    assert!(app.button(HIDDEN).is_some() && app.button(RECEIVER_OFF).is_none());
+
+    app.click(STOP);
+    app.until("el receptor apagado", |app| app.button(START));
+    let (hidden, off) = (app.button(HIDDEN), app.button(RECEIVER_OFF));
+    let (hidden, off) = (hidden.unwrap(), off.unwrap());
+    assert!(!hidden.intersects(&off), "{hidden:?} {off:?}");
+
+    // Al volver al formulario, el cursor está en lo que falta. Una vez completado queda el otro aviso.
+    app.edit(id);
+    app.cx.simulate_input("completado");
+    assert!(app.button(HIDDEN).is_none() && app.button(RECEIVER_OFF).is_some());
+    app.click("Send");
+    app.read(|studio| assert!(studio.replay.is_none()));
+
+    app.click(START);
+    app.until("el receptor en marcha", |app| app.button(STOP));
+    assert!(app.button(HIDDEN).is_none() && app.button(RECEIVER_OFF).is_none());
+    app.click("Send");
+    assert_eq!(rows(&mut app, 2)[1].status, Some(200));
+    app.close();
+}
+
+/// Quien envía los webhooks elige la ruta: con una distinta cada vez, la barra lateral no tendría fin.
+#[gpui::test]
+fn only_some_webhook_paths_are_listed(cx: &mut TestAppContext) {
+    let mut app = App::open(cx);
+    let port = receive_webhooks(&mut app, "");
+    let client = post(&app, port, "/pagos");
+    response(&app, client);
+    let row = rows(&mut app, 1).remove(0);
+    let studio = app.studio.clone();
+    for (extra, is_cut) in [(MAX_HOOKS as u64 - 1, false), (1, true)] {
+        studio.update(app.cx, |studio, cx| {
+            let first = studio.traffic.len() as u64;
+            let rows = (first..first + extra).map(|id| UiExchangeSummary {
+                id,
+                path: format!("/pagos/{id}"),
+                ..row.clone()
+            });
+            studio.traffic.ingest(rows.collect());
+            cx.notify();
+        });
+        app.cx.run_until_parked();
+        assert_eq!(app.button(MORE_PATHS).is_some(), is_cut);
+    }
     app.close();
 }
 
