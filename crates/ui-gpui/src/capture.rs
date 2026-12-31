@@ -10,8 +10,8 @@ use proxy_core::{
 use tokio::sync::broadcast::{Receiver, error::TryRecvError};
 
 use crate::traffic::{
-    BODY_LIMIT, DetailFuture, MessagesFuture, StreamKind, TrafficSource, UiBody, UiExchangeDetail,
-    UiExchangeSummary, UiMessage,
+    BODY_LIMIT, Content, ContentFuture, DetailFuture, MessagesFuture, StreamKind, TrafficSource,
+    UiBody, UiExchangeDetail, UiExchangeSummary, UiMessage,
 };
 
 /// Eventos que se procesan de una vez, para que una ráfaga no detenga el hilo de UI.
@@ -114,6 +114,18 @@ impl TrafficSource for Capture {
         })
     }
 
+    fn content(&self, row: &UiExchangeSummary) -> ContentFuture {
+        let store = self.store.clone();
+        let id = ExchangeId(row.id);
+        Box::pin(async move {
+            let detail = store.get_detail(id)?;
+            Some([
+                content(&detail.request_headers, &detail.request_body).await,
+                content(&detail.response_headers, &detail.response_body).await,
+            ])
+        })
+    }
+
     fn stream_messages(&self, row: &UiExchangeSummary, from: u64) -> MessagesFuture {
         let store = self.store.clone();
         let id = ExchangeId(row.id);
@@ -128,7 +140,7 @@ impl TrafficSource for Capture {
     }
 }
 
-fn row(summary: ExchangeSummary) -> UiExchangeSummary {
+pub fn row(summary: ExchangeSummary) -> UiExchangeSummary {
     UiExchangeSummary {
         id: summary.id.0,
         started_at: summary.started_at,
@@ -147,25 +159,43 @@ fn row(summary: ExchangeSummary) -> UiExchangeSummary {
         bytes: to_usize(summary.response_size),
         millis: summary.duration_ms,
         state: summary.state,
+        replay_of: summary.replay_of.map(|id| id.0),
     }
 }
 
 async fn message(headers: &[Header], body: &CapturedBody) -> UiMessage {
-    let start = match body.read(0, BODY_LIMIT).await {
-        Ok(start) => start,
-        // Se descartó mientras se leía o SQLite no pudo guardarlo: queda lo que hay en memoria.
-        Err(_) => body.preview().to_vec(),
-    };
+    let start = read(body, BODY_LIMIT).await;
     UiMessage {
-        headers: headers
-            .iter()
-            .map(|header| format!("{}: {}", header.name, header.value))
-            .collect::<Vec<_>>()
-            .join("\n"),
+        headers: header_lines(headers),
         body: UiBody::new(&start, to_usize(body.size()), body.is_truncated()),
     }
 }
 
-fn to_usize(size: u64) -> usize {
+async fn content(headers: &[Header], body: &CapturedBody) -> Content {
+    Content {
+        headers: header_lines(headers),
+        body: read(body, usize::MAX).await,
+        size: to_usize(body.size()),
+    }
+}
+
+async fn read(body: &CapturedBody, limit: usize) -> Vec<u8> {
+    match body.read(0, limit).await {
+        Ok(start) => start,
+        // Se descartó mientras se leía o SQLite no pudo guardarlo: queda lo que hay en memoria.
+        Err(_) => body.preview().to_vec(),
+    }
+}
+
+/// Una por línea.
+pub fn header_lines(headers: &[Header]) -> String {
+    let lines = headers.iter();
+    lines
+        .map(|header| format!("{}: {}", header.name, header.value))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub fn to_usize(size: u64) -> usize {
     usize::try_from(size).unwrap_or(usize::MAX)
 }

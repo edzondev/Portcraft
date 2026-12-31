@@ -1,6 +1,9 @@
+mod compare;
+mod diff;
 mod icons;
 mod inspector;
 mod motion;
+mod replay;
 mod sidebar;
 use gpui::{Animation, AnimationExt, StyleRefinement};
 use icons::glyph;
@@ -9,7 +12,7 @@ mod table;
 
 use gpui::{
     App, AppContext, Context, Div, Entity, FocusHandle, InteractiveElement, IntoElement,
-    KeyDownEvent, ParentElement, Pixels, Render, ScrollStrategy, Stateful,
+    KeyDownEvent, ParentElement, Pixels, Render, ScrollStrategy, SharedString, Stateful,
     StatefulInteractiveElement, Styled, Task, UniformListScrollHandle, Window, WindowControlArea,
     div, prelude::FluentBuilder, px, rgb,
 };
@@ -25,9 +28,12 @@ use crate::{
     fixture::{self, Fixture},
     https,
     proxy::{self, Startup},
+    replay::Replays,
     traffic::{BODY_LIMIT, ExchangeState, Traffic, TrafficSource, UiExchangeSummary},
 };
+use diff::Comparison;
 use inspector::{Inspector, Messages, Tab, Tabs};
+use replay::{Form, Replay};
 
 /// Agrupa los cambios del tráfico: como mucho se redibuja una vez por intervalo.
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -96,6 +102,24 @@ fn tool(id: &'static str, icon: &'static str, hint: &'static str) -> Stateful<Di
         .child(glyph(icon))
 }
 
+fn button(icon: &'static str, label: impl Into<SharedString>) -> Stateful<Div> {
+    let label = label.into();
+    line()
+        .id(label.clone())
+        .cursor_pointer()
+        .gap(px(7.))
+        .rounded(px(6.))
+        .border_1()
+        .border_color(rgb(0x393b42))
+        .px(px(11.))
+        .h(px(26.))
+        .font_family(SANS)
+        .text_size(px(13.5))
+        .hover(|s| s.bg(rgb(RAISED)))
+        .child(glyph(icon))
+        .child(div().truncate().child(label))
+}
+
 /// Si una lista está desplazada hasta el final.
 ///
 /// `is_scrolled_to_end` no sirve: GPUI redondea el máximo y no la posición, así que con una escala
@@ -151,6 +175,14 @@ enum Panel {
     Gone,
 }
 
+/// Lo que ocupa el sitio del detalle mientras se usa.
+enum Tool {
+    /// Se está leyendo la petición que se va a repetir.
+    Opening(#[expect(dead_code, reason = "al soltarla se cancela")] Task<()>),
+    Replay(Entity<Form>),
+    Diff(Entity<Comparison>),
+}
+
 #[cfg(windows)]
 struct SystemToggle {
     control: proxy::SystemControl,
@@ -171,6 +203,8 @@ pub struct Studio {
     system: Option<SystemToggle>,
     /// Falta si no hay un proxy en marcha.
     https: Option<Https>,
+    /// Igual que `https`.
+    replays: Option<Replays>,
     warning: Option<String>,
     feed: Feed,
     traffic: Traffic,
@@ -190,6 +224,10 @@ pub struct Studio {
     messages: Option<Entity<Messages>>,
     /// Al sustituirla se cancela la carga anterior.
     loading: Task<()>,
+    tool: Option<Tool>,
+    /// El último formulario abierto desde el detalle, aunque ahora se vea otra cosa.
+    draft: Option<Entity<Form>>,
+    replay: Option<Replay>,
 }
 
 impl Studio {
@@ -249,6 +287,7 @@ impl Studio {
             #[cfg(windows)]
             system: None,
             https: None,
+            replays: None,
             warning,
             feed: Feed::Starting,
             traffic: Traffic::new(0),
@@ -261,9 +300,12 @@ impl Studio {
             viewport,
             quick,
             panel: Panel::Loading,
-            tabs: [Tab::Overview, Tab::Diff, Tab::Messages],
+            tabs: [Tab::Overview, Tab::Body, Tab::Messages],
             messages: None,
             loading: Task::ready(()),
+            tool: None,
+            draft: None,
+            replay: None,
         };
         if simulated {
             studio.traffic.limit = fixture::ROWS;
@@ -300,6 +342,7 @@ impl Studio {
                     status: https::Status::default(),
                     pending: None,
                 });
+                self.replays = Some(proxy.replays);
                 self.traffic.limit = proxy.captures.max_entries();
                 Feed::Live {
                     source: Box::new(Capture::new(proxy.captures)),
@@ -350,6 +393,11 @@ impl Studio {
         if shown(&self.traffic) != before {
             self.load_detail(window, cx);
         }
+        if let (Some(Tool::Diff(diff)), Feed::Live { source, .. }) = (&self.tool, &self.feed) {
+            diff.update(cx, |diff, cx| {
+                diff.refresh(&self.traffic, source.as_ref(), cx)
+            });
+        }
         cx.notify();
     }
 
@@ -377,7 +425,67 @@ impl Studio {
             source.clear();
         }
         self.traffic.clear();
+        // También lo que se completó para repetir una petición. Un replay en marcha sigue a la vista
+        // para poder pararlo.
+        self.draft = None;
+        if !self.replaying() {
+            self.replay = None;
+        }
+        self.set_tool(None, cx);
         self.filtered(cx);
+    }
+
+    fn set_tool(&mut self, tool: Option<Tool>, cx: &mut Context<Self>) {
+        self.tool = tool;
+        // Las filas resaltadas son las del panel.
+        self.viewport.update(cx, |_, cx| cx.notify());
+        cx.notify();
+    }
+
+    /// Un clic en la tabla abre una fila o, si se está comparando, la pone en el Diff.
+    fn choose(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if let (Some(Tool::Diff(diff)), Feed::Live { source, .. }, Some(row)) =
+            (&self.tool, &self.feed, self.traffic.get(id))
+        {
+            diff.update(cx, |diff, cx| diff.choose(row.clone(), source.as_ref(), cx));
+            self.viewport.update(cx, table::Viewport::reset);
+        } else {
+            self.inspect(id, window, cx);
+        }
+    }
+
+    fn highlighted(&self, id: u64, cx: &App) -> bool {
+        match &self.tool {
+            Some(Tool::Diff(diff)) => diff.read(cx).contains(id),
+            _ => self.traffic.selected().is_some_and(|row| row.id == id),
+        }
+    }
+
+    /// Compara la fila seleccionada con la que se propone, si hay alguna, o con la que se elija.
+    fn compare_selected(&mut self, cx: &mut Context<Self>) {
+        let Some(row) = self.traffic.selected().cloned() else {
+            return;
+        };
+        match self.traffic.comparison().cloned() {
+            // La más antigua, a la izquierda.
+            Some(other) if other.id < row.id => self.compare([Some(other), Some(row)], 0, cx),
+            other => self.compare([Some(row), other], 1, cx),
+        }
+    }
+
+    /// Abre el Diff. `active` es el lado que cambia al elegir otra fila.
+    fn compare(
+        &mut self,
+        sides: [Option<UiExchangeSummary>; 2],
+        active: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Feed::Live { source, .. } = &self.feed else {
+            return;
+        };
+        let studio = cx.weak_entity();
+        let diff = cx.new(|cx| Comparison::new(studio, sides, active, source.as_ref(), cx));
+        self.set_tool(Some(Tool::Diff(diff)), cx);
     }
 
     fn set_panel(&mut self, panel: Panel, cx: &Context<Self>) {
@@ -389,6 +497,7 @@ impl Studio {
 
     fn inspect(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         self.viewport.update(cx, table::Viewport::reset);
+        self.tool = None;
         self.traffic.select(id);
         self.set_panel(Panel::Loading, cx);
         self.load_detail(window, cx);
@@ -407,28 +516,16 @@ impl Studio {
             Some(messages) if messages.read(cx).id == row.id => messages,
             _ => cx.new(|_| Messages::new(&row)),
         });
-        let detail = source.detail(&row);
-        let pair = self
-            .traffic
-            .comparison()
-            .filter(|other| row.bytes <= BODY_LIMIT && other.bytes <= BODY_LIMIT)
-            .map(|other| (other.clone(), source.detail(other)));
-        let detail = cx.background_spawn(async move {
-            let detail = detail.await?;
-            let pair = match pair {
-                Some((other, detail)) => detail.await.map(|detail| (other, detail.response.body)),
-                None => None,
-            };
-            Some((detail, pair))
-        });
+        let detail = cx.background_spawn(source.detail(&row));
         self.loading = cx.spawn_in(window, async move |view, cx| {
             let detail = detail.await;
             // Solo falla si la ventana se cerró.
             let _ = view.update_in(cx, |this, window, cx| {
                 // Guarda las pestañas antes de crear el detalle que las hereda.
                 this.set_panel(Panel::Gone, cx);
-                if let Some((detail, pair)) = detail {
-                    let view = cx.new(|cx| Inspector::new(this, row, detail, pair, window, cx));
+                if let Some(detail) = detail {
+                    let studio = cx.weak_entity();
+                    let view = cx.new(|cx| Inspector::new(this, studio, row, detail, window, cx));
                     this.panel = Panel::Ready(view);
                 }
                 cx.notify();
@@ -689,11 +786,14 @@ impl Render for Studio {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let width = self.sidebar_width.frame(window, cx.reduce_motion());
 
-        let inspector = match (self.traffic.selected(), &self.panel) {
-            (None, _) => "Select a request to inspect".into_any_element(),
-            (_, Panel::Loading) => "Loading…".into_any_element(),
-            (_, Panel::Gone) => "This request is no longer in the capture".into_any_element(),
-            (_, Panel::Ready(view)) => view
+        let panel = match (&self.tool, self.traffic.selected(), &self.panel) {
+            (Some(Tool::Replay(form)), ..) => form.clone().into_any_element(),
+            (Some(Tool::Diff(diff)), ..) => diff.clone().into_any_element(),
+            (Some(Tool::Opening(_)), ..) => "Loading…".into_any_element(),
+            (None, None, _) => "Select a request to inspect".into_any_element(),
+            (None, _, Panel::Loading) => "Loading…".into_any_element(),
+            (None, _, Panel::Gone) => "This request is no longer in the capture".into_any_element(),
+            (None, _, Panel::Ready(view)) => view
                 .clone()
                 .cached(StyleRefinement::default().size_full())
                 .into_any_element(),
@@ -715,7 +815,7 @@ impl Render for Studio {
                             .justify_center()
                             .items_center()
                             .text_color(rgb(MUTED))
-                            .child(inspector),
+                            .child(panel),
                     ),
             );
         let problem = self
@@ -755,6 +855,7 @@ impl Render for Studio {
                     .text_color(rgb(CORAL))
                     .child(message.to_owned())
             }))
+            .children(self.replay_band(cx))
             .child(
                 div()
                     .flex()

@@ -1,0 +1,562 @@
+//! Diferencias entre dos intercambios. Puede tardar segundos: no se calcula en el hilo de la interfaz.
+use std::{iter, time::Duration};
+
+use gpui_component::diff::DiffFile;
+use similar::{DiffOp, TextDiff};
+
+use super::table::size_label;
+use crate::traffic::{Content, StreamKind, UiExchangeSummary, decode};
+
+/// Líneas de los dos lados que el visor puede tener en una sección sin que la interfaz se resienta.
+const MAX_LINES: usize = 400_000;
+/// Si no caben todas, líneas iguales que se enseñan antes y después de cada cambio.
+const CONTEXT: usize = 3;
+/// Líneas de los dos lados que se comparan. Dos JSON tan grandes como permite la captura no llegan.
+const MAX_COMPARED: usize = 4_000_000;
+/// Bytes de la línea más larga que se enseña entera.
+const MAX_LINE: usize = 1000;
+/// Al agotarse, lo que falte por alinear sale como quitado y añadido.
+const DEADLINE: Duration = Duration::from_secs(2);
+
+const SAME: &str = "No differences. Values hidden by the capture are not compared.";
+const SAME_TEXT: &str = "Same text: only the spacing or the encoding is different.";
+const TOO_LARGE: &str = "This is too large to compare line by line.";
+
+/// Un intercambio con todo lo que tiene la captura de él.
+pub(super) struct Exchange {
+    pub row: UiExchangeSummary,
+    /// La petición y la respuesta.
+    pub content: [Content; 2],
+}
+
+/// Una parte de los dos intercambios.
+pub(super) struct Section {
+    /// También tiene las líneas que no cambian, para poder desplegarlas, salvo que sean demasiadas.
+    /// Ninguna si hay un aviso.
+    pub file: DiffFile,
+    /// Por qué no hay líneas que enseñar.
+    pub notice: Option<String>,
+    /// Tamaño de cada lado y cómo se ha comparado.
+    pub info: String,
+}
+
+impl Section {
+    fn notice(name: &str, info: String, notice: impl Into<String>) -> Self {
+        // El visor enseña el aviso en el sitio de un archivo sin líneas.
+        let file = DiffFile::parse(&format!("--- {name}\n+++ {name}\n"));
+        Self {
+            file: file
+                .expect("los nombres de las secciones son válidos")
+                .remove(0),
+            notice: Some(notice.into()),
+            info,
+        }
+    }
+
+    fn lines(name: &str, info: String, language: &'static str, sides: [&str; 2]) -> Self {
+        let [left, right] =
+            sides.map(|text| lines(text).take(MAX_COMPARED + 1).collect::<Vec<_>>());
+        let total = left.len() + right.len();
+        if total > MAX_COMPARED {
+            return Self::notice(name, info, TOO_LARGE);
+        }
+        let diff = TextDiff::configure()
+            .timeout(DEADLINE)
+            .diff_slices(&left, &right);
+        let whole = total <= MAX_LINES;
+        let mut patch = diff.unified_diff();
+        patch
+            .context_radius(if whole { MAX_LINES } else { CONTEXT })
+            .header(name, name);
+        let size = |op: &DiffOp| op.old_range().len() + op.new_range().len();
+        let hunks = patch.iter_hunks();
+        if hunks
+            .map(|hunk| hunk.ops().iter().map(size).sum::<usize>())
+            .sum::<usize>()
+            > MAX_LINES
+        {
+            return Self::notice(name, info, TOO_LARGE);
+        }
+        let file = match DiffFile::parse(&patch.to_string()) {
+            Ok(mut files) => files.pop(),
+            Err(error) => {
+                return Self::notice(name, info, format!("This cannot be compared: {error}"));
+            }
+        };
+        // Sin cambios no hay parche.
+        let Some(file) = file else {
+            return Self::notice(name, info, SAME_TEXT);
+        };
+        Self {
+            file: file.with_language(language),
+            notice: None,
+            info: if whole {
+                info
+            } else {
+                format!("{info} · changes only")
+            },
+        }
+    }
+}
+
+/// Compara cabeceras con cabeceras y cuerpo con cuerpo. Falta un cuerpo si no lo lleva ninguno.
+pub(super) fn compare(sides: [&Exchange; 2]) -> Vec<Section> {
+    let rows = sides.map(|side| &side.row);
+    let [requests, responses] = [0, 1].map(|part| sides.map(|side| &side.content[part]));
+    let targets = rows.map(|row| format!("{} {}", row.method, row.url()));
+    let results = rows.map(|row| format!("Status {}", row.status_label()));
+    let waiting = |side: usize| rows[side].in_progress() && responses[side].size == 0;
+    let response = if rows
+        .iter()
+        .any(|row| row.stream == Some(StreamKind::WebSocket))
+    {
+        Some("The messages of a WebSocket are not compared.")
+    } else if waiting(0) || waiting(1) {
+        Some("The response is still in progress.")
+    } else {
+        None
+    };
+
+    let mut sections = vec![headers("Request headers", targets, requests)];
+    sections.extend(body("Request body", requests));
+    sections.push(headers("Response headers", results, responses));
+    sections.extend(match response {
+        Some(notice) => Some(Section::notice("Response body", String::new(), notice)),
+        None => body("Response body", responses),
+    });
+    sections
+}
+
+/// Compara las cabeceras por nombre, con una primera línea que las resume. El orden solo importa
+/// entre las que se repiten.
+fn headers(name: &str, first: [String; 2], content: [&Content; 2]) -> Section {
+    let [left, right] = [0, 1].map(|side| {
+        let mut lines: Vec<_> = content[side].headers.lines().collect();
+        lines.sort_by_key(|line| line.split_once(':').map_or(*line, |(name, _)| name));
+        lines.insert(0, &first[side]);
+        lines.join("\n")
+    });
+    if left == right {
+        return Section::notice(name, String::new(), SAME);
+    }
+    Section::lines(name, String::new(), "headers", [&left, &right])
+}
+
+fn body(name: &str, content: [&Content; 2]) -> Option<Section> {
+    let [left, right] = content;
+    if left.size + right.size == 0 {
+        return None;
+    }
+    let info = content.map(|content| size_label(content.size)).join(" → ");
+    if content.iter().any(|side| side.body.len() < side.size) {
+        let notice = "The capture does not have the whole body: it was too large, or it could not \
+            hide the secrets it may contain.";
+        return Some(Section::notice(name, info, notice));
+    }
+    if left.body == right.body {
+        return Some(Section::notice(name, info, SAME));
+    }
+    let [Some(left), Some(right)] = content.map(|content| decode(&content.body, false)) else {
+        let notice = "Binary or compressed content cannot be compared line by line.";
+        return Some(Section::notice(name, info, notice));
+    };
+    Some(match (format_json(&left), format_json(&right)) {
+        (Some(left), Some(right)) => {
+            Section::lines(name, format!("JSON · {info}"), "json", [&left, &right])
+        }
+        _ => Section::lines(name, info, "text", [&left, &right]),
+    })
+}
+
+/// Las líneas de un texto, sin el salto. Las larguísimas, que suelen ser de código minificado, se
+/// parten donde acaba cada cosa: así un cambio no mueve lo que viene detrás.
+fn lines(text: &str) -> impl Iterator<Item = &str> {
+    text.split_terminator('\n').flat_map(|line| {
+        let long = line.len() > MAX_LINE;
+        let mut rest = Some(line);
+        iter::from_fn(move || {
+            let line = rest.take()?;
+            if !long {
+                return Some(line);
+            }
+            let limit = line.floor_char_boundary(MAX_LINE);
+            let end = line[..limit].find([',', ';', '{', '}', '>']);
+            let (piece, after) = line.split_at(end.map_or(limit, |end| end + 1));
+            rest = Some(after).filter(|after| !after.is_empty());
+            Some(piece)
+        })
+    })
+}
+
+/// Da una línea a cada valor de un JSON, para comparar dos aunque solo uno venga así de origen. No
+/// cambia nada más que los espacios.
+///
+/// `None` si no es JSON, si tiene más líneas de las que se pueden comparar o si está tan anidado que
+/// el sangrado ocuparía más que los datos.
+fn format_json(text: &str) -> Option<String> {
+    const MAX_DEPTH: usize = 64;
+    let mut output = String::new();
+    let mut open = Vec::new();
+    let mut previous = "";
+    let mut lines = 0;
+    let mut rest = text.trim_ascii_start();
+    while !rest.is_empty() {
+        let token = json_token(rest)?;
+        rest = rest[token.len()..].trim_ascii_start();
+        let opens = matches!(token, "{" | "[");
+        let closes = matches!(token, "}" | "]");
+        // Varios valores seguidos valen, pero fuera de ellos no puede haber nada.
+        let next_value = open.is_empty() && opens && !previous.is_empty();
+        if open.is_empty() && !opens {
+            return None;
+        }
+        if closes && open.pop() != Some(if token == "}" { "{" } else { "[" }) {
+            return None;
+        }
+        let empty = closes && matches!(previous, "{" | "[");
+        if next_value || !empty && (closes || matches!(previous, "{" | "[" | ",")) {
+            lines += 1;
+            if lines > MAX_COMPARED {
+                return None;
+            }
+            output.push('\n');
+            output.extend(iter::repeat_n("  ", open.len()));
+        }
+        output.push_str(token);
+        if token == ":" {
+            output.push(' ');
+        }
+        if opens {
+            open.push(token);
+            if open.len() > MAX_DEPTH {
+                return None;
+            }
+        }
+        previous = token;
+    }
+    open.is_empty().then_some(output)
+}
+
+/// Lo primero que hay en un JSON. Los valores que tapa la captura son asteriscos, también los que no
+/// iban entre comillas.
+fn json_token(text: &str) -> Option<&str> {
+    let bytes = text.as_bytes();
+    let length = match bytes.first()? {
+        b'{' | b'}' | b'[' | b']' | b',' | b':' => 1,
+        b'"' => {
+            let mut escaped = false;
+            let end = bytes.iter().skip(1).position(|&byte| {
+                let closes = byte == b'"' && !escaped;
+                escaped = byte == b'\\' && !escaped;
+                closes
+            });
+            end? + 2
+        }
+        _ => {
+            let ends = |byte: &u8| !byte.is_ascii_alphanumeric() && !b"+-.*".contains(byte);
+            let word = &text[..bytes.iter().position(ends).unwrap_or(text.len())];
+            let number = word.bytes().all(|byte| b"0123456789+-.eE*".contains(&byte));
+            if word.is_empty() || !number && !matches!(word, "true" | "false" | "null") {
+                return None;
+            }
+            word.len()
+        }
+    };
+    text.get(..length)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use gpui_component::diff::DiffSide;
+
+    use super::*;
+    use crate::{fixture::Fixture, traffic::ExchangeState};
+
+    fn content(headers: &str, body: &[u8]) -> Content {
+        Content {
+            headers: headers.to_owned(),
+            body: body.to_vec(),
+            size: body.len(),
+        }
+    }
+
+    /// Un `GET` terminado con esta respuesta.
+    fn exchange(response: &[u8]) -> Exchange {
+        Exchange {
+            row: Fixture::default().take_batch(1).remove(0),
+            content: [
+                content("accept: */*", b""),
+                content("server: test", response),
+            ],
+        }
+    }
+
+    fn section(name: &str, sides: [&Exchange; 2]) -> Section {
+        let mut sections = compare(sides).into_iter();
+        let section = sections.find(|section| section.file.path() == name);
+        section.unwrap_or_else(|| panic!("falta «{name}»"))
+    }
+
+    fn bodies(left: impl AsRef<[u8]>, right: impl AsRef<[u8]>) -> Section {
+        let sides = [exchange(left.as_ref()), exchange(right.as_ref())];
+        section("Response body", [&sides[0], &sides[1]])
+    }
+
+    /// Líneas quitadas y añadidas.
+    fn changes(section: &Section) -> (usize, usize) {
+        assert_eq!(section.notice, None);
+        (section.file.deletions(), section.file.additions())
+    }
+
+    /// Lo que se enseña de la derecha: las líneas que no cambian y las añadidas.
+    fn right(section: &Section) -> Vec<&str> {
+        let lines = section.file.source_lines();
+        lines
+            .filter(|(position, _)| position.side() == DiffSide::Modified)
+            .map(|(_, text)| text.as_ref())
+            .collect()
+    }
+
+    fn removed(section: &Section) -> Vec<&str> {
+        let lines = section.file.source_lines();
+        lines
+            .filter(|(position, _)| position.side() == DiffSide::Original)
+            .map(|(_, text)| text.as_ref())
+            .collect()
+    }
+
+    #[test]
+    fn insertions_and_replacements_are_aligned() {
+        let section = bodies("a\nb\nc", "a\nx\ny\nc");
+        assert_eq!(changes(&section), (1, 2));
+        assert_eq!(removed(&section), ["b"]);
+        assert_eq!(right(&section), ["a", "x", "y", "c"]);
+    }
+
+    #[test]
+    fn one_change_is_found_in_a_large_body() {
+        let body = |changed: &str| {
+            let line = |n| match n {
+                15_000 => format!("línea {changed}\n"),
+                _ => format!("línea {n}\n"),
+            };
+            (0..20_000).map(line).collect::<String>()
+        };
+        let section = bodies(body("antes"), body("después"));
+        assert_eq!(changes(&section), (1, 1));
+        assert_eq!(removed(&section), ["línea antes"]);
+        assert_eq!(right(&section)[15_000], "línea después");
+        // Las que no cambian también están, para poder desplegarlas.
+        assert_eq!(right(&section).len(), 20_000);
+    }
+
+    /// Es el caso más lento: no hay nada que alinear.
+    #[test]
+    fn unrelated_large_bodies_take_a_bounded_time() {
+        let body = |first: usize| {
+            let line = |n: usize| format!("{}\n", first + n * 2);
+            (0..100_000).map(line).collect::<String>()
+        };
+        let (even, odd) = (body(0), body(1));
+        let start = Instant::now();
+        assert_eq!(changes(&bodies(even, odd)), (100_000, 100_000));
+        assert!(start.elapsed() < DEADLINE * 5, "{:?}", start.elapsed());
+    }
+
+    /// El visor no puede con todas las líneas, pero sí con las que cambian.
+    #[test]
+    fn only_the_changes_of_a_huge_body_are_shown() {
+        let body = |changed: [&str; 2]| {
+            let line = |n| match n {
+                0 => format!("línea {}\n", changed[0]),
+                200_000 => format!("línea {}\n", changed[1]),
+                _ => format!("línea {n}\n"),
+            };
+            (0..MAX_LINES / 2 + 1).map(line).collect::<String>()
+        };
+        let section = bodies(body(["a", "b"]), body(["c", "d"]));
+        assert_eq!(changes(&section), (2, 2));
+        let shown = [
+            "línea c",
+            "línea 1",
+            "línea 2",
+            "línea 3",
+            "línea 199997",
+            "línea 199998",
+            "línea 199999",
+            "línea d",
+        ];
+        assert_eq!(right(&section), shown);
+        assert!(section.info.ends_with("changes only"), "{}", section.info);
+    }
+
+    #[test]
+    fn enormous_bodies_get_a_notice_instead() {
+        for lines in [MAX_LINES, MAX_COMPARED] {
+            let section = bodies("\n".repeat(lines), "a\n");
+            assert_eq!(section.notice, Some(TOO_LARGE.to_owned()));
+            assert_eq!(section.file.source_lines().count(), 0);
+        }
+    }
+
+    #[test]
+    fn headers_are_compared_by_name_and_with_the_url_and_the_status() {
+        let mut left = exchange(b"");
+        left.content[0].headers = "accept: */*\nhost: a\nx-only: 1".to_owned();
+        let mut other = exchange(b"");
+        other.content[0].headers = "host: b\naccept: */*".to_owned();
+        let headers = section("Request headers", [&left, &other]);
+        assert_eq!(changes(&headers), (2, 1));
+        assert_eq!(removed(&headers), ["host: a", "x-only: 1"]);
+        let url = left.row.url();
+        assert_eq!(
+            right(&headers),
+            [&format!("GET {url}"), "accept: */*", "host: b"]
+        );
+
+        // En otro orden son las mismas.
+        other.content[0].headers = "x-only: 1\nhost: a\naccept: */*".to_owned();
+        let headers = section("Request headers", [&left, &other]);
+        assert_eq!(headers.notice, Some(SAME.to_owned()));
+        other.row.path.push_str("?page=2");
+        other.row.status = Some(500);
+        let request = section("Request headers", [&left, &other]);
+        assert_eq!(right(&request)[0], format!("GET {url}?page=2"));
+        assert_eq!(changes(&request), (1, 1));
+        let response = section("Response headers", [&left, &other]);
+        assert_eq!(right(&response), ["Status 500", "server: test"]);
+        assert_eq!(changes(&response), (1, 1));
+        // Ninguna de las dos lleva cuerpo.
+        assert_eq!(compare([&left, &other]).len(), 2);
+    }
+
+    #[test]
+    fn json_has_the_same_format_on_both_sides() {
+        // Con los valores que tapa la captura, que dejan de ser JSON.
+        let compact = r#"{"id":1,"token":****,"tags":["a, b","{\"c\"}"],"none":{},"empty":[ ]}"#;
+        let pretty = "{\r\n\t\"id\" : 1,\r\n\t\"token\": ****, \"tags\": [\"a, b\", \"{\\\"c\\\"}\"],\n\"none\": {}, \"empty\": []}\n";
+        let section = bodies(compact, pretty);
+        assert_eq!(section.notice, Some(SAME_TEXT.to_owned()));
+
+        let section = bodies(compact, pretty.replace("a, b", "a, c"));
+        assert_eq!(changes(&section), (1, 1));
+        assert_eq!(
+            right(&section),
+            [
+                "{",
+                "  \"id\": 1,",
+                "  \"token\": ****,",
+                "  \"tags\": [",
+                "    \"a, c\",",
+                "    \"{\\\"c\\\"}\"",
+                "  ],",
+                "  \"none\": {},",
+                "  \"empty\": []",
+                "}",
+            ]
+        );
+        // Varios valores seguidos, uno por línea.
+        let section = bodies("{\"a\":1}\n{\"b\":2}\n", "{\"a\":1}\n{\"b\":3}\n");
+        assert_eq!(
+            right(&section),
+            ["{", "  \"a\": 1", "}", "{", "  \"b\": 3", "}"]
+        );
+    }
+
+    /// Formatear solo un lado haría parecer distinto lo que es igual.
+    #[test]
+    fn what_is_not_json_on_both_sides_is_compared_as_it_is() {
+        let json = r#"{"a":1}"#;
+        for other in [
+            "<p>{\"a\":1}</p>",
+            "{\"a\":1",
+            "{\"a\":1}}",
+            "{\"a\":1]",
+            "{\"a\":\"1}",
+            "{\"a\":nada}",
+            "{\"a\":1} fin",
+            "{\"a\";1}",
+            &"[".repeat(200),
+        ] {
+            let section = bodies(json, other);
+            assert_eq!(removed(&section), [json], "{other}");
+            assert_eq!(right(&section), [other]);
+        }
+    }
+
+    /// Una sola línea de 300 KB no se puede leer, y el visor la mide entera en el hilo de la interfaz.
+    #[test]
+    fn minified_code_is_compared_in_pieces() {
+        let code = |value: usize| {
+            let function = |n| match n {
+                3_000 => format!("function f{n}(){{return {value}}}"),
+                _ => format!("function f{n}(){{return {n};}}var a{n}=[{n},{n}];"),
+            };
+            (0..6_000).map(function).collect::<String>()
+        };
+        let section = bodies(code(1), code(22));
+        assert_eq!(changes(&section), (1, 1));
+        assert_eq!(removed(&section), ["return 1}"]);
+        assert_eq!(right(&section).concat(), code(22));
+
+        // Sin nada por donde partirlo, y con letras de varios bytes en los cortes.
+        let long = "ñ".repeat(MAX_LINE * 3) + "🧪";
+        let section = bodies("", &long);
+        assert_eq!(right(&section).concat(), long);
+        assert!(right(&section).iter().all(|line| line.len() <= MAX_LINE));
+    }
+
+    #[test]
+    fn lines_that_look_like_a_patch_are_just_text() {
+        let left = "--- a\n+++ b\n@@ -1 +1 @@\n\\ No newline at end of file\n\nfin\r\n";
+        let other = "--- a\n-- x\n++ y\n@@ -1 +1 @@\ndiff --git a/x b/x\n\nfin\rde verdad\r\n\n";
+        let section = bodies(left, other);
+        assert_eq!(
+            removed(&section),
+            ["+++ b", "\\ No newline at end of file", "fin"]
+        );
+        assert_eq!(
+            right(&section),
+            [
+                "--- a",
+                "-- x",
+                "++ y",
+                "@@ -1 +1 @@",
+                "diff --git a/x b/x",
+                "",
+                "fin\rde verdad",
+                "",
+            ]
+        );
+    }
+
+    #[test]
+    fn content_that_is_not_text_is_only_said_to_be_the_same_or_not() {
+        let gzip = b"\x1f\x8b\x08\x00\x01";
+        let section = bodies(gzip, b"\x1f\x8b\x08\x00\x02");
+        assert!(section.notice.unwrap().contains("Binary"));
+        assert_eq!(bodies(gzip, gzip).notice, Some(SAME.to_owned()));
+        // Un lado es texto y el otro no.
+        assert!(bodies(gzip, "texto").notice.unwrap().contains("Binary"));
+        // Los dos se ven igual, `caf�`, y no lo son.
+        let section = bodies(b"caf\xe9", b"caf\xe8");
+        assert_eq!(section.notice, Some(SAME_TEXT.to_owned()));
+    }
+
+    #[test]
+    fn what_the_capture_does_not_have_is_not_compared() {
+        let whole = exchange(b"hola");
+        let mut cut = exchange(b"hola");
+        cut.content[1].size = 20 * 1024 * 1024;
+        let section = |other| section("Response body", [&whole, other]);
+        assert!(section(&cut).notice.unwrap().contains("whole body"));
+
+        let mut open = exchange(b"");
+        open.row.state = ExchangeState::InProgress;
+        assert!(section(&open).notice.unwrap().contains("in progress"));
+        // Vacío, en cambio, es una respuesta como otra cualquiera.
+        assert_eq!(changes(&section(&exchange(b""))), (1, 0));
+    }
+}

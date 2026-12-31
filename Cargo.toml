@@ -10,6 +10,8 @@ repository = "https://github.com/edzondev/portcraft"
 publish = false
 
 [workspace.dependencies]
+# Los traits con los que se lee y se escribe en un WebSocket; tokio-tungstenite ya lo trae.
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1", "http2", "server"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }

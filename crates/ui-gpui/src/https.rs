@@ -55,6 +55,9 @@ pub struct Setup {
     /// Falta si Windows no dice dónde guardar los datos de las aplicaciones.
     pub directory: Option<PathBuf>,
     pub roots: Arc<dyn Roots>,
+    /// Raíces en DER que el proxy acepta de los orígenes, además de las de Windows y las de Mozilla.
+    /// La aplicación no añade ninguna: son para los orígenes de los tests.
+    pub origin_roots: Vec<Vec<u8>>,
 }
 
 impl Default for Setup {
@@ -62,6 +65,7 @@ impl Default for Setup {
         Self {
             directory: shell::directory(),
             roots: Arc::new(WindowsRoots),
+            origin_roots: Vec::new(),
         }
     }
 }
@@ -194,8 +198,10 @@ impl Consent<'_> {
 
     /// Solo se llega aquí con una CA en la que Windows ya confía.
     async fn intercept(&mut self, ca: CertificateAuthority, directory: PathBuf) -> io::Result<()> {
+        let mut https = HttpsConfig::new(ca.clone());
+        https.extra_origin_roots = self.setup.origin_roots.clone();
         let config = ProxyConfig {
-            https: Some(HttpsConfig::new(ca.clone())),
+            https: Some(https),
             ..ProxyConfig::default()
         };
         self.proxy.restart_with(config).await?;

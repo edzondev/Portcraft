@@ -7,6 +7,8 @@
 //! De los WebSocket y de las respuestas SSE se captura cada mensaje según llega. Los mensajes de un
 //! WebSocket no van comprimidos aunque los dos extremos sepan hacerlo, y uno de más de 64 MB cierra
 //! la conexión.
+//!
+//! Una petición capturada se puede volver a enviar con [`replay()`].
 
 // Un panic provocado por datos de red corta la conexión sin un error que mostrar al usuario.
 #![cfg_attr(
@@ -26,6 +28,7 @@ mod ca;
 mod capture;
 mod forward;
 mod origin;
+mod replay;
 mod tls;
 mod trust;
 mod websocket;
@@ -55,7 +58,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
     select,
     sync::{OwnedSemaphorePermit, Semaphore, watch},
-    task::{JoinHandle, JoinSet, spawn_blocking},
+    task::{JoinHandle, JoinSet},
     time::{sleep, timeout},
 };
 use tokio_rustls::TlsAcceptor;
@@ -67,6 +70,7 @@ pub use capture::{
     StreamKind, StreamMessage, StreamMessages,
 };
 use forward::{Forwarder, ResponseBody, Target, Tunnel};
+pub use replay::{ReplayBody, ReplayConfig, ReplayError, ReplayRequest, Replayed, replay};
 pub use tls::HttpsConfig;
 pub use trust::{install_ca, is_ca_installed, uninstall_all_cas, uninstall_ca, user_declined};
 
@@ -206,13 +210,7 @@ async fn accept_with(
     captures: &CaptureStore,
 ) -> io::Result<(watch::Sender<()>, JoinHandle<()>)> {
     let origin_tls = match &config.https {
-        Some(https) => {
-            let extra_roots = https.extra_origin_roots.clone();
-            let config = spawn_blocking(move || tls::origin_config(&extra_roots))
-                .await
-                .map_err(io::Error::other)??;
-            Some(Arc::new(config))
-        }
+        Some(https) => Some(tls::origin_config(&https.extra_origin_roots).await?),
         None => None,
     };
     let (stop, stopping) = watch::channel(());

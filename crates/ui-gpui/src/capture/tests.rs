@@ -19,6 +19,7 @@ use super::*;
 use crate::{
     https::Setup,
     proxy::{self, Listening, ProxyThread},
+    replay::Replays,
     traffic::{ExchangeState, Extent, MessageKind, StreamMessage, Traffic},
 };
 
@@ -30,6 +31,7 @@ struct App {
     address: SocketAddr,
     source: Capture,
     traffic: Traffic,
+    replays: Replays,
     thread: ProxyThread,
 }
 
@@ -41,12 +43,16 @@ impl App {
             Setup::default(),
         );
         let Listening {
-            address, captures, ..
+            address,
+            captures,
+            replays,
+            ..
         } = startup.await.unwrap().unwrap();
         Self {
             address,
             traffic: Traffic::new(captures.max_entries()),
             source: Capture::new(captures),
+            replays,
             thread,
         }
     }
@@ -365,7 +371,7 @@ async fn stopping_does_not_wait_for_open_connections() {
         .await
         .expect("la conexión sigue abierta");
 
-    drop(app.source);
+    drop((app.source, app.replays));
     let directory = directory("stop");
     let deleted = async {
         while !databases(&directory).is_empty() {
@@ -537,6 +543,80 @@ async fn stopping_does_not_wait_for_open_websockets() {
     assert_eq!((frame[0], &frame[2..]), (0x88, &b"\x03\xe9"[..]));
 }
 
+#[tokio::test]
+async fn a_replay_is_a_new_row_that_can_be_compared_with_the_original() {
+    let mut app = App::start("replay", 10).await;
+    // No cabe en la vista previa del detalle.
+    let body = "línea\n".repeat(30_000);
+    let (origin, _task) = origin(response("200 OK", body.as_bytes())).await;
+    get(app.address, origin, "/pedidos?n=1").await;
+    app.poll_until(finished).await;
+    let original = app.traffic.row(0).unwrap().clone();
+
+    let draft = app.replays.draft(original.id).await.unwrap();
+    assert_eq!(draft.url, original.url());
+    let sending = app.replays.send(draft);
+    let replayed = timeout(LIMIT, sending.result).await.unwrap();
+    let replayed = replayed.unwrap().unwrap();
+    assert!(replayed.redirect.is_none());
+    // Con la captura en pausa la fila no llega a la tabla, pero se puede enseñar igual.
+    let row = app.replays.row(replayed.exchange).unwrap();
+    assert_eq!((row.replay_of, row.status), (Some(original.id), Some(200)));
+    assert_eq!(row.url(), original.url());
+
+    app.poll_until(|traffic| traffic.len() == 2 && finished(traffic))
+        .await;
+    assert_eq!(app.traffic.row(1), Some(&row));
+    app.traffic.select(row.id);
+    assert_eq!(app.traffic.comparison(), Some(&original));
+    for row in [&original, &row] {
+        let [request, response] = app.source.content(row).await.unwrap();
+        assert_eq!((request.body.as_slice(), request.size), (&b"hola"[..], 4));
+        assert!(response.headers.contains("x-test: si"));
+        assert_eq!(response.size, body.len());
+        assert_eq!(response.body, body.as_bytes());
+    }
+
+    app.source.clear();
+    assert!(app.replays.draft(original.id).await.is_none());
+    assert!(app.replays.row(replayed.exchange).is_none());
+    assert!(app.source.content(&row).await.is_none());
+}
+
+#[tokio::test]
+async fn a_replay_can_be_stopped_and_does_not_hold_the_proxy_open() {
+    let mut app = App::start("replay-stop", 10).await;
+    let (origin, _task) = origin(response("200 OK", b"ok")).await;
+    get(app.address, origin, "/").await;
+    app.poll_until(finished).await;
+    let silent = TcpListener::bind(LOOPBACK).await.unwrap();
+    let mut draft = app.replays.draft(0).await.unwrap();
+    draft.url = format!("http://{}/", silent.local_addr().unwrap());
+    draft.any_host = true;
+
+    let sending = app.replays.send(draft.clone());
+    let (_first, _) = timeout(LIMIT, silent.accept()).await.unwrap().unwrap();
+    drop(sending.stop);
+    let replayed = timeout(LIMIT, sending.result)
+        .await
+        .expect("sigue en marcha");
+    let row = app
+        .replays
+        .row(replayed.unwrap().unwrap().exchange)
+        .unwrap();
+    assert!(matches!(row.state, ExchangeState::Failed(_)), "{row:?}");
+
+    let sending = app.replays.send(draft);
+    let (_second, _) = timeout(LIMIT, silent.accept()).await.unwrap().unwrap();
+    let start = std::time::Instant::now();
+    app.thread.stop().await.unwrap();
+    assert!(start.elapsed() < gpui::SHUTDOWN_TIMEOUT);
+    // Al cerrarse el runtime puede caer antes la conexión o la tarea entera: las dos cosas valen.
+    let _ = timeout(LIMIT, sending.result)
+        .await
+        .expect("sigue en marcha");
+}
+
 fn summary(scheme: proxy_core::Scheme) -> ExchangeSummary {
     ExchangeSummary {
         id: ExchangeId(17),
@@ -552,6 +632,7 @@ fn summary(scheme: proxy_core::Scheme) -> ExchangeSummary {
         request_size: 0,
         response_size: 0,
         state: ExchangeState::InProgress,
+        replay_of: None,
     }
 }
 

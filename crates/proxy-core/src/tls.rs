@@ -11,6 +11,7 @@ use rustls::{
     crypto::{CryptoProvider, ring},
     pki_types::CertificateDer,
 };
+use tokio::task::spawn_blocking;
 
 use crate::CertificateAuthority;
 
@@ -54,8 +55,17 @@ fn provider() -> Arc<CryptoProvider> {
     Arc::new(ring::default_provider())
 }
 
-/// Lee el almacén de Windows, así que bloquea.
-pub(crate) fn origin_config(extra_roots: &[Vec<u8>]) -> io::Result<ClientConfig> {
+/// TLS con los orígenes: verifica siempre su certificado.
+pub(crate) async fn origin_config(extra_roots: &[Vec<u8>]) -> io::Result<Arc<ClientConfig>> {
+    let extra_roots = extra_roots.to_vec();
+    // Lee el almacén de Windows, así que bloquea.
+    let config = spawn_blocking(move || verifying_config(&extra_roots))
+        .await
+        .map_err(io::Error::other)??;
+    Ok(Arc::new(config))
+}
+
+fn verifying_config(extra_roots: &[Vec<u8>]) -> io::Result<ClientConfig> {
     let mut roots = RootCertStore::empty();
     // Windows descarga muchas raíces públicas la primera vez que las necesita. Las de Mozilla cubren
     // las que falten.

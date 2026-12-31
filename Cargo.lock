@@ -4379,6 +4379,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-tungstenite",
  "tower-service",
+ "url",
  "webpki-roots",
  "windows-sys 0.61.2",
  "zeroize",
@@ -5995,15 +5996,19 @@ dependencies = [
 name = "ui-gpui"
 version = "0.1.0"
 dependencies = [
+ "futures-util",
  "gpui",
  "gpui-component",
  "gpui_platform",
  "pem",
  "proxy-core",
+ "rcgen",
  "rustls",
+ "similar",
  "tempfile",
  "tokio",
  "tokio-rustls",
+ "tokio-tungstenite",
  "watchdog",
  "webpki-root-certs",
  "windows-sys 0.61.2",

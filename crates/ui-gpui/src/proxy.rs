@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use proxy_core::{CaptureConfig, CaptureStore, Proxy, ProxyConfig};
+use proxy_core::{CaptureConfig, CaptureStore, Proxy, ProxyConfig, ReplayConfig};
 #[cfg(windows)]
 use std::sync::{
     Arc,
@@ -15,7 +15,7 @@ use std::sync::{
 };
 use tokio::{runtime, sync::oneshot};
 
-use crate::https;
+use crate::{https, replay::Replays};
 
 pub const ADDRESS: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9090);
 
@@ -35,6 +35,7 @@ fn proxy_budget(elapsed: Duration) -> Duration {
 pub struct Listening {
     pub address: SocketAddr,
     pub captures: CaptureStore,
+    pub replays: Replays,
     pub https: https::Control,
     #[cfg(windows)]
     pub system: SystemControl,
@@ -127,9 +128,14 @@ fn run(
             tokio::task::spawn_blocking(move || serve_system_proxy(port, commands, &closing))
         };
         let (https, requests) = https::channel();
+        let replays = ReplayConfig {
+            extra_origin_roots: setup.origin_roots.clone(),
+            ..ReplayConfig::default()
+        };
         let _ = started.send(Ok(Listening {
             address: proxy.local_addr(),
             captures: proxy.captures().clone(),
+            replays: Replays::new(proxy.captures().clone(), replays),
             https,
             #[cfg(windows)]
             system: SystemControl(control.clone()),

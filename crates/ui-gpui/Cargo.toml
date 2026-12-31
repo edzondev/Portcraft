@@ -12,6 +12,8 @@ gpui-component.workspace = true
 gpui_platform.workspace = true
 pem = "4"
 proxy-core = { path = "../proxy-core" }
+# Diferencias entre dos textos, con un plazo; gpui-component ya lo trae.
+similar = "2"
 tempfile = "3"
 tokio.workspace = true
 # Certificados completos de las raíces de Mozilla para el bundle PEM de Proxy Shell.
@@ -22,9 +24,14 @@ watchdog = { path = "../watchdog" }
 windows-sys = { workspace = true, features = ["Win32_System_Threading"] }
 
 [dev-dependencies]
+futures-util.workspace = true
+# El certificado de un origen de prueba.
+rcgen.workspace = true
 # Un cliente que confía en lo mismo que Windows, para comprobar qué se intercepta.
 rustls.workspace = true
 tokio-rustls.workspace = true
+# Los tests abren WebSocket con un cliente y un servidor de verdad.
+tokio-tungstenite = { workspace = true, features = ["handshake"] }
 
 [lints]
 workspace = true

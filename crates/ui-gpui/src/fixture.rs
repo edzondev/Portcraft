@@ -2,9 +2,9 @@
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::traffic::{
-    BODY_LIMIT, DetailFuture, Direction, ExchangeState, MessageKind, MessagesFuture, StreamKind,
-    StreamMessage, StreamMessages, TrafficSource, UiBody, UiExchangeDetail, UiExchangeSummary,
-    UiMessage,
+    BODY_LIMIT, Content, ContentFuture, DetailFuture, Direction, ExchangeState, MessageKind,
+    MessagesFuture, StreamKind, StreamMessage, StreamMessages, TrafficSource, UiBody,
+    UiExchangeDetail, UiExchangeSummary, UiMessage,
 };
 
 /// Filas iniciales, y también las que conserva la interfaz.
@@ -109,6 +109,17 @@ impl TrafficSource for Fixture {
                 }
             });
             Some(UiExchangeDetail { request, response })
+        })
+    }
+
+    fn content(&self, row: &UiExchangeSummary) -> ContentFuture {
+        let row = row.clone();
+        Box::pin(async move {
+            Some(Fixture::messages(&row).map(|(headers, body)| Content {
+                headers,
+                size: body.len(),
+                body: body.into_bytes(),
+            }))
         })
     }
 
@@ -222,7 +233,6 @@ impl Fixture {
                     status: Some(status),
                     bytes,
                     stream,
-                    path,
                     app: Some(
                         match id % 11 {
                             0 => "curl.exe",
@@ -243,6 +253,9 @@ impl Fixture {
                     method: method.into(),
                     millis: Some(12 + id * 47 % 601),
                     state: ExchangeState::Completed,
+                    // El pedido que se aceptó repite el que se rechazó ocho filas antes.
+                    replay_of: (path == "/v1/orders" && status == 201).then(|| id - 8),
+                    path,
                 }
             })
             .collect()

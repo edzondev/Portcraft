@@ -9,22 +9,38 @@ use std::{
     time::{Duration, Instant},
 };
 
-use proxy_core::{CaptureConfig, CaptureStore, Scheme};
+use futures_util::{SinkExt, StreamExt};
+use proxy_core::{
+    CaptureConfig, CaptureStore, Direction, ExchangeId, ExchangeState, MessageKind, Scheme,
+    StreamKind,
+};
+use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
 use rustls::{
-    ClientConfig, RootCertStore,
-    pki_types::{CertificateDer, ServerName},
+    ClientConfig, RootCertStore, ServerConfig,
+    pki_types::{CertificateDer, PrivateKeyDer, ServerName},
 };
 use tempfile::TempDir;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     runtime::Handle,
-    time::timeout,
+    time::{sleep, timeout},
 };
-use tokio_rustls::{TlsConnector, client::TlsStream};
+use tokio_rustls::{TlsAcceptor, TlsConnector, client::TlsStream};
+use tokio_tungstenite::{
+    WebSocketStream, accept_async, client_async,
+    tungstenite::{
+        Message,
+        protocol::{CloseFrame, frame::coding::CloseCode},
+    },
+};
 
 use super::*;
-use crate::proxy::{self, Listening, ProxyThread};
+use crate::{
+    capture::Capture,
+    proxy::{self, Listening, ProxyThread},
+    traffic::TrafficSource,
+};
 
 const LOOPBACK: &str = "127.0.0.1:0";
 const LIMIT: Duration = Duration::from_secs(5);
@@ -110,6 +126,8 @@ struct Computer {
     /// La aplicación la crea si le hace falta.
     directory: PathBuf,
     windows: Arc<Windows>,
+    /// Raíces de los orígenes de prueba: el proxy tampoco confía en ellos sin más.
+    origin_roots: Vec<Vec<u8>>,
     prompts: mpsc::UnboundedReceiver<Prompt>,
     answers: blocking_mpsc::Sender<bool>,
 }
@@ -127,14 +145,19 @@ impl Computer {
                 prompts,
                 answers: Mutex::new(answered),
             }),
+            origin_roots: Vec::new(),
             prompts: seen,
             answers,
         }
     }
 
     async fn open(&self) -> (App, Status) {
-        let roots = self.windows.clone();
-        App::open(Some(self.directory.clone()), roots).await
+        App::open(Setup {
+            directory: Some(self.directory.clone()),
+            roots: self.windows.clone(),
+            origin_roots: self.origin_roots.clone(),
+        })
+        .await
     }
 
     /// Abre la aplicación, consiente y devuelve el certificado que se instaló.
@@ -185,12 +208,11 @@ struct App {
 
 impl App {
     /// Como `Studio`: en cuanto escucha, pregunta si ya había consentimiento.
-    async fn open(directory: Option<PathBuf>, roots: Arc<dyn Roots>) -> (Self, Status) {
+    async fn open(setup: Setup) -> (Self, Status) {
         let config = CaptureConfig {
             directory: std::env::temp_dir(),
             ..CaptureConfig::default()
         };
-        let setup = Setup { directory, roots };
         let (thread, startup) = proxy::start(LOOPBACK.parse().unwrap(), config, setup);
         let Listening {
             address,
@@ -221,11 +243,8 @@ impl App {
         let mut stream = TcpStream::connect(self.address).await.unwrap();
         let request = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n");
         stream.write_all(request.as_bytes()).await.unwrap();
-        let mut head = Vec::new();
-        while !head.ends_with(b"\r\n\r\n") {
-            head.push(stream.read_u8().await.unwrap());
-        }
-        assert!(head.starts_with(b"HTTP/1.1 200 "));
+        let head = read_until(&mut stream, "\r\n\r\n").await;
+        assert!(head.starts_with("HTTP/1.1 200 "));
         stream
     }
 
@@ -254,7 +273,8 @@ impl App {
     /// Captura una petición `https://` de un cliente que confía en lo mismo que Windows.
     async fn assert_https_is_captured(&self, windows: &Windows) {
         let before = self.captures.list_summaries().len();
-        get(self.open_tls(windows).await, "/pedidos").await;
+        let stream = self.open_tls(windows, hanging_up().await).await;
+        get(stream, "/pedidos").await;
         let captured = self.captures.list_summaries();
         assert_eq!(captured.len(), before + 1);
         assert_eq!(captured[before].scheme, Scheme::Https);
@@ -265,7 +285,7 @@ impl App {
         deprecated,
         reason = "elegir el proveedor solo hace falta si hay varios: ver `proxy-core/src/tls.rs`"
     )]
-    async fn open_tls(&self, windows: &Windows) -> TlsStream<TcpStream> {
+    async fn open_tls(&self, windows: &Windows, target: SocketAddr) -> TlsStream<TcpStream> {
         let mut roots = RootCertStore::empty();
         for root in windows.trusted().iter() {
             roots.add(CertificateDer::from(root.clone())).unwrap();
@@ -273,12 +293,86 @@ impl App {
         let config = ClientConfig::builder()
             .with_root_certificates(roots)
             .with_no_client_auth();
-        let target = hanging_up().await;
         let connector = TlsConnector::from(Arc::new(config));
         let name = ServerName::from(target.ip());
         let handshake = connector.connect(name, self.connect(target).await);
         timeout(LIMIT, handshake).await.unwrap().unwrap()
     }
+
+    /// Lo que hay capturado de un stream que sigue abierto.
+    fn live(&self, id: ExchangeId) -> Vec<(Direction, MessageKind, String)> {
+        let summary = self.captures.get_summary(id).unwrap();
+        assert_eq!(summary.state, ExchangeState::InProgress);
+        self.messages(id)
+    }
+
+    fn messages(&self, id: ExchangeId) -> Vec<(Direction, MessageKind, String)> {
+        let stream = self.captures.get_messages(id, 0).unwrap();
+        let messages = stream.messages.into_iter();
+        messages
+            .map(|message| {
+                let text = String::from_utf8(message.data.to_vec()).unwrap();
+                (message.direction, message.kind, text)
+            })
+            .collect()
+    }
+
+    async fn completed(&self, id: ExchangeId) {
+        let closed = async {
+            while self.captures.get_summary(id).unwrap().state == ExchangeState::InProgress {
+                sleep(Duration::from_millis(5)).await;
+            }
+        };
+        timeout(LIMIT, closed).await.expect("sigue abierto");
+        let summary = self.captures.get_summary(id).unwrap();
+        assert_eq!(summary.state, ExchangeState::Completed);
+    }
+}
+
+/// Certificado para `127.0.0.1` y la raíz que lo firma.
+#[expect(
+    deprecated,
+    reason = "elegir el proveedor solo hace falta si hay varios: ver `proxy-core/src/tls.rs`"
+)]
+fn origin_tls() -> (Vec<u8>, TlsAcceptor) {
+    let mut params = CertificateParams::default();
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let key = KeyPair::generate().unwrap();
+    let root = params.self_signed(&key).unwrap().der().to_vec();
+    let issuer = Issuer::new(params, key);
+    let key = KeyPair::generate().unwrap();
+    let certificate = CertificateParams::new(vec!["127.0.0.1".to_owned()])
+        .unwrap()
+        .signed_by(&key, &issuer)
+        .unwrap();
+    let config = ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![certificate.der().clone()],
+            PrivateKeyDer::Pkcs8(key.serialize_der().into()),
+        )
+        .unwrap();
+    (root, TlsAcceptor::from(Arc::new(config)))
+}
+
+/// Lee byte a byte para no llevarse nada de lo que venga detrás.
+async fn read_until(stream: &mut (impl AsyncRead + Unpin), end: &str) -> String {
+    let mut read = Vec::new();
+    let reading = async {
+        while !read.ends_with(end.as_bytes()) {
+            read.push(stream.read_u8().await.unwrap());
+        }
+    };
+    timeout(LIMIT, reading).await.expect("no llegó");
+    String::from_utf8(read).unwrap()
+}
+
+async fn receive<S>(socket: &mut WebSocketStream<S>) -> Message
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let message = timeout(LIMIT, socket.next()).await;
+    message.expect("el mensaje no llegó").unwrap().unwrap()
 }
 
 /// Origen que cuelga a quien se conecta: basta para que haya un intercambio que capturar.
@@ -329,6 +423,123 @@ async fn https_is_captured_only_after_the_user_accepts() {
     let exported = fs::read(computer.directory.join(CERTIFICATE)).unwrap();
     let exported = pem::parse(exported).unwrap().into_contents();
     assert_eq!(prompt, Prompt::Install(exported));
+}
+
+/// Un WebSocket y unos eventos, abiertos a la vez por HTTPS. Cada mensaje tiene que haber llegado al
+/// otro extremo y a la captura antes de que se envíe el siguiente: si algo los acumulara, el test
+/// esperaría para siempre el primero.
+#[tokio::test]
+async fn secure_streams_are_captured_live_after_the_user_accepts_and_close_cleanly() {
+    let (root, tls) = origin_tls();
+    let mut computer = Computer::new();
+    computer.origin_roots.push(root);
+    let (app, _) = computer.open_and_enable().await;
+    let listener = TcpListener::bind(LOOPBACK).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let accept = async || {
+        let (stream, _) = listener.accept().await.unwrap();
+        tls.accept(stream).await.unwrap()
+    };
+
+    let stream = app.open_tls(&computer.windows, address).await;
+    let url = format!("wss://{address}/chat");
+    let opening = async {
+        tokio::join!(client_async(&url, stream), async {
+            accept_async(accept().await).await.unwrap()
+        })
+    };
+    let (client, mut server) = timeout(LIMIT, opening).await.expect("no se abrió");
+    let (mut client, _) = client.unwrap();
+
+    let mut events = app.open_tls(&computer.windows, address).await;
+    let request = format!("GET /eventos HTTP/1.1\r\nHost: {address}\r\n\r\n");
+    events.write_all(request.as_bytes()).await.unwrap();
+    let mut source = timeout(LIMIT, accept()).await.expect("no se conectó");
+    read_until(&mut source, "\r\n\r\n").await;
+    let head =
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+    source.write_all(head.as_bytes()).await.unwrap();
+    // La respuesta empieza sin esperar al primer evento.
+    let head = read_until(&mut events, "\r\n\r\n").await;
+    assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+
+    let captured = app.captures.list_summaries();
+    let kinds: Vec<_> = captured
+        .iter()
+        .map(|row| (row.scheme, row.stream, row.status))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            (Scheme::Https, Some(StreamKind::WebSocket), Some(101)),
+            (Scheme::Https, Some(StreamKind::ServerSentEvents), Some(200)),
+        ]
+    );
+    let (chat, feed) = (captured[0].id, captured[1].id);
+    // Lo mismo, como lo enseña la tabla de Studio.
+    let shown = Capture::new(app.captures.clone()).poll();
+    let shown: Vec<_> = shown
+        .iter()
+        .map(|row| (row.protocol(), row.url()))
+        .collect();
+    let events_url = format!("https://{address}/eventos");
+    assert_eq!(shown, [("WS", url), ("SSE", events_url)]);
+
+    let (mut messages, mut received) = (Vec::new(), Vec::new());
+    for n in 0..3 {
+        let (question, answer) = (format!("pregunta {n}"), format!("respuesta {n}"));
+        client.send(Message::text(&question)).await.unwrap();
+        assert_eq!(receive(&mut server).await, Message::text(&question));
+        messages.push((Direction::Sent, MessageKind::Text, question));
+        assert_eq!(app.live(chat), messages);
+        server.send(Message::text(&answer)).await.unwrap();
+        assert_eq!(receive(&mut client).await, Message::text(&answer));
+        messages.push((Direction::Received, MessageKind::Text, answer));
+        assert_eq!(app.live(chat), messages);
+
+        let event = format!("data: evento {n}\n\n");
+        let chunk = format!("{:x}\r\n{event}\r\n", event.len());
+        source.write_all(chunk.as_bytes()).await.unwrap();
+        read_until(&mut events, &event).await;
+        let kind = MessageKind::Event {
+            name: None,
+            id: None,
+        };
+        received.push((Direction::Received, kind, format!("evento {n}")));
+        assert_eq!(app.live(feed), received);
+    }
+
+    let closing = CloseFrame {
+        code: CloseCode::Normal,
+        reason: "adiós".into(),
+    };
+    client.close(Some(closing.clone())).await.unwrap();
+    let closing = Message::Close(Some(closing));
+    assert_eq!(receive(&mut server).await, closing);
+    // Al seguir leyendo, cada extremo contesta al cierre del otro. Un corte sería un error.
+    let (server_end, reply) = tokio::join!(server.next(), receive(&mut client));
+    assert!(server_end.is_none(), "{server_end:?}");
+    assert_eq!(reply, closing);
+    drop(server);
+    let client_end = timeout(LIMIT, client.next()).await.expect("no se cerró");
+    assert!(client_end.is_none(), "{client_end:?}");
+    app.completed(chat).await;
+    let close = |direction| {
+        (
+            direction,
+            MessageKind::Close(Some(1000)),
+            "adiós".to_owned(),
+        )
+    };
+    messages.extend([close(Direction::Sent), close(Direction::Received)]);
+    assert_eq!(app.messages(chat), messages);
+
+    // El chunk vacío es el que dice que la respuesta está entera.
+    source.write_all(b"0\r\n\r\n").await.unwrap();
+    assert_eq!(read_until(&mut events, "0\r\n\r\n").await, "\r\n0\r\n\r\n");
+    app.completed(feed).await;
+    assert_eq!(app.messages(feed), received);
+    computer.assert_no_prompts();
 }
 
 #[tokio::test]
@@ -415,7 +626,7 @@ async fn an_unreadable_ca_is_reported_and_only_replaced_on_request() {
 async fn removing_the_ca_stops_the_capture_and_deletes_the_key() {
     let mut computer = Computer::new();
     let (app, root) = computer.open_and_enable().await;
-    let mut open = app.open_tls(&computer.windows).await;
+    let mut open = app.open_tls(&computer.windows, hanging_up().await).await;
 
     let (prompt, status) = computer.answer(true, app.request(Action::Remove)).await;
     assert_eq!(prompt, Prompt::Uninstall(root));
@@ -464,7 +675,12 @@ async fn failures_are_explained_and_keep_capturing_http() {
     let reason = io::Error::from(io::ErrorKind::PermissionDenied).to_string();
     let computer = Computer::new();
     let directory = Some(computer.directory.clone());
-    let (app, status) = App::open(directory.clone(), Arc::new(Forbidden)).await;
+    let setup = |directory: Option<PathBuf>, roots: Arc<dyn Roots>| Setup {
+        directory,
+        roots,
+        origin_roots: Vec::new(),
+    };
+    let (app, status) = App::open(setup(directory.clone(), Arc::new(Forbidden))).await;
     assert_eq!(status, Status::default());
     let status = app.request(Action::Enable).await;
     assert_eq!(status.state, State::Off);
@@ -473,13 +689,13 @@ async fn failures_are_explained_and_keep_capturing_http() {
     app.close().await;
 
     // Ahora ya hay una CA guardada y hay que preguntar a Windows si confía en ella.
-    let (app, status) = App::open(directory, Arc::new(Forbidden)).await;
+    let (app, status) = App::open(setup(directory, Arc::new(Forbidden))).await;
     assert_eq!(status.state, State::Off);
     assert!(status.problem.unwrap().contains(&reason));
     app.assert_only_http_is_captured().await;
 
     // Sin una carpeta privada donde guardar la clave no se crea ninguna.
-    let (app, status) = App::open(None, computer.windows.clone()).await;
+    let (app, status) = App::open(setup(None, computer.windows.clone())).await;
     assert_eq!(status, Status::default());
     let status = app.request(Action::Enable).await;
     assert_eq!(status.state, State::Off);

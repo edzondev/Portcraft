@@ -130,6 +130,25 @@ fn fixture_content_lengths_match_including_empty_responses() {
     }
 }
 
+/// Para comparar hace falta el cuerpo entero, también si no cabe en la vista previa.
+#[tokio::test]
+async fn fixture_content_is_complete_and_its_replays_are_linked() {
+    let mut fixture = Fixture::default();
+    let rows = fixture.take_batch(200);
+    let large = rows.iter().find(|row| row.bytes > BODY_LIMIT).unwrap();
+    let [_, response] = fixture.content(large).await.unwrap();
+    assert_eq!(
+        (response.body.len(), response.size),
+        (large.bytes, large.bytes)
+    );
+
+    let replay = rows.iter().find(|row| row.replay_of.is_some()).unwrap();
+    let original = rows.iter().find(|row| Some(row.id) == replay.replay_of);
+    let original = original.unwrap();
+    assert_eq!(original.url(), replay.url());
+    assert_ne!(original.status, replay.status);
+}
+
 #[test]
 fn bodies_that_are_not_utf8_are_shown_or_labelled() {
     let latin1 = UiBody::new(b"caf\xe9 con leche", 14, false);
@@ -260,6 +279,42 @@ fn comparison_needs_two_finished_responses() {
     assert!(state.comparison().is_none());
     state.ingest(vec![completed(1, 500)]);
     assert_eq!(state.comparison().unwrap().id, 0);
+}
+
+fn replay(id: u64, original: u64) -> UiExchangeSummary {
+    UiExchangeSummary {
+        replay_of: Some(original),
+        ..completed(id, 200)
+    }
+}
+
+/// Aunque respondan lo mismo: es lo que se quiere saber al repetir una petición.
+#[test]
+fn a_replay_and_its_original_are_compared_with_each_other() {
+    let mut state = Traffic::new(5);
+    state.ingest(vec![
+        completed(0, 200),
+        completed(1, 500),
+        replay(2, 0),
+        replay(3, 0),
+    ]);
+    // El original, con su último replay.
+    for (selected, expected) in [(2, 0), (3, 0), (0, 3)] {
+        state.select(selected);
+        assert_eq!(state.comparison().unwrap().id, expected);
+    }
+    // Un replay que falla o que sigue en curso también se compara con su original.
+    state.ingest(vec![UiExchangeSummary {
+        replay_of: Some(0),
+        ..pending(4)
+    }]);
+    state.select(4);
+    assert_eq!(state.comparison().unwrap().id, 0);
+
+    // Sin el original, como cualquier otra respuesta.
+    state.ingest(vec![completed(5, 200)]);
+    state.select(3);
+    assert_eq!(state.comparison().unwrap().id, 1);
 }
 
 #[test]

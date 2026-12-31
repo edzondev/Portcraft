@@ -55,7 +55,7 @@ impl Studio {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let id = row.id;
-        let selected = self.traffic.selected().is_some_and(|s| s.id == row.id);
+        let selected = self.highlighted(id, cx);
         let (bg, fg) = match row.protocol() {
             "WS" => (0x203136, 0x62d6da),
             "SSE" => (0x302936, 0xd1a8e9),
@@ -126,6 +126,10 @@ impl Studio {
                     )
                     .when(row.webhook().is_some(), |s| {
                         s.child(glyph("hook").size(px(12.5)).text_color(rgb(BLUE)))
+                    })
+                    .when_some(row.replay_of, |s, original| {
+                        s.child(glyph("replay").size(px(12.5)))
+                            .child(div().flex_shrink_0().child(format!("#{original}")))
                     }),
             )
             .child(cell(80.).text_right().child(row.time_label()))
@@ -149,7 +153,7 @@ impl Studio {
                     }
                 });
             }))
-            .on_click(cx.listener(move |this, _, window, cx| this.inspect(id, window, cx)))
+            .on_click(cx.listener(move |this, _, window, cx| this.choose(id, window, cx)))
     }
 
     fn filters(&self, cx: &Context<Self>) -> Div {
