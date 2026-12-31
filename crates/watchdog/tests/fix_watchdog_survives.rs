@@ -34,7 +34,7 @@ mod windows {
 
     use tempfile::TempDir;
     use windows_sys::Win32::{
-        Foundation::ERROR_SUCCESS,
+        Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS},
         System::{
             Diagnostics::ToolHelp::{
                 CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
@@ -47,9 +47,9 @@ mod windows {
                 SetInformationJobObject,
             },
             Registry::{
-                HKEY, HKEY_CURRENT_USER, KEY_ALL_ACCESS, REG_DWORD, REG_OPTION_VOLATILE, REG_SZ,
-                RRF_RT_ANY, RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegGetValueW,
-                RegSetValueExW,
+                HKEY, HKEY_CURRENT_USER, KEY_ALL_ACCESS, KEY_QUERY_VALUE, REG_DWORD,
+                REG_OPTION_VOLATILE, REG_SZ, RRF_RT_ANY, RegCloseKey, RegCreateKeyExW,
+                RegDeleteTreeW, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
             },
             Threading::{CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW, GetCurrentProcess},
         },
@@ -154,6 +154,26 @@ mod windows {
             Self(key)
         }
 
+        /// Para las claves de verdad: no las crea ni pide permiso para cambiarlas.
+        fn open_read_only(path: &str) -> Option<Self> {
+            let mut key = null_mut();
+            // SAFETY: la ruta termina en NUL y `key` recibe el handle.
+            let code = unsafe {
+                RegOpenKeyExW(
+                    HKEY_CURRENT_USER,
+                    wide(path).as_ptr(),
+                    0,
+                    KEY_QUERY_VALUE,
+                    &mut key,
+                )
+            };
+            if code == ERROR_FILE_NOT_FOUND {
+                return None;
+            }
+            assert_eq!(code, ERROR_SUCCESS, "{path}");
+            Some(Self(key))
+        }
+
         fn set(&self, name: &str, kind: u32, bytes: &[u8]) {
             // SAFETY: la clave está abierta y la longitud es la del búfer.
             let code = unsafe {
@@ -184,8 +204,12 @@ mod windows {
                     &mut len,
                 )
             };
+            if code == ERROR_FILE_NOT_FOUND {
+                return None;
+            }
+            assert_eq!(code, ERROR_SUCCESS, "{name}");
             bytes.truncate(len as usize);
-            (code == ERROR_SUCCESS).then_some(bytes)
+            Some(bytes)
         }
 
         fn values(&self) -> [Option<Vec<u8>>; 4] {
@@ -418,7 +442,7 @@ mod windows {
         );
         assert_eq!(portcraft.order(), enabled_outside_its_job());
         profile.assert_enabled();
-        portcraft.child.kill().unwrap();
+        // Sin matar antes a Portcraft: el watchdog tendría tiempo de restaurar aunque siguiera en el job.
         drop(job);
         profile.assert_restored();
         profile.assert_processes(0);
@@ -465,13 +489,21 @@ mod windows {
 
     /// El último. WinINet guarda otra copia en `Connections`, fuera de la clave que se restaura.
     fn the_proxy_of_whoever_runs_the_tests_is_untouched() {
-        let settings = Key::create(SETTINGS);
-        let connections = Key::create(&format!(r"{SETTINGS}\Connections"));
+        let missing = format!(r"Software\PortcraftTest-{}-missing", process::id());
+        for _ in 0..2 {
+            assert!(
+                Key::open_read_only(&missing).is_none(),
+                "leer creó la clave"
+            );
+        }
+        let settings = Key::open_read_only(SETTINGS);
+        let connections = Key::open_read_only(&format!(r"{SETTINGS}\Connections"));
+        let read = |key: &Option<Key>, name| key.as_ref().and_then(|key| key.get(name));
         let port = PORT.to_string();
         for value in [
-            settings.get("ProxyServer"),
-            connections.get("DefaultConnectionSettings"),
-            connections.get("SavedLegacySettings"),
+            read(&settings, "ProxyServer"),
+            read(&connections, "DefaultConnectionSettings"),
+            read(&connections, "SavedLegacySettings"),
         ] {
             // UTF-16 en la primera y ASCII en las otras.
             let text: Vec<u8> = value
