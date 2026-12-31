@@ -304,6 +304,58 @@ async fn escaped_field_names_are_still_secret() {
     }
 }
 
+/// Las dos claves son la misma, y también la copia en SQLite tiene que taparlas.
+#[tokio::test]
+async fn a_long_name_is_secret_however_it_is_written() {
+    let (receiver, store) = start(config()).await;
+    let mut events = store.subscribe();
+    for letter in ["a", "\\u0061"] {
+        for padding in [0, 200_000] {
+            let field = format!(r#""{}Password":"s3cr3t""#, letter.repeat(128));
+            let body = format!(r#"{{{field},"n":"{}",{field}}}"#, "x".repeat(padding));
+            let sent = request("POST", "/", JSON, body.as_bytes());
+            // En mitad del primer escape: `{"\u0`.
+            let (first, rest) = sent.split_at(sent.len() - body.len() + 5);
+            let mut client = TcpStream::connect(v4(&receiver)).await.unwrap();
+            client.set_nodelay(true).unwrap();
+            client.write_all(first).await.unwrap();
+            sleep(Duration::from_millis(50)).await;
+            client.write_all(rest).await.unwrap();
+            assert_eq!(status(&read_all(&mut client).await), 200);
+
+            let id = ended(&mut events).await.id;
+            let copy = store.get_detail(id).unwrap().request_body;
+            let expected = body.replace("s3cr3t", "******");
+            assert!(copy.preview().windows(6).any(|part| part == b"******"));
+            assert!(expected.as_bytes().starts_with(copy.preview()));
+            assert!(copy.read(0, usize::MAX).await.unwrap() == expected.as_bytes());
+        }
+    }
+}
+
+/// hyper solo quita el `chunked`: lo que queda está comprimido y no se pueden tapar sus secretos.
+#[tokio::test]
+async fn an_unreadable_transfer_coding_is_not_kept() {
+    let (receiver, store) = start(config()).await;
+    let mut events = store.subscribe();
+    let compressed = b"\x1f\x8b\x08 s3cr3t";
+    let mut request = format!(
+        "POST / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n{JSON}\
+         Transfer-Encoding: gzip; note=\"ñ\"\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
+        compressed.len()
+    )
+    .into_bytes();
+    request.extend_from_slice(compressed);
+    request.extend_from_slice(b"\r\n0\r\n\r\n");
+    assert_eq!(status(&send(v4(&receiver), &request).await), 200);
+    let id = ended(&mut events).await.id;
+    let body = store.get_detail(id).unwrap().request_body;
+    assert_eq!(body.size(), compressed.len() as u64);
+    assert!(body.preview().is_empty());
+    assert!(body.read(0, usize::MAX).await.unwrap().is_empty());
+    assert!(body.is_truncated());
+}
+
 /// El receptor y la captura tienen que ver el mismo formato.
 #[tokio::test]
 async fn commas_in_a_parameter_do_not_lose_the_body() {
