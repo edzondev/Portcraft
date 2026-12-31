@@ -52,6 +52,24 @@ pub(super) enum Place {
     Saving,
 }
 
+/// Intercambios que se acaban de descartar.
+#[derive(Default)]
+struct Gone {
+    ids: Vec<ExchangeId>,
+    /// Los que tienen algo que borrar en SQLite.
+    stored: Vec<ExchangeId>,
+}
+
+impl Gone {
+    /// Añade uno que estaba en memoria. En SQLite solo puede tener cuerpos grandes.
+    fn push(&mut self, slot: &Slot) {
+        self.ids.push(slot.id);
+        if slot.disk > 0 {
+            self.stored.push(slot.id);
+        }
+    }
+}
+
 /// Lo que queda en memoria de un intercambio que está en SQLite.
 #[derive(Debug)]
 pub(super) struct Spilled {
@@ -213,7 +231,7 @@ impl CaptureStore {
     /// disco. No espera a SQLite.
     pub(super) fn make_room(&self, recent: &mut Recent) {
         let inner = &self.0;
-        let mut gone = Vec::new();
+        let mut gone = Gone::default();
         let in_memory = recent.entries.iter();
         let staying = in_memory.filter(|slot| slot.place != Place::Saving).count();
         for _ in inner.max_entries..staying {
@@ -235,7 +253,9 @@ impl CaptureStore {
             }) else {
                 break;
             };
-            gone.extend(self.remove(recent, index));
+            if let Some(slot) = self.remove(recent, index) {
+                gone.push(&slot);
+            }
         }
         while recent.disk > inner.max_disk_size || recent.index_memory > inner.max_index_memory {
             let protected = &recent.protected;
@@ -247,26 +267,29 @@ impl CaptureStore {
                 recent.disk = recent.disk.saturating_sub(spilled.disk);
                 recent.index_memory = recent.index_memory.saturating_sub(spilled.memory());
             }
-            gone.push(id);
+            gone.ids.push(id);
+            gone.stored.push(id);
         }
-        let count = gone.len() as u64;
+        let count = gone.ids.len() as u64;
         recent.discarded.over_limit = recent.discarded.over_limit.saturating_add(count);
         self.announce(gone);
     }
 
     /// Quita de la lista un intercambio que está en memoria.
-    fn remove(&self, recent: &mut Recent, index: usize) -> Option<ExchangeId> {
+    fn remove(&self, recent: &mut Recent, index: usize) -> Option<Slot> {
         let slot = recent.entries.remove(index)?;
         self.0.discard(&slot.entry);
         recent.disk = recent.disk.saturating_sub(slot.disk);
-        Some(slot.id)
+        Some(slot)
     }
 
     /// Borra de SQLite lo que tuvieran los que se acaban de descartar y avisa a los suscriptores.
-    fn announce(&self, gone: Vec<ExchangeId>) {
-        if !gone.is_empty() {
-            self.0.storage.forget(gone.clone());
-            self.emit(CaptureEvent::Discarded(gone));
+    fn announce(&self, gone: Gone) {
+        if !gone.stored.is_empty() {
+            self.0.storage.forget(gone.stored);
+        }
+        if !gone.ids.is_empty() {
+            self.emit(CaptureEvent::Discarded(gone.ids));
         }
     }
 
@@ -295,10 +318,11 @@ impl CaptureStore {
             if let Some(slot) = recent.entries.get_mut(index) {
                 slot.place = Place::MemoryOnly;
             }
-        } else {
-            let gone = self.remove(&mut recent, index);
+        } else if let Some(slot) = self.remove(&mut recent, index) {
+            let mut gone = Gone::default();
+            gone.push(&slot);
             recent.discarded.unwritten = recent.discarded.unwritten.saturating_add(1);
-            self.announce(gone.into_iter().collect());
+            self.announce(gone);
         }
         self.make_room(&mut recent);
     }
@@ -358,10 +382,14 @@ fn parse_headers(lines: &str) -> Vec<Header> {
 mod tests {
     use std::{thread, time::Duration};
 
-    use hyper::{HeaderMap, Request, StatusCode, header::HeaderValue};
+    use http_body_util::{BodyExt, Full};
+    use hyper::{HeaderMap, Request, StatusCode, body::Bytes, header::HeaderValue};
 
-    use super::{super::storage::QUEUE_WRITES, *};
-    use crate::{CaptureConfig, Direction, MessageKind, Scheme};
+    use super::{
+        super::{Tap, storage::QUEUE_WRITES},
+        *,
+    };
+    use crate::{BodyPolicy, CaptureConfig, Direction, MessageKind, Scheme};
 
     async fn store(max_entries: usize) -> CaptureStore {
         let config = CaptureConfig {
@@ -411,15 +439,13 @@ mod tests {
         store.0.storage.fill();
         store.protect(&[ExchangeId(1)]);
         let mut events = store.subscribe();
-        // Lo que ocupen las páginas que ya tenía la base de datos todavía cabe.
-        while store.discarded().unwritten < 3 {
+        // El 1 no se puede escribir, pero se queda en memoria con el último.
+        for _ in 0..3 {
             finished(&store);
             idle(&store).await;
         }
         let kept = ids(&store);
-        let last = kept.last().unwrap() + 1;
-        assert_eq!(&kept[..2], [0, 1]);
-        assert_eq!(kept.len() as u64, last - 3);
+        assert_eq!(kept, [0, 1, 5]);
         let expected = Discarded {
             over_limit: 0,
             unwritten: 3,
@@ -443,22 +469,60 @@ mod tests {
         let store = store(1).await;
         store.0.storage.fill();
         store.protect(&[ExchangeId(0)]);
-        finished(&store);
-        while !places(&store).contains(&(0, Place::MemoryOnly)) {
+        for _ in 0..2 {
             finished(&store);
             idle(&store).await;
-            assert!(ids(&store).contains(&0));
-            if lock(&store.0.recent).spilled.contains_key(&ExchangeId(0)) {
-                // Cupo en las páginas que ya había.
-                return;
-            }
         }
+        assert!(places(&store).contains(&(0, Place::MemoryOnly)));
         store.protect(&[]);
         for _ in 0..3 {
             finished(&store);
             idle(&store).await;
         }
         assert!(places(&store).len() <= 1);
+    }
+
+    /// Con el disco lleno tampoco se puede borrar: si se apuntara todo lo que no se escribió, la lista
+    /// crecería con cada petición.
+    #[tokio::test]
+    async fn a_full_disk_only_owes_the_deletions_of_what_it_has() {
+        let config = CaptureConfig {
+            max_entries: 1,
+            bodies: BodyPolicy::Full,
+            ..CaptureConfig::default()
+        };
+        let store = CaptureStore::open(config).await.unwrap();
+        // El primero está entero en disco. Del segundo, solo el cuerpo.
+        finished(&store);
+        let large = async || {
+            let host = HeaderValue::from_static("a.example");
+            let exchange = store.begin(&Request::new(()), Scheme::Http, &host, None);
+            let body = Full::new(Bytes::from(vec![b'x'; 100_000])).map_err(|never| match never {});
+            let tap = Tap::new(body, Side::Response, BodyFormat::default(), exchange);
+            tap.collect().await.unwrap();
+        };
+        large().await;
+        idle(&store).await;
+        assert_eq!(places(&store), [(1, Place::Saveable)]);
+        store.0.storage.fill();
+        for _ in 0..50 {
+            finished(&store);
+            idle(&store).await;
+        }
+        assert_eq!(store.discarded().unwritten, 50);
+        assert_eq!(ids(&store), [0, 51]);
+        assert_eq!(store.0.storage.pending().await, 1);
+        assert!(store.load_detail(ExchangeId(0)).await.is_some());
+
+        // Tampoco cuentan los cuerpos grandes que no se llegaron a guardar.
+        for _ in 0..5 {
+            large().await;
+            idle(&store).await;
+        }
+        finished(&store);
+        idle(&store).await;
+        store.0.storage.prune();
+        assert_eq!(store.0.storage.pending().await, 1);
     }
 
     /// Un disco lento no frena a nadie ni llena la memoria.

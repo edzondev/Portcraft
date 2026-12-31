@@ -11,7 +11,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
     thread,
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use hyper::body::Bytes;
@@ -25,6 +25,37 @@ pub(super) const BLOCK_SIZE: usize = 64 * 1024;
 /// Escrituras que esperan a SQLite. Si son bloques de un cuerpo, 16 MB como máximo; los intercambios se
 /// quedan donde estaban hasta que se escriben.
 pub(super) const QUEUE_WRITES: usize = 256;
+
+/// Espera antes de volver a borrar si no se pudo: con el disco lleno cada intento repite todo el trabajo
+/// para nada, y mientras no se atiende a quien lee.
+const DELETE_RETRY: Duration = Duration::from_secs(5);
+
+const SCHEMA: &str = "
+    CREATE TABLE body_block (
+        exchange INTEGER NOT NULL,
+        side INTEGER NOT NULL,
+        block INTEGER NOT NULL,
+        data BLOB NOT NULL,
+        PRIMARY KEY (exchange, side, block)
+    );
+    CREATE TABLE exchange (
+        id INTEGER PRIMARY KEY,
+        request_headers TEXT NOT NULL,
+        response_headers TEXT NOT NULL
+    );
+    CREATE TABLE message (
+        exchange INTEGER NOT NULL,
+        position INTEGER NOT NULL,
+        at INTEGER NOT NULL,
+        sent INTEGER NOT NULL,
+        kind INTEGER NOT NULL,
+        code INTEGER,
+        event_name TEXT,
+        event_id TEXT,
+        size INTEGER NOT NULL,
+        data BLOB NOT NULL,
+        PRIMARY KEY (exchange, position)
+    );";
 
 const FILE_PREFIX: &str = "portcraft-capture-";
 static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
@@ -77,9 +108,12 @@ enum Command {
     Forget(Vec<ExchangeId>),
     /// Borra ya lo que sobra, sin esperar a la siguiente operación.
     Prune,
-    /// Como si no quedara sitio en el disco.
+    /// Como si no quedara sitio en el disco: tampoco se puede borrar, que también necesita escribir.
     #[cfg(test)]
     Fill,
+    /// Cuántos intercambios faltan por borrar.
+    #[cfg(test)]
+    Pending(oneshot::Sender<rusqlite::Result<usize>>),
 }
 
 /// Lo que se escribe de un intercambio que sale de la memoria.
@@ -216,6 +250,11 @@ impl Storage {
     pub(super) fn fill(&self) {
         let _ = self.commands.send(Command::Fill);
     }
+
+    #[cfg(test)]
+    pub(super) async fn pending(&self) -> usize {
+        self.ask(Command::Pending).await.unwrap()
+    }
 }
 
 fn create(directory: &Path, path: &Path) -> io::Result<Connection> {
@@ -223,36 +262,9 @@ fn create(directory: &Path, path: &Path) -> io::Result<Connection> {
     remove_abandoned(directory)?;
     let db = Connection::open(path).map_err(io::Error::other)?;
     // Sin `synchronous`: tras un corte de luz este archivo ya no le sirve a nadie.
-    db.execute_batch(
-        "PRAGMA journal_mode = WAL;
-         PRAGMA synchronous = OFF;
-         CREATE TABLE body_block (
-             exchange INTEGER NOT NULL,
-             side INTEGER NOT NULL,
-             block INTEGER NOT NULL,
-             data BLOB NOT NULL,
-             PRIMARY KEY (exchange, side, block)
-         );
-         CREATE TABLE exchange (
-             id INTEGER PRIMARY KEY,
-             request_headers TEXT NOT NULL,
-             response_headers TEXT NOT NULL
-         );
-         CREATE TABLE message (
-             exchange INTEGER NOT NULL,
-             position INTEGER NOT NULL,
-             at INTEGER NOT NULL,
-             sent INTEGER NOT NULL,
-             kind INTEGER NOT NULL,
-             code INTEGER,
-             event_name TEXT,
-             event_id TEXT,
-             size INTEGER NOT NULL,
-             data BLOB NOT NULL,
-             PRIMARY KEY (exchange, position)
-         );",
-    )
-    .map_err(io::Error::other)?;
+    db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = OFF;")
+        .and_then(|()| db.execute_batch(SCHEMA))
+        .map_err(io::Error::other)?;
     Ok(db)
 }
 
@@ -292,14 +304,8 @@ fn is_ours(path: &Path) -> bool {
 }
 
 fn run(db: &Connection, mut queue: mpsc::UnboundedReceiver<Command>, oldest: &AtomicU64) {
-    let mut pruned = 0;
-    // Lo que falta por borrar: con el disco lleno puede no conseguirse a la primera.
-    let mut forgotten = Vec::new();
+    let mut cleanup = Cleanup::default();
     while let Some(command) = queue.blocking_recv() {
-        let live = oldest.load(Ordering::Relaxed);
-        if live != pruned && delete_before(db, live).is_ok() {
-            pruned = live;
-        }
         // Los permisos se sueltan después de escribir.
         match command {
             Command::Append {
@@ -308,7 +314,7 @@ fn run(db: &Connection, mut queue: mpsc::UnboundedReceiver<Command>, oldest: &At
                 data,
                 permit: _permit,
             } => {
-                if key.exchange.0 >= live {
+                if key.exchange.0 >= oldest.load(Ordering::Relaxed) {
                     // Si falla (disco lleno), `CapturedBody::read` nota que falta el bloque.
                     let _ = insert_block(db, key, block, &data);
                 }
@@ -333,33 +339,74 @@ fn run(db: &Connection, mut queue: mpsc::UnboundedReceiver<Command>, oldest: &At
             Command::ReadMessages { id, from, reply } => {
                 let _ = reply.send(read_messages(db, id, from));
             }
-            Command::Forget(ids) => forgotten.extend(ids),
-            Command::Prune => {}
+            Command::Forget(ids) => cleanup.forgotten.extend(ids),
+            // Lo pide quien vacía la captura, y ahora puede haber sitio.
+            Command::Prune => cleanup.retry_at = None,
             #[cfg(test)]
             Command::Fill => {
-                db.execute_batch("PRAGMA max_page_count = 1").unwrap();
+                db.execute_batch("PRAGMA query_only = ON").unwrap();
+            }
+            #[cfg(test)]
+            Command::Pending(reply) => {
+                let _ = reply.send(Ok(cleanup.forgotten.len()));
             }
         }
-        if !forgotten.is_empty() && delete(db, &forgotten).is_ok() {
-            forgotten.clear();
+        cleanup.run(db, oldest.load(Ordering::Relaxed), Instant::now());
+    }
+}
+
+/// Lo que falta por borrar.
+#[derive(Default)]
+struct Cleanup {
+    /// Ya no queda nada de los anteriores a este id.
+    pruned: u64,
+    forgotten: Vec<ExchangeId>,
+    /// Falta si no ha fallado el último intento.
+    retry_at: Option<Instant>,
+}
+
+impl Cleanup {
+    /// Borra lo pendiente y lo de los intercambios anteriores a `live`, todo o nada.
+    fn run(&mut self, db: &Connection, live: u64, now: Instant) {
+        if live == self.pruned && self.forgotten.is_empty()
+            || self.retry_at.is_some_and(|retry_at| now < retry_at)
+        {
+            return;
+        }
+        // Estos se borran con los demás anteriores a `live`.
+        self.forgotten.retain(|id| id.0 >= live);
+        if delete(db, live, &self.forgotten).is_ok() {
+            *self = Self {
+                pruned: live,
+                ..Self::default()
+            };
+        } else {
+            self.retry_at = now.checked_add(DELETE_RETRY);
+            // Con el disco lleno llegan también los que no se pudieron escribir, y serían cada vez más.
+            self.forgotten
+                .retain(|id| is_stored(db, *id).unwrap_or(true));
         }
     }
 }
 
-fn delete_before(db: &Connection, id: u64) -> rusqlite::Result<()> {
+/// Si queda algo de un intercambio. Sus mensajes no están nunca sin sus cabeceras.
+fn is_stored(db: &Connection, id: ExchangeId) -> rusqlite::Result<bool> {
+    db.prepare(
+        "SELECT EXISTS (SELECT 1 FROM body_block WHERE exchange = ?1)
+             OR EXISTS (SELECT 1 FROM exchange WHERE id = ?1)",
+    )?
+    .query_row([id.0.cast_signed()], |row| row.get(0))
+}
+
+fn delete(db: &Connection, live: u64, ids: &[ExchangeId]) -> rusqlite::Result<()> {
     let transaction = db.unchecked_transaction()?;
     for query in [
         "DELETE FROM body_block WHERE exchange < ?1",
         "DELETE FROM message WHERE exchange < ?1",
         "DELETE FROM exchange WHERE id < ?1",
     ] {
-        transaction.execute(query, [id.cast_signed()])?;
+        transaction.execute(query, [live.cast_signed()])?;
     }
-    transaction.commit()
-}
-
-fn delete(db: &Connection, ids: &[ExchangeId]) -> rusqlite::Result<()> {
-    let transaction = db.unchecked_transaction()?;
     for query in [
         "DELETE FROM body_block WHERE exchange = ?1",
         "DELETE FROM message WHERE exchange = ?1",
@@ -523,6 +570,45 @@ fn read(db: &Connection, key: BodyKey, blocks: &RangeInclusive<u64>) -> rusqlite
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Reintentar en cada orden repetiría todo el trabajo cada vez, también antes de cada lectura.
+    #[test]
+    fn a_failed_deletion_waits_before_trying_again() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        let left = || -> Vec<i64> {
+            let mut query = db.prepare("SELECT exchange FROM body_block").unwrap();
+            let rows = query.query_map([], |row| row.get(0)).unwrap();
+            rows.collect::<Result<_, _>>().unwrap()
+        };
+        for id in 0..5 {
+            let key = BodyKey {
+                exchange: ExchangeId(id),
+                side: Side::Request,
+            };
+            insert_block(&db, key, 0, b"hola").unwrap();
+        }
+        let writable = |yes: bool| db.pragma_update(None, "query_only", !yes).unwrap();
+        let start = Instant::now();
+        let mut cleanup = Cleanup::default();
+
+        writable(false);
+        cleanup.forgotten = [0, 1, 3, 9].map(ExchangeId).into();
+        cleanup.run(&db, 2, start);
+        // Los dos primeros caen al vaciar la captura, y del último no hay nada que borrar.
+        assert_eq!(cleanup.forgotten, [ExchangeId(3)]);
+        writable(true);
+        cleanup.run(&db, 2, start + DELETE_RETRY / 2);
+        assert_eq!(left(), [0, 1, 2, 3, 4]);
+        cleanup.run(&db, 2, start + DELETE_RETRY);
+        assert_eq!(left(), [2, 4]);
+        assert!(cleanup.forgotten.is_empty());
+
+        // Después de conseguirlo no hay que esperar.
+        cleanup.forgotten.push(ExchangeId(4));
+        cleanup.run(&db, 2, start + DELETE_RETRY);
+        assert_eq!(left(), [2]);
+    }
 
     #[test]
     fn times_survive_whatever_the_clock_says() {
