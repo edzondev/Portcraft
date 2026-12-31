@@ -378,6 +378,55 @@ fn totals_follow_updates_and_evictions() {
     assert_eq!(state.domains.values().sum::<usize>(), 2);
 }
 
+fn hook(id: u64, path: &str) -> UiExchangeSummary {
+    UiExchangeSummary {
+        path: path.into(),
+        from_webhook: true,
+        ..completed(id, 200)
+    }
+}
+
+/// Las que más reciben y la elegida, siempre en el mismo orden.
+#[test]
+fn listed_webhook_paths_are_limited() {
+    let mut state = Traffic::new(ROWS);
+    let paths = (0..MAX_HOOKS as u64).map(|id| hook(id, &format!("/b/{id:03}")));
+    state.ingest(paths.collect());
+    let (listed, hidden) = state.listed_hooks();
+    assert_eq!((listed.len(), hidden), (MAX_HOOKS, 0));
+
+    state.ingest((100..200).map(|id| hook(id, &format!("/a/{id}"))).collect());
+    state.ingest(vec![hook(200, "/z"), hook(201, "/z")]);
+    state.set_scope(Scope::Hook("/b/007".into()));
+    let (listed, hidden) = state.listed_hooks();
+    assert_eq!((listed.len(), hidden), (MAX_HOOKS, 101));
+    assert!(listed.is_sorted());
+    assert!(listed.contains(&(&"/z".to_owned(), 2)));
+    assert!(listed.contains(&(&"/b/007".to_owned(), 1)));
+    // Las que no se listan se siguen contando y se encuentran al buscar.
+    assert_eq!(state.hooks.len(), MAX_HOOKS + 101);
+    state.set_scope(Scope::All);
+    state.search("/a/150");
+    assert_eq!(state.visible, [150]);
+}
+
+/// Si el usuario escribe otro nombre del receptor, no se sabe que va ahí hasta que conecta.
+#[test]
+fn a_replay_can_turn_out_to_be_a_webhook() {
+    let mut state = Traffic::new(1);
+    let started = UiExchangeSummary {
+        path: "/pagos".into(),
+        replay_of: Some(0),
+        ..pending(1)
+    };
+    state.ingest(vec![started]);
+    assert!(state.hooks.is_empty());
+    state.ingest(vec![hook(1, "/pagos")]);
+    assert_eq!(state.hooks["/pagos"], 1);
+    state.ingest(vec![hook(2, "/otra")]);
+    assert_eq!(state.hooks.keys().collect::<Vec<_>>(), ["/otra"]);
+}
+
 /// `OPTIONS *` pregunta por el servidor entero. Pegado al puerto, el `*` lo estropearía.
 #[test]
 fn a_request_for_the_whole_server_has_a_url_without_a_path() {

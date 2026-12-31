@@ -10,14 +10,11 @@ use std::{
 };
 
 use http_body_util::Either;
-use hyper::{
-    HeaderMap,
-    body::{Body, Bytes, Frame, Incoming, SizeHint},
-};
+use hyper::body::{Body, Bytes, Frame, Incoming, SizeHint};
 
 use super::{
-    BodyPolicy, Cause, Direction, Exchange, Side,
-    redact::{self, BodyRedaction, Masker},
+    BodyPolicy, Cause, Direction, Exchange, Side, lock,
+    redact::{BodyFormat, BodyRedaction, Masker},
     sse::EventParser,
     storage::{BLOCK_SIZE, BodyKey, Storage},
 };
@@ -161,15 +158,19 @@ pub(crate) struct Tap<B: Body = Source> {
 }
 
 impl<B: Body> Tap<B> {
-    /// `headers` son las del mensaje: dicen si el cuerpo puede llevar secretos reconocibles.
-    pub(crate) fn new(inner: B, side: Side, headers: &HeaderMap, exchange: Arc<Exchange>) -> Self {
+    /// `format` dice si el cuerpo puede llevar secretos reconocibles. El de una petición se conserva para
+    /// cuando se repita.
+    pub(crate) fn new(inner: B, side: Side, format: BodyFormat, exchange: Arc<Exchange>) -> Self {
+        if matches!(side, Side::Request) {
+            lock(&exchange.entry).request_format = format;
+        }
         let store = &exchange.store.0;
         let redaction = match store.bodies {
             // Nadie va a ver la copia.
-            _ if exchange.cause == Cause::ForgottenReplay => BodyRedaction::Impossible,
+            _ if exchange.cause == Cause::Unlisted => BodyRedaction::Impossible,
             BodyPolicy::Full => BodyRedaction::Unneeded,
             BodyPolicy::Omit => BodyRedaction::Impossible,
-            BodyPolicy::RedactSecrets => redact::body(headers),
+            BodyPolicy::RedactSecrets => format.redaction(),
         };
         let (room, max_event, mut masker) = match redaction {
             BodyRedaction::Unneeded => (store.max_body_size, store.max_message_size(), None),
@@ -178,9 +179,7 @@ impl<B: Body> Tap<B> {
             }
             BodyRedaction::Impossible => (0, 0, None),
         };
-        let has_events = matches!(side, Side::Response)
-            && redact::is_event_stream(headers)
-            && !redact::is_compressed(headers);
+        let has_events = matches!(side, Side::Response) && format.has_readable_events();
         // Quien separa los eventos tapa también la copia del cuerpo: sabe qué partes son JSON.
         let events = has_events.then(|| EventParser::new(max_event, masker.take()));
         Self {
@@ -195,7 +194,7 @@ impl<B: Body> Tap<B> {
                 // debe llegar al disco.
                 max_buffer: match exchange.cause {
                     Cause::Client => BLOCK_SIZE,
-                    Cause::Replay | Cause::ForgottenReplay => usize::MAX,
+                    Cause::Replay | Cause::Unlisted => usize::MAX,
                 },
                 size: 0,
                 room,

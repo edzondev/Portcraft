@@ -73,7 +73,7 @@ pub use capture::{
     StreamKind, StreamMessage, StreamMessages,
 };
 use forward::{Forwarder, ResponseBody, Target, Tunnel};
-use origin::Dialed;
+use origin::{Dialed, Purpose};
 pub use replay::{ReplayBody, ReplayConfig, ReplayError, ReplayRequest, Replayed, replay};
 pub use tls::HttpsConfig;
 pub use trust::{install_ca, is_ca_installed, uninstall_all_cas, uninstall_ca, user_declined};
@@ -221,7 +221,7 @@ async fn accept_with(
     let (stop, stopping) = watch::channel(());
     let accept_loop = tokio::spawn(accept_loop(
         Arc::clone(listener),
-        Forwarder::new(config, origin_tls, captures.clone(), None),
+        Forwarder::new(config, origin_tls, captures.clone(), Purpose::Proxy),
         config.max_connections,
         config.connect_timeout,
         stopping,

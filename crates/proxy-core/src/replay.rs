@@ -31,12 +31,12 @@ use url::Url;
 
 use crate::{
     CaptureStore, CapturedBody, ExchangeId, Header, Protocol, ProxyConfig, REDACTED, Scheme,
-    capture::{Exchange, Source, remove_credentials, to_usize},
+    capture::{BodyFormat, Exchange, Source, Tap, remove_credentials, to_usize},
     forward::{
         Forwarder, Target, check_handshake, has_transfer_coding, host_header, opens_websocket,
-        prepare,
+        prepare, tap,
     },
-    origin::ToReceiver,
+    origin::{Purpose, ToReceiver},
     tls::origin_config,
 };
 
@@ -99,6 +99,8 @@ pub struct ReplayRequest {
     origin: Option<Origin>,
     /// El receptor de webhooks para el que era, si es un webhook.
     receiver: Option<Origin>,
+    /// El del cuerpo de la captura. Puede que `headers` no lo diga, y hay que tapar lo que se complete.
+    format: BodyFormat,
 }
 
 /// Cuerpo de una petición que se va a repetir.
@@ -174,9 +176,13 @@ pub struct Replayed {
 /// otra. Necesita un runtime de Tokio.
 ///
 /// Un webhook vuelve a su receptor, que tiene que guardar lo que recibe en `captures` y seguir en
-/// marcha en el mismo puerto. Si se detiene antes de conectar con él, no se envía nada y el
-/// intercambio queda como fallido, aunque otro receptor ocupe su puerto. De un receptor no se sigue
-/// ninguna redirección: manda todas las rutas al mismo destino, que recibiría otra vez lo mismo.
+/// marcha en el mismo puerto. No lo captura otra vez: consta solo este intercambio. Si se detiene antes
+/// de conectar con él, no se envía nada y el intercambio queda como fallido, aunque otro receptor ocupe
+/// su puerto. De un receptor no se sigue ninguna redirección: manda todas las rutas al mismo destino,
+/// que recibiría otra vez lo mismo.
+///
+/// Si no es un webhook y va a un receptor de `captures`, tampoco se envía si este empieza o se detiene
+/// mientras se conecta con él.
 ///
 /// [`CaptureStore::clear`] no la detiene, pero desde entonces ya no captura nada.
 pub async fn replay(
@@ -185,7 +191,7 @@ pub async fn replay(
     mut request: ReplayRequest,
     mut stopping: watch::Receiver<()>,
 ) -> Result<Replayed, ReplayError> {
-    let (mut destination, mut message) = request.build()?;
+    let (mut destination, mut format, mut message) = request.build()?;
     let receiver = match request.receiver() {
         None => None,
         Some(port) => {
@@ -207,7 +213,8 @@ pub async fn replay(
         ..ProxyConfig::default()
     };
     let is_webhook = receiver.is_some();
-    let forwarder = Forwarder::new(&limits, origin_tls, captures.clone(), receiver);
+    let purpose = Purpose::Replay(receiver);
+    let forwarder = Forwarder::new(&limits, origin_tls, captures.clone(), purpose);
 
     let mut first = None;
     let mut redirects = 0;
@@ -226,7 +233,7 @@ pub async fn replay(
         let ended = exchange.ended();
         let response = receive(
             &forwarder,
-            message,
+            tap(message, format, &exchange),
             exchange,
             config.response_timeout,
             &mut stopping,
@@ -247,7 +254,7 @@ pub async fn replay(
         // No tiene permiso para salir de su origen, aunque la primera sí lo tuviera.
         match next.build() {
             Ok(built) if redirects < MAX_REDIRECTS => {
-                (destination, message) = built;
+                (destination, format, message) = built;
                 request = next;
                 redirects = redirects.saturating_add(1);
             }
@@ -261,7 +268,7 @@ pub async fn replay(
 /// era un stream.
 async fn receive(
     forwarder: &Forwarder,
-    message: Request<Source>,
+    message: Request<Tap>,
     exchange: Arc<Exchange>,
     idle_timeout: Duration,
     stopping: &mut watch::Receiver<()>,
@@ -327,8 +334,9 @@ impl ReplayRequest {
     pub async fn new(captures: &CaptureStore, id: ExchangeId) -> Option<Self> {
         let detail = captures.get_detail(id)?;
         let to_receiver = captures.went_to_receiver(id)?;
+        let format = captures.request_format(id)?;
         let summary = detail.summary;
-        let mut request = Request::new(Either::Right(Chunks::default()));
+        let mut request = Request::new(Chunks::default());
         *request.method_mut() = summary.method.parse().ok()?;
         *request.version_mut() = match summary.protocol {
             Protocol::Http10 => Version::HTTP_10,
@@ -396,6 +404,7 @@ impl ReplayRequest {
             method: request.method().clone(),
             original: id,
             whole_server,
+            format,
         })
     }
 
@@ -429,8 +438,9 @@ impl ReplayRequest {
         self.build().map(drop)
     }
 
-    /// Comprueba la petición y la deja como la va a recibir el origen.
-    fn build(&self) -> Result<(Destination, Request<Source>), ReplayError> {
+    /// Comprueba la petición y la deja como la va a recibir el origen. El formato es el de su cuerpo, que
+    /// puede no llegar al origen: el usuario también puede poner un `Connection` que nombre su tipo.
+    fn build(&self) -> Result<(Destination, BodyFormat, Request<Source>), ReplayError> {
         if self.url.contains(REDACTED) {
             return Err(ReplayError::Incomplete(
                 "el valor oculto de la URL".to_owned(),
@@ -492,6 +502,7 @@ impl ReplayRequest {
                 ));
             }
         }
+        let format = self.format.replaced_with(request.headers());
         prepare(&mut request);
         let headers = request.headers_mut();
         headers
@@ -501,7 +512,7 @@ impl ReplayRequest {
         if length > 0 || [Method::POST, Method::PUT, Method::PATCH].contains(&self.method) {
             headers.insert(CONTENT_LENGTH, HeaderValue::from(length));
         }
-        Ok((destination, request))
+        Ok((destination, format, request))
     }
 
     /// Petición con la que seguir una redirección. `None` si la respuesta no lo es o si no dice a qué

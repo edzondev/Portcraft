@@ -243,12 +243,23 @@ impl Studio {
                 }));
         }
         if self.webhooks.is_some() || !t.hooks.is_empty() {
+            let (hooks, hidden) = t.listed_hooks();
             list = list
                 .child(heading("Webhooks").mt(px(16.)))
                 .children(self.webhooks.as_ref().map(|hooks| self.receiver(hooks, cx)))
-                .children(t.hooks.iter().map(|(path, n)| {
-                    self.scope_item(Scope::Hook(path.clone()), path.clone(), "hook", *n, cx)
-                }));
+                .children(hooks.into_iter().map(|(path, n)| {
+                    self.scope_item(Scope::Hook(path.clone()), path.clone(), "hook", n, cx)
+                }))
+                .when(hidden > 0, |list| {
+                    list.child(
+                        div()
+                            .debug_selector(|| "More webhook paths".to_owned())
+                            .px(px(8.))
+                            .py(px(4.))
+                            .text_color(rgb(DIM))
+                            .child(format!("{hidden} more. Search for a path to find it.")),
+                    )
+                });
         }
         let mut domains = t.domains.iter().collect::<Vec<_>>();
         domains.sort_by_key(|(name, _)| name.as_str() != "localhost");

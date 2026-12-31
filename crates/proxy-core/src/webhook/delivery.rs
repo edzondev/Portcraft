@@ -30,9 +30,9 @@ use tokio::{
     time::{Sleep, sleep},
 };
 
-use super::WebhookTarget;
+use super::{Held, WebhookTarget};
 use crate::{
-    capture::{Exchange, Side, Tap},
+    capture::{BodyFormat, Exchange, Link, Peer, Side, Tap},
     error_chain,
     forward::remove_hop_by_hop,
     replay::Chunks,
@@ -64,7 +64,7 @@ impl Deliveries {
 #[derive(Debug)]
 pub(super) struct Webhook {
     pub(super) parts: request::Parts,
-    pub(super) body: Bytes,
+    pub(super) body: Held,
     pub(super) exchange: Arc<Exchange>,
 }
 
@@ -91,6 +91,7 @@ impl Drop for Unfinished {
 
 /// Entrega `webhook` y devuelve la respuesta en cuanto llegan sus cabeceras; si dice que lo acepta,
 /// también tiene que estar enviado entero. No sigue redirecciones: llevarían a donde diga el destino.
+/// Va con el formato de su cuerpo, que puede no estar ya en sus cabeceras.
 ///
 /// La respuesta se captura entera aunque el remitente se vaya, y hasta entonces ocupa `slot`. Si el
 /// destino agota `limit` a mitad de respuesta, avisa por `cut` de que hay que cortar al remitente.
@@ -101,7 +102,7 @@ pub(super) async fn deliver(
     limit: Duration,
     slot: Arc<OwnedSemaphorePermit>,
     cut: Arc<Notify>,
-) -> Result<Response<Relay>, Undelivered> {
+) -> Result<(Response<Relay>, BodyFormat), Undelivered> {
     let (answer, answered) = oneshot::channel();
     deliveries.spawn(async move {
         let _slot = slot;
@@ -120,7 +121,9 @@ pub(super) async fn deliver(
         let sent = async {
             send(
                 &target,
-                address(&target, parts, body)?,
+                address(&target, parts, body.bytes)?,
+                body.room,
+                &exchange,
                 limit,
                 &mut deadline,
             )
@@ -128,6 +131,7 @@ pub(super) async fn deliver(
         };
         let Sent {
             response,
+            format,
             connection,
             whole,
         } = match sent.await {
@@ -138,12 +142,10 @@ pub(super) async fn deliver(
                 return;
             }
         };
-        exchange.respond(response.status(), response.headers());
+        exchange.respond(response.status(), response.headers(), format);
         let accepted = response.status().is_success();
         let (mut parts, body) = response.into_parts();
         let (is_empty, length) = (body.is_end_stream(), body.size_hint().exact());
-        // Con las cabeceras que envió el destino: `Connection` puede nombrar la que dice qué hay que
-        // tapar en el cuerpo.
         let mut body = Tap::new(
             Answer {
                 body,
@@ -153,7 +155,7 @@ pub(super) async fn deliver(
                 ended: false,
             },
             Side::Response,
-            &parts.headers,
+            format,
             Arc::clone(&exchange),
         );
         remove_hop_by_hop(&mut parts.headers);
@@ -194,7 +196,7 @@ pub(super) async fn deliver(
         }
         let relay = Relay { frames, is_empty };
         // Si el remitente ya no está, la respuesta se recibe igual.
-        let _ = answer.send(Ok(Response::from_parts(parts, relay)));
+        let _ = answer.send(Ok((Response::from_parts(parts, relay), format)));
         let last = select! {
             last = relay_frames(&mut body, &sender) => last,
             () = &mut deadline => {
@@ -310,6 +312,8 @@ impl Body for Relay {
 #[derive(Debug)]
 struct Sent {
     response: Response<Incoming>,
+    /// El que dio el destino al cuerpo: `Connection` puede nombrar la cabecera que lo dice.
+    format: BodyFormat,
     connection: JoinSet<()>,
     /// Avisa cuando la petición está enviada entera. Falla si la conexión se cierra antes.
     whole: oneshot::Receiver<()>,
@@ -320,8 +324,17 @@ struct Sent {
 #[derive(Debug)]
 struct Outgoing {
     stream: TcpStream,
-    /// Cuerpo de la petición y a quién avisar. Falta si ya se ha avisado.
-    pending: Option<(Bytes, oneshot::Sender<()>)>,
+    /// Falta si la petición ya está enviada.
+    pending: Option<Pending>,
+}
+
+#[derive(Debug)]
+struct Pending {
+    body: Bytes,
+    /// La memoria que ocupa `body`, que queda libre a la vez.
+    _room: Option<OwnedSemaphorePermit>,
+    /// A quién avisar cuando esté enviada.
+    whole: oneshot::Sender<()>,
 }
 
 impl AsyncRead for Outgoing {
@@ -347,10 +360,10 @@ impl AsyncWrite for Outgoing {
     /// que lo ha escrito todo. Una petición sin cuerpo se da por enviada desde el principio.
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         ready!(Pin::new(&mut self.stream).poll_flush(cx))?;
-        let is_whole = |(body, _): &mut (Bytes, _)| body.is_empty() || body.is_unique();
-        if let Some((_, whole)) = self.pending.take_if(is_whole) {
+        let is_whole = |pending: &mut Pending| pending.body.is_empty() || pending.body.is_unique();
+        if let Some(pending) = self.pending.take_if(is_whole) {
             // Solo falla si la entrega ya ha terminado.
-            let _ = whole.send(());
+            let _ = pending.whole.send(());
         }
         Poll::Ready(Ok(()))
     }
@@ -368,6 +381,8 @@ impl AsyncWrite for Outgoing {
 async fn send(
     target: &WebhookTarget,
     request: Request<Chunks>,
+    room: Option<OwnedSemaphorePermit>,
+    exchange: &Exchange,
     limit: Duration,
     deadline: &mut Pin<Box<Sleep>>,
 ) -> Result<Sent, Undelivered> {
@@ -378,10 +393,25 @@ async fn send(
     };
     let unreachable =
         |why: String| bad_gateway(format!("no se pudo conectar con {authority}{why}"));
+    let before = exchange.store().receivers();
     let stream = select! {
         stream = target.connect() => stream.map_err(|error| unreachable(format!(": {error}")))?,
         // No es un 504: el destino no ha recibido nada.
         () = &mut *deadline => return Err(unreachable(format!(" en {limit:?}"))),
+    };
+    // El destino puede ser otro receptor de la misma captura.
+    let link = match exchange.store().peer(&stream, &before) {
+        Peer::Other => None,
+        Peer::Receiver(receiver) => {
+            let link = receiver.announce(&stream, exchange.is_replay());
+            Some(link.map_err(|error| unreachable(format!(": {error}")))?)
+        }
+        // No se le puede anunciar: guardaría una repetición como un webhook nuevo.
+        Peer::Unsure => {
+            return Err(unreachable(
+                ": su receptor empezó o se detuvo mientras tanto".to_owned(),
+            ));
+        }
     };
     let failed = |error: hyper::Error| {
         bad_gateway(format!(
@@ -392,7 +422,11 @@ async fn send(
     let (sent, whole) = oneshot::channel();
     let stream = Outgoing {
         stream,
-        pending: Some((request.body().0.clone(), sent)),
+        pending: Some(Pending {
+            body: request.body().0.clone(),
+            _room: room,
+            whole: sent,
+        }),
     };
     let (mut sender, connection) = http1::Builder::new()
         .preserve_header_case(true)
@@ -415,6 +449,7 @@ async fn send(
         )));
     }
     Ok(Sent {
+        format: Link::answered(link.as_deref(), response.headers()),
         response,
         connection: task,
         whole,
@@ -453,4 +488,47 @@ fn address(
         headers.insert(CONTENT_LENGTH, HeaderValue::from_static("0"));
     }
     Ok(Request::from_parts(parts, Chunks(body)))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{future::poll_fn, net::Ipv4Addr, pin::pin};
+
+    use tokio::{io::AsyncReadExt, net::TcpListener};
+
+    use super::*;
+    use crate::{CaptureConfig, CaptureStore};
+
+    /// El destino es otro receptor de la misma captura, que guardaría una repetición como un webhook nuevo.
+    #[tokio::test]
+    async fn nothing_is_sent_to_a_receiver_that_stops_while_connecting() {
+        let captures = CaptureStore::open(CaptureConfig::default()).await.unwrap();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let receiving = captures.receiving(&[addr]);
+        let target = addr.to_string().parse().unwrap();
+        let host = HeaderValue::from_static("a.example");
+        let exchange = captures.begin_webhook(&Request::new(()), &host, true);
+        let limit = Duration::from_secs(5);
+        let mut deadline = Box::pin(sleep(limit));
+        let request = Request::new(Chunks(Bytes::from_static(b"1")));
+        let mut sending = pin!(send(
+            &target,
+            request,
+            None,
+            &exchange,
+            limit,
+            &mut deadline
+        ));
+        // Ya ha mirado qué receptores hay, pero no ha conectado.
+        let waits = poll_fn(|cx| Poll::Ready(sending.as_mut().poll(cx).is_pending())).await;
+        assert!(waits);
+        drop(receiving);
+        let Err(undelivered) = sending.await else {
+            panic!("se entregó");
+        };
+        assert_eq!(undelivered.status, StatusCode::BAD_GATEWAY);
+        let (mut stream, _) = listener.accept().await.unwrap();
+        assert_eq!(stream.read_to_end(&mut Vec::new()).await.unwrap(), 0);
+    }
 }

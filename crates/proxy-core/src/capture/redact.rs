@@ -252,55 +252,142 @@ pub(super) enum BodyRedaction {
     /// No es JSON, SSE ni un formulario.
     Unneeded,
     Mask(Masker),
-    /// Está comprimido, o las cabeceras dicen que es JSON y también un formulario: no se puede saber
-    /// qué hay que tapar.
+    /// Está comprimido, o las cabeceras dicen que es más de una cosa entre JSON, SSE y un formulario: no
+    /// se puede saber qué hay que tapar.
     Impossible,
 }
 
-pub(super) fn body(headers: &HeaderMap) -> BodyRedaction {
-    let (mut json, mut form) = (false, false);
-    for name in content_types(headers) {
-        // También `application/problem+json` y `application/x-ndjson`. Los eventos SSE suelen
-        // llevar JSON.
-        json |= name.ends_with(b"json") || name == EVENT_STREAM;
-        form |= name == b"application/x-www-form-urlencoded";
-    }
-    let state = match (json, form) {
-        (false, false) => return BodyRedaction::Unneeded,
-        (true, false) if !is_compressed(headers) => State::Json(Json::Outside),
-        (false, true) if !is_compressed(headers) => State::Form(Form::Name),
-        _ => return BodyRedaction::Impossible,
-    };
-    BodyRedaction::Mask(Masker::new(state))
+/// Lo que dicen de un cuerpo las cabeceras con las que salió. Va aparte de ellas porque `Connection`
+/// puede nombrarlas, y entonces no llegan a quien captura o repite el cuerpo.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct BodyFormat {
+    json: bool,
+    form: bool,
+    is_event_stream: bool,
+    is_compressed: bool,
 }
 
-const EVENT_STREAM: &[u8] = b"text/event-stream";
+impl BodyFormat {
+    pub(crate) fn of(headers: &HeaderMap) -> Self {
+        let mut format = Self {
+            is_compressed: is_compressed(headers),
+            ..Self::default()
+        };
+        for name in content_types(headers) {
+            format.is_event_stream |= name == b"text/event-stream";
+            // También `application/problem+json` y `application/x-ndjson`.
+            format.json |= name.ends_with(b"json");
+            format.form |= name == b"application/x-www-form-urlencoded";
+        }
+        format
+    }
 
-pub(super) fn is_event_stream(headers: &HeaderMap) -> bool {
-    content_types(headers).any(|name| name == EVENT_STREAM)
+    /// El del cuerpo que se envía en lugar de este con `headers`. Si no dicen su tipo, es el mismo.
+    pub(crate) fn replaced_with(self, headers: &HeaderMap) -> Self {
+        let sent = Self::of(headers);
+        if headers.contains_key(CONTENT_TYPE) {
+            return sent;
+        }
+        Self {
+            is_compressed: sent.is_compressed,
+            ..self
+        }
+    }
+
+    pub(super) fn is_event_stream(self) -> bool {
+        self.is_event_stream
+    }
+
+    /// Se pueden separar sus eventos.
+    pub(super) fn has_readable_events(self) -> bool {
+        self.is_event_stream && !self.is_compressed
+    }
+
+    pub(super) fn redaction(self) -> BodyRedaction {
+        let state = match (self.json, self.is_event_stream, self.form) {
+            (false, false, false) => return BodyRedaction::Unneeded,
+            _ if self.is_compressed => return BodyRedaction::Impossible,
+            // Los eventos SSE suelen llevar JSON, pero solo se tapan sus líneas `data`: si además puede ser
+            // JSON sin más, no se sabe qué parte mirar.
+            (true, false, false) | (false, true, false) => State::Json(Json::Outside),
+            (false, false, true) => State::Form(Form::Name),
+            _ => return BodyRedaction::Impossible,
+        };
+        BodyRedaction::Mask(Masker::new(state))
+    }
 }
 
 /// Tipos que anuncian las cabeceras, en minúsculas y sin parámetros.
 ///
 /// Solo debería haber uno, pero pueden llegar varios, en cabeceras distintas o juntos en una, y cada
 /// programa hace caso a uno (RFC 9110 §8.3). Cuentan todos.
-fn content_types(headers: &HeaderMap) -> impl Iterator<Item = Vec<u8>> {
-    headers
-        .get_all(CONTENT_TYPE)
-        .iter()
-        .flat_map(|value| value.as_bytes().split(|byte| *byte == b','))
-        .map(|content_type| {
-            content_type
-                .split(|byte| *byte == b';')
-                .next()
-                .unwrap_or_default()
-                .trim_ascii()
-                .to_ascii_lowercase()
-        })
+fn content_types(headers: &HeaderMap) -> Vec<Vec<u8>> {
+    let mut names = Vec::new();
+    for value in headers.get_all(CONTENT_TYPE) {
+        let mut rest = Some(value.as_bytes());
+        while let Some(list) = rest {
+            let (name, next) = media_type(list).unwrap_or_else(|| {
+                // No es válido. Cualquier coma puede separar tipos: de más, solo se tapa de más.
+                let end = list.iter().position(|byte| *byte == b',');
+                let (first, next) = list.split_at(end.unwrap_or(list.len()));
+                let name = first.split(|byte| *byte == b';').next();
+                (name.unwrap_or_default().trim_ascii(), next)
+            });
+            names.push(name.to_ascii_lowercase());
+            rest = next.strip_prefix(b",");
+        }
+    }
+    names
+}
+
+/// Separa el primer tipo de un `Content-Type`, sin parámetros, y lo que sigue a estos: nada, o la coma
+/// que lo separa de otro. `None` si no es válido entero (RFC 9110 §8.3.1). Una coma entre comillas es
+/// parte de un parámetro.
+pub(crate) fn media_type(value: &[u8]) -> Option<(&[u8], &[u8])> {
+    let value = value.trim_ascii();
+    let (_, rest) = token(value)?;
+    let (_, mut rest) = token(rest.strip_prefix(b"/")?)?;
+    let name = value.strip_suffix(rest)?;
+    loop {
+        rest = rest.trim_ascii_start();
+        if rest.is_empty() || rest.starts_with(b",") {
+            return Some((name, rest));
+        }
+        rest = rest.strip_prefix(b";")?.trim_ascii_start();
+        // Se admite un `;` sin nada detrás.
+        if rest.is_empty() || rest.starts_with(b";") || rest.starts_with(b",") {
+            continue;
+        }
+        let (_, value) = token(rest)?;
+        let value = value.strip_prefix(b"=")?;
+        rest = match value.strip_prefix(b"\"") {
+            Some(quoted) => after_quotes(quoted)?,
+            None => token(value)?.1,
+        };
+    }
+}
+
+/// Separa el nombre o valor sin comillas con el que empieza `text` (RFC 9110 §5.6.2).
+fn token(text: &[u8]) -> Option<(&[u8], &[u8])> {
+    let is_token = |byte: &u8| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(byte);
+    let end = text.iter().position(|byte| !is_token(byte));
+    let (token, rest) = text.split_at_checked(end.unwrap_or(text.len()))?;
+    (!token.is_empty()).then_some((token, rest))
+}
+
+/// Lo que sigue a las comillas que cierran. `None` si faltan.
+fn after_quotes(mut text: &[u8]) -> Option<&[u8]> {
+    loop {
+        text = match text {
+            [b'"', rest @ ..] => return Some(rest),
+            [b'\\', _, rest @ ..] | [_, rest @ ..] => rest,
+            [] => return None,
+        };
+    }
 }
 
 /// Lo que solo se comprime para la transferencia cuenta igual: la copia se hace antes de deshacerlo.
-pub(super) fn is_compressed(headers: &HeaderMap) -> bool {
+fn is_compressed(headers: &HeaderMap) -> bool {
     has_transfer_coding(headers)
         || headers
             .get_all(CONTENT_ENCODING)
@@ -507,7 +594,7 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, content_type.parse().unwrap());
         let whole = {
-            let BodyRedaction::Mask(mut masker) = super::body(&headers) else {
+            let BodyRedaction::Mask(mut masker) = BodyFormat::of(&headers).redaction() else {
                 panic!("{content_type} no se tapa");
             };
             let mut data = body.as_bytes().to_vec();
@@ -515,7 +602,7 @@ mod tests {
             data
         };
         // La red puede cortar el cuerpo en cualquier punto.
-        let BodyRedaction::Mask(mut masker) = super::body(&headers) else {
+        let BodyRedaction::Mask(mut masker) = BodyFormat::of(&headers).redaction() else {
             unreachable!()
         };
         let mut bytes = body.as_bytes().to_vec();
@@ -792,7 +879,7 @@ mod tests {
             if let Some(encoding) = encoding {
                 headers.insert(CONTENT_ENCODING, encoding.parse().unwrap());
             }
-            match super::body(&headers) {
+            match BodyFormat::of(&headers).redaction() {
                 BodyRedaction::Unneeded => "guardar",
                 BodyRedaction::Impossible => "descartar",
                 BodyRedaction::Mask(masker) => match masker.state {
@@ -811,8 +898,25 @@ mod tests {
             (&["text/plain", "image/png"], "guardar"),
             (&["Text/Event-Stream;charset=utf-8"], "json"),
             (&["text/event-stream", FORM], "descartar"),
+            (&["text/event-stream", JSON], "descartar"),
             // Un intermediario puede juntar las cabeceras en una.
             (&["application/json, text/plain"], "json"),
+            (&["text/plain;, Application/JSON ;x=1"], "json"),
+            (&["application/json,text/event-stream"], "descartar"),
+            // Una coma entre comillas no separa nada.
+            (
+                &[r#"application/json; note="a, text/event-stream, b""#],
+                "json",
+            ),
+            (&[r#"text/plain; note="\", application/json""#], "guardar"),
+            (
+                &[r#"text/plain; note="a, text/html"; x=1, application/json"#],
+                "json",
+            ),
+            // Si no se cierran, o no están donde deben, puede separarlos cualquiera.
+            (&[r#"text/plain; note="a, application/json"#], "json"),
+            (&[r#"text/plain; note=a"b, application/json, c""#], "json"),
+            (&["text/plain; charset, , application/json"], "json"),
             (
                 &["application/json, application/x-www-form-urlencoded"],
                 "descartar",
@@ -828,7 +932,10 @@ mod tests {
             let mut headers = HeaderMap::new();
             headers.insert(CONTENT_TYPE, JSON.parse().unwrap());
             headers.insert(TRANSFER_ENCODING, coding.parse().unwrap());
-            let impossible = matches!(super::body(&headers), BodyRedaction::Impossible);
+            let impossible = matches!(
+                BodyFormat::of(&headers).redaction(),
+                BodyRedaction::Impossible
+            );
             assert_eq!(impossible, expected, "{coding}");
         }
     }

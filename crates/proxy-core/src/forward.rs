@@ -28,10 +28,7 @@ use hyper::{
     upgrade,
 };
 use hyper_util::{
-    client::legacy::{
-        Client,
-        connect::{CaptureConnection, capture_connection},
-    },
+    client::legacy::{Client, connect::capture_connection},
     rt::{TokioExecutor, TokioTimer},
 };
 use ring::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
@@ -43,9 +40,9 @@ use tokio::{
 
 use crate::{
     ProxyConfig,
-    capture::{CaptureStore, Exchange, Receiver, Scheme, Side, Source, Tap},
+    capture::{BodyFormat, CaptureStore, Exchange, Link, Scheme, Side, Source, Tap},
     error_chain,
-    origin::{Dialed, OriginConnector, ToReceiver},
+    origin::{Dialed, OriginConnector, Purpose, ToReceiver},
     tls::{Interceptor, normalize_host},
     websocket::WebSocket,
 };
@@ -128,20 +125,19 @@ pub(crate) struct Forwarder {
 }
 
 impl Forwarder {
-    /// `origin_tls` verifica a los orígenes y solo hace falta si hay peticiones a `https://`. Con
-    /// `only`, no envía nada a quien no sea ese receptor de webhooks.
+    /// `origin_tls` verifica a los orígenes y solo hace falta si hay peticiones a `https://`.
     pub(crate) fn new(
         config: &ProxyConfig,
         origin_tls: Option<Arc<ClientConfig>>,
         captures: CaptureStore,
-        only: Option<Receiver>,
+        purpose: Purpose,
     ) -> Self {
         let connector = OriginConnector::new(
             config.connect_timeout,
             config.response_timeout,
             origin_tls,
             captures.clone(),
-            only,
+            purpose,
         );
         Self {
             client: client(connector.clone()),
@@ -199,7 +195,8 @@ impl Forwarder {
         // capturarlo para que se vea el que recibe el origen.
         request.headers_mut().insert(HOST, host.clone());
         let exchange = self.captures.begin(&request, Scheme::Http, &host, None);
-        let mut request = request.map(Either::Left);
+        let format = BodyFormat::of(request.headers());
+        let mut request = tap(request.map(Either::Left), format, &exchange);
         prepare(&mut request);
         // Un `Connection: host` lo habría quitado.
         request.headers_mut().entry(HOST).or_insert(host);
@@ -288,7 +285,8 @@ impl Forwarder {
             request.headers_mut().insert(HOST, requested);
         }
         let exchange = self.captures.begin(&request, target.scheme, &host, None);
-        let mut request = request.map(Either::Left);
+        let format = BodyFormat::of(request.headers());
+        let mut request = tap(request.map(Either::Left), format, &exchange);
         prepare(&mut request);
         if request.version() == Version::HTTP_2 {
             adapt_to_http1(&mut request);
@@ -307,7 +305,7 @@ impl Forwarder {
     /// origen lo aceptó.
     async fn answer(
         &self,
-        request: Request<Source>,
+        request: Request<Tap>,
         exchange: Arc<Exchange>,
     ) -> (Response<ResponseBody>, Option<WebSocket>) {
         match self.send(request, &exchange).await {
@@ -319,7 +317,8 @@ impl Forwarder {
             }
             Err((status, reason)) => {
                 let response = error_response(status, &unreachable(&reason));
-                exchange.respond(status, response.headers());
+                let headers = response.headers();
+                exchange.respond(status, headers, BodyFormat::of(headers));
                 exchange.finish(Err(reason));
                 (response, None)
             }
@@ -333,25 +332,27 @@ impl Forwarder {
     /// Con un WebSocket, las cabeceras de la respuesta son las que envió el origen, sin comprobar.
     pub(crate) async fn send(
         &self,
-        mut request: Request<Source>,
+        mut request: Request<Tap>,
         exchange: &Arc<Exchange>,
     ) -> Result<(Response<ResponseBody>, Option<WebSocket>), (StatusCode, String)> {
         *request.version_mut() = Version::HTTP_11;
         // Solo la conserva el handshake de un WebSocket: ver `prepare`.
         let upgradable = request.headers().contains_key(UPGRADE);
         let wait = OriginWait::default();
-        let (parts, body) = request.into_parts();
-        let body = Upload {
-            inner: Tap::new(body, Side::Request, &parts.headers, Arc::clone(exchange)),
+        let mut request = request.map(|inner| Upload {
+            inner,
             wait: wait.clone(),
-        };
-        let mut request = Request::from_parts(parts, body);
+        });
         let connection = capture_connection(&mut request);
         let mut sending = pin!(self.client.request(request));
         // La conexión se conoce antes de enviar nada por ella, y la respuesta puede no llegar.
         let sent = poll_fn(|cx| {
             let sent = sending.as_mut().poll(cx);
-            if reaches_receiver(&connection) {
+            let mut extras = Extensions::new();
+            if let Some(connected) = connection.connection_metadata().as_ref() {
+                connected.get_extras(&mut extras);
+            }
+            if extras.get::<ToReceiver>().is_some() {
                 exchange.mark_to_receiver();
             }
             sent
@@ -369,7 +370,12 @@ impl Forwarder {
                 "el origen cambió de protocolo sin que nadie se lo pidiera".to_owned(),
             ));
         }
-        exchange.respond(response.status(), response.headers());
+        let headers = response.headers();
+        // Con las que envió el origen, igual que en `tap`.
+        let to_receiver = response.extensions().get::<ToReceiver>();
+        let link = to_receiver.and_then(|to_receiver| to_receiver.0.as_deref());
+        let format = Link::answered(link, headers);
+        exchange.respond(response.status(), headers, format);
         *response.version_mut() = Version::HTTP_11;
         let exchange = Arc::clone(exchange);
         if switches_protocol(&response) {
@@ -377,9 +383,9 @@ impl Forwarder {
             let response = response.map(|_| Either::Right(Full::default()));
             return Ok((response, Some(WebSocket { origin, exchange })));
         }
-        remove_hop_by_hop(response.headers_mut());
-        let (parts, body) = response.into_parts();
-        let body = Tap::new(Either::Left(body), Side::Response, &parts.headers, exchange);
+        let (mut parts, body) = response.into_parts();
+        let body = Tap::new(Either::Left(body), Side::Response, format, exchange);
+        remove_hop_by_hop(&mut parts.headers);
         Ok((Response::from_parts(parts, Either::Left(body)), None))
     }
 }
@@ -391,12 +397,14 @@ fn client(connector: OriginConnector) -> Client<OriginConnector, Upload> {
         .build(connector)
 }
 
-fn reaches_receiver(connection: &CaptureConnection) -> bool {
-    let mut extras = Extensions::new();
-    if let Some(connected) = connection.connection_metadata().as_ref() {
-        connected.get_extras(&mut extras);
-    }
-    extras.get::<ToReceiver>().is_some()
+/// Prepara la copia del cuerpo de una petición. `format` es el que dicen sus cabeceras antes de
+/// [`prepare`]: `Connection` puede nombrar la que dice qué hay que tapar.
+pub(crate) fn tap(
+    request: Request<Source>,
+    format: BodyFormat,
+    exchange: &Arc<Exchange>,
+) -> Request<Tap> {
+    request.map(|body| Tap::new(body, Side::Request, format, Arc::clone(exchange)))
 }
 
 fn unreachable(reason: &str) -> String {
@@ -414,7 +422,7 @@ fn failure(error: &(dyn Error + 'static)) -> (StatusCode, String) {
 }
 
 /// Expresa en HTTP/1.1 lo que HTTP/2 representa de otra forma.
-fn adapt_to_http1(request: &mut Request<Source>) {
+fn adapt_to_http1(request: &mut Request<Tap>) {
     // HTTP/2 puede repartir las cookies en varias cabeceras; HTTP/1.1 no (RFC 9113 §8.2.3).
     let cookies: Vec<_> = request
         .headers()
@@ -543,7 +551,7 @@ pub(crate) fn has_transfer_coding(headers: &HeaderMap) -> bool {
 }
 
 /// Deja en la petición solo lo que tiene que llegar al origen.
-pub(crate) fn prepare(request: &mut Request<Source>) {
+pub(crate) fn prepare(request: &mut Request<impl Body>) {
     if opens_websocket(request) {
         keep_upgrade(request.headers_mut());
     } else {
@@ -553,7 +561,7 @@ pub(crate) fn prepare(request: &mut Request<Source>) {
 
 /// Handshake de un WebSocket (RFC 6455 §4.1). Si lleva cuerpo se reenvía como una petición normal:
 /// no se podría distinguir lo que quede de él de los primeros mensajes.
-pub(crate) fn opens_websocket(request: &Request<Source>) -> bool {
+pub(crate) fn opens_websocket(request: &Request<impl Body>) -> bool {
     let asks_for = |header, value: &str| {
         items(request.headers(), header).any(|item| item.eq_ignore_ascii_case(value))
     };
