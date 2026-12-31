@@ -14,9 +14,21 @@ tempfile = "3"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
     "Win32_Networking_WinInet",
+    "Win32_System_JobObjects",
     "Win32_System_Registry",
     "Win32_System_Threading",
 ] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Security",
+    "Win32_System_Diagnostics_ToolHelp",
+] }
+
+# Su ejecutable hace también de Portcraft y de watchdog.
+[[test]]
+name = "fix_watchdog_survives"
+harness = false
 
 [lints]
 workspace = true

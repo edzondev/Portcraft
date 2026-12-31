@@ -9,6 +9,9 @@ mod tests;
 #[cfg(windows)]
 mod wininet;
 #[cfg(windows)]
+#[doc(hidden)]
+pub use registry::use_test_key;
+#[cfg(windows)]
 pub use wininet::{SystemProxy, recover, watch_parent};
 
 use std::{

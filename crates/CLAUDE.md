@@ -21,7 +21,7 @@ Antes de añadir o quitar una protección, pregunta: si falta, ¿el usuario solo
 - **Solo repite la acción** (doble clic, cerrar un panel a medias): basta con desactivar el botón mientras trabaja. No añadas contadores de intentos ni bloqueos.
 - **Queda algo mal**: protégelo siempre. Son el proxy del sistema sin restaurar, la clave privada de la CA expuesta, tráfico alterado, y una captura que no coincide con lo que se envió.
 
-`Drop` restaura en un cierre normal y en un panic con unwind, pero no si el proceso muere o llama a `process::exit`. Por eso existe `watchdog`, y por eso el perfil de release no usa `panic = "abort"`. Al cerrar, GPUI da 200 ms en total a todos los `on_app_quit`: restaura ahí el proxy del sistema antes que nada, sin esperar a las conexiones abiertas.
+`Drop` restaura en un cierre normal y en un panic con unwind, pero no si el proceso muere o llama a `process::exit`. Por eso existe `watchdog`, y por eso el perfil de release no usa `panic = "abort"`. El watchdog no es hijo de Portcraft y sale de su job si este lo permite, para no morir con él: cuando `SystemProxy::confined` dice que no pudo, Studio lo avisa. Al cerrar, GPUI da 200 ms en total a todos los `on_app_quit`: restaura ahí el proxy del sistema antes que nada, sin esperar a las conexiones abiertas.
 
 ## Rendimiento
 

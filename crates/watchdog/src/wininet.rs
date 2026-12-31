@@ -6,24 +6,37 @@ use std::{
         process::CommandExt,
     },
     path::PathBuf,
-    process::{self, Child, Command, Stdio},
+    process::{self, Child, ChildStdin, Command, Stdio},
+    ptr::null_mut,
     sync::mpsc,
     thread,
     time::Duration,
 };
 
 use windows_sys::Win32::{
-    Foundation::{ERROR_INVALID_PARAMETER, WAIT_OBJECT_0},
-    System::Threading::{
-        CREATE_NO_WINDOW, INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    Foundation::{ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0},
+    System::{
+        JobObjects::IsProcessInJob,
+        Threading::{
+            CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW, GetCurrentProcess, INFINITE, OpenProcess,
+            PROCESS_SYNCHRONIZE, WaitForSingleObject,
+        },
     },
 };
 
 use super::{SNAPSHOT, Session, registry::Registry};
 
-const START_TIMEOUT: Duration = Duration::from_secs(3);
+// Dos arranques: el proceso intermedio y el watchdog.
+const START_TIMEOUT: Duration = Duration::from_secs(6);
 // El primer arranque de la UI también carga las dependencias gráficas.
-const UI_START_TIMEOUT: Duration = Duration::from_secs(10);
+const UI_START_TIMEOUT: Duration = Duration::from_secs(20);
+const EXIT_TIMEOUT: Duration = Duration::from_secs(2);
+
+const DETACH: &str = "--detach";
+// Lo escribe el watchdog cuando ya vigila, seguido de si sigue dentro de un job (1) o no (0).
+const READY: u8 = 1;
+// Lo único que lee.
+const STOP: u8 = 0;
 
 fn directory() -> io::Result<PathBuf> {
     env::var_os("LOCALAPPDATA")
@@ -47,7 +60,7 @@ pub fn recover() -> io::Result<()> {
 /// o, si Windows también terminó ese proceso, para el siguiente arranque.
 pub struct SystemProxy {
     session: Session<Registry>,
-    watcher: Option<Child>,
+    watcher: Option<Watcher>,
 }
 
 impl SystemProxy {
@@ -71,12 +84,18 @@ impl SystemProxy {
         Ok(guard)
     }
 
+    /// Si el job en el que se abrió Portcraft no dejó salir al watchdog. Lo que termine ese job
+    /// los cierra a los dos, y el proxy no se restaura hasta el siguiente arranque.
+    pub fn confined(&self) -> bool {
+        self.watcher.as_ref().is_some_and(|w| w.confined)
+    }
+
     pub fn restore(&mut self) -> io::Result<()> {
         if self.watcher.is_some() {
             self.session.restore()?;
-            // Ya no queda copia pendiente. Windows libera el handle al soltar Child.
-            if let Some(mut child) = self.watcher.take() {
-                let _ = child.kill();
+            // Ya no queda copia pendiente.
+            if let Some(watcher) = self.watcher.take() {
+                watcher.stop();
             }
         }
         Ok(())
@@ -90,7 +109,21 @@ impl Drop for SystemProxy {
     }
 }
 
-fn spawn_watcher() -> io::Result<Child> {
+/// No es hijo de Portcraft, así que solo se le puede hablar por su entrada estándar. Soltarla sin
+/// dar la orden no lo detiene: es lo que ocurre cuando Portcraft muere.
+struct Watcher {
+    orders: ChildStdin,
+    confined: bool,
+}
+
+impl Watcher {
+    fn stop(mut self) {
+        // Si no la recibe es que ya terminó. Y si sigue vivo, terminará con Portcraft.
+        let _ = self.orders.write_all(&[STOP]);
+    }
+}
+
+fn spawn_watcher() -> io::Result<Watcher> {
     let app = env::current_exe()?;
     let companion = app.with_file_name("watchdog.exe");
     // cargo run -p ui-gpui no compila el binario auxiliar. La propia aplicación
@@ -102,28 +135,62 @@ fn spawn_watcher() -> io::Result<Child> {
         command.arg("--watch-parent");
         (command, UI_START_TIMEOUT)
     };
-    let mut child = command
+    let mut launcher = command
         .arg(process::id().to_string())
+        .arg(DETACH)
         .creation_flags(CREATE_NO_WINDOW)
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()?;
-    wait_for_ready(&mut child, timeout)?;
-    Ok(child)
+    let mut watcher = Watcher {
+        orders: launcher
+            .stdin
+            .take()
+            .ok_or_else(|| io::Error::other("Missing watchdog pipe"))?,
+        confined: true,
+    };
+    match wait_for_ready(&mut launcher, timeout) {
+        Ok(confined) => {
+            watcher.confined = confined;
+            Ok(watcher)
+        }
+        Err(error) => {
+            // El watchdog pudo arrancar aunque no contestara a tiempo.
+            watcher.stop();
+            Err(error)
+        }
+    }
 }
 
-fn wait_for_ready(child: &mut Child, timeout: Duration) -> io::Result<()> {
-    let result = read_ready(child, timeout);
+/// Termina cuando el watchdog vigila y el proceso intermedio ya no existe. Devuelve si el watchdog
+/// sigue dentro de un job.
+fn wait_for_ready(launcher: &mut Child, timeout: Duration) -> io::Result<bool> {
+    let result = read_ready(launcher, timeout).and_then(|confined| {
+        // Mientras exista, une al watchdog con el árbol de procesos de Portcraft.
+        if exited(launcher, EXIT_TIMEOUT) {
+            Ok(confined)
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "System proxy watchdog launcher did not exit in time",
+            ))
+        }
+    });
     if result.is_err() {
-        let _ = child.kill();
+        let _ = launcher.kill();
         // Esperar la salida sin depender de que el hijo cierre stdout o de un wait infinito.
-        // SAFETY: Child conserva el handle de proceso durante toda la espera.
-        unsafe { WaitForSingleObject(child.as_raw_handle(), 500) };
+        exited(launcher, EXIT_TIMEOUT);
     }
     result
 }
 
-fn read_ready(child: &mut Child, timeout: Duration) -> io::Result<()> {
+fn exited(child: &Child, timeout: Duration) -> bool {
+    // SAFETY: Child conserva el handle de proceso durante toda la espera.
+    let wait = unsafe { WaitForSingleObject(child.as_raw_handle(), timeout.as_millis() as u32) };
+    wait == WAIT_OBJECT_0
+}
+
+fn read_ready(child: &mut Child, timeout: Duration) -> io::Result<bool> {
     let mut pipe = child
         .stdout
         .take()
@@ -133,11 +200,11 @@ fn read_ready(child: &mut Child, timeout: Duration) -> io::Result<()> {
     thread::Builder::new()
         .name("watchdog-ready".into())
         .spawn(move || {
-            let mut ready = [0];
+            let mut ready = [0; 2];
             let _ = send.send(pipe.read_exact(&mut ready).map(|()| ready));
         })?;
     match receive.recv_timeout(timeout) {
-        Ok(Ok([1])) => Ok(()),
+        Ok(Ok([READY, confined])) => Ok(confined != 0),
         Ok(Err(error)) => Err(error),
         Err(mpsc::RecvTimeoutError::Timeout) => Err(io::Error::new(
             io::ErrorKind::TimedOut,
@@ -147,9 +214,44 @@ fn read_ready(child: &mut Child, timeout: Duration) -> io::Result<()> {
     }
 }
 
+/// Lanza otra vez este ejecutable, sin `DETACH`, y termina. Al quedarse sin su padre, el watchdog ya
+/// no está en el árbol de procesos de Portcraft. Hereda las dos tuberías que lo unen a él.
+fn detach() -> io::Result<()> {
+    let mut args: Vec<_> = env::args_os().skip(1).collect();
+    args.pop();
+    let mut command = Command::new(env::current_exe()?);
+    command.args(args);
+    let spawned = command
+        .creation_flags(CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB)
+        .spawn();
+    match spawned {
+        // El job no permite salir, como el de cargo. Dentro aún protege si solo muere Portcraft.
+        Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
+            command.creation_flags(CREATE_NO_WINDOW).spawn()
+        }
+        spawned => spawned,
+    }
+    .map(drop)
+}
+
+/// Windows saca al proceso de los jobs anidados solo hasta el primero que no lo permite: que
+/// CREATE_BREAKAWAY_FROM_JOB funcione no significa que esté fuera de todos.
+fn confined() -> bool {
+    let mut inside = 0;
+    // SAFETY: el pseudohandle del proceso actual siempre es válido; sin job pregunta por cualquiera.
+    let known = unsafe { IsProcessInJob(GetCurrentProcess(), null_mut(), &mut inside) } != 0;
+    // Ante la duda, avisar.
+    !known || inside != 0
+}
+
 /// Se abre el proceso antes de autorizar el primer cambio en el registro. El
 /// handle sigue identificando al mismo proceso aunque se reutilice su PID.
+///
+/// Con `--detach` como último argumento solo lanza al watchdog fuera del árbol y del job.
 pub fn watch_parent(pid: &str) -> io::Result<()> {
+    if env::args_os().next_back().is_some_and(|arg| arg == DETACH) {
+        return detach();
+    }
     let pid = pid
         .parse::<u32>()
         .ok()
@@ -166,14 +268,43 @@ pub fn watch_parent(pid: &str) -> io::Result<()> {
     }
     // SAFETY: OpenProcess devolvió un handle válido y somos su único propietario.
     let parent = unsafe { OwnedHandle::from_raw_handle(handle) };
+
+    let (stop, end) = mpsc::channel();
+    let died = stop.clone();
+    thread::Builder::new()
+        .name("watchdog-orders".into())
+        .spawn(move || {
+            let mut order = [0];
+            // Al morir Portcraft la tubería se cierra sin la orden: de eso avisa el otro hilo.
+            if io::stdin().read_exact(&mut order).is_ok() && order == [STOP] {
+                let _ = stop.send(Ok(End::Stopped));
+            }
+        })?;
+    thread::Builder::new()
+        .name("watchdog-parent".into())
+        .spawn(move || {
+            // SAFETY: parent permanece abierto durante la espera y tiene permiso SYNCHRONIZE.
+            let wait = unsafe { WaitForSingleObject(parent.as_raw_handle(), INFINITE) };
+            let _ = died.send(match wait {
+                WAIT_OBJECT_0 => Ok(End::ParentDied),
+                _ => Err(io::Error::last_os_error()),
+            });
+        })?;
+
     let mut pipe = io::stdout().lock();
-    pipe.write_all(&[1])?;
+    pipe.write_all(&[READY, u8::from(confined())])?;
     pipe.flush()?;
-    // SAFETY: parent permanece abierto durante la espera y tiene permiso SYNCHRONIZE.
-    if unsafe { WaitForSingleObject(parent.as_raw_handle(), INFINITE) } != WAIT_OBJECT_0 {
-        return Err(io::Error::last_os_error());
+    match end.recv().map_err(io::Error::other)?? {
+        End::Stopped => Ok(()),
+        End::ParentDied => recover(),
     }
-    recover()
+}
+
+/// Por qué termina el watchdog.
+enum End {
+    /// Portcraft ya restauró el proxy o no llegó a cambiarlo.
+    Stopped,
+    ParentDied,
 }
 
 #[cfg(test)]
