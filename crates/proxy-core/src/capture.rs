@@ -336,7 +336,7 @@ pub(crate) enum Peer {
 }
 
 /// Lo que comparten un receptor y quien le envía algo desde esta misma captura, sin que pase por su
-/// conexión. Solo sirve para una petición: la del proxy no se anuncia, porque lleva varias.
+/// conexión. Solo sirve para una petición: quien la abre no puede enviar otra por ella.
 #[derive(Debug)]
 pub(crate) struct Link {
     /// Lo que envía es una repetición, que ya consta en la captura.
