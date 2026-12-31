@@ -409,6 +409,7 @@ async fn old_entries_are_evicted_from_memory_and_sqlite() {
     let (proxy, store) = start(CaptureConfig {
         directory: directory.clone(),
         max_entries: 3,
+        max_disk_size: 0,
         ..CaptureConfig::default()
     })
     .await;
@@ -421,9 +422,12 @@ async fn old_entries_are_evicted_from_memory_and_sqlite() {
     let first = store.get_detail(store.list_summaries()[0].id).unwrap();
     for n in 1..=5 {
         assert!(get(&proxy, addr, &format!("/{n}")).await.ends_with(&served));
-        next(&mut events).await;
-        next(&mut events).await;
+        // El aviso de lo que se descarta llega con el del que lo expulsa.
+        let ended =
+            async { while !matches!(events.recv().await.unwrap(), CaptureEvent::Completed(_)) {} };
+        timeout(Duration::from_secs(5), ended).await.unwrap();
     }
+    assert_eq!(store.discarded().over_limit, 3);
 
     let summaries = store.list_summaries();
     let paths: Vec<_> = summaries.iter().map(|summary| &*summary.path).collect();
@@ -533,10 +537,7 @@ async fn slow_subscribers_lag_without_blocking_traffic() {
         events.recv().await,
         Err(broadcast::error::RecvError::Lagged(_))
     ));
-    assert_eq!(
-        store.list_summaries().len(),
-        CaptureConfig::default().max_entries
-    );
+    assert_eq!(store.list_summaries().len(), 1500);
 }
 
 #[tokio::test]
@@ -629,7 +630,7 @@ async fn origin_that_stops_reading_an_upload_does_not_keep_the_exchange_open() {
         match next(&mut events).await {
             CaptureEvent::Started(_) => {}
             CaptureEvent::Failed(summary) => break summary,
-            CaptureEvent::Completed(summary) => panic!("{summary:?}"),
+            event => panic!("{event:?}"),
         }
     };
     assert_eq!(summary.status, Some(504));
@@ -662,6 +663,7 @@ async fn early_response_does_not_hold_a_connection_slot() {
         match next(&mut events).await {
             CaptureEvent::Started(_) => {}
             CaptureEvent::Completed(summary) | CaptureEvent::Failed(summary) => break summary,
+            CaptureEvent::Discarded(ids) => panic!("{ids:?}"),
         }
     };
     let body = store.get_detail(summary.id).unwrap().request_body;

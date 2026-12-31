@@ -2,12 +2,12 @@
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::traffic::{
-    BODY_LIMIT, Content, ContentFuture, DetailFuture, Direction, Exchange, ExchangeState,
+    BODY_LIMIT, Changes, Content, ContentFuture, DetailFuture, Direction, Exchange, ExchangeState,
     MessageKind, MessagesFuture, StreamKind, StreamMessage, StreamMessages, TrafficSource, UiBody,
     UiExchangeDetail, UiExchangeSummary, UiMessage,
 };
 
-/// Filas iniciales, y también las que conserva la interfaz.
+/// Filas iniciales.
 pub const ROWS: usize = 10_000;
 
 #[derive(Default)]
@@ -88,14 +88,17 @@ fn completion(id: u64) -> String {
 
 impl TrafficSource for Fixture {
     /// Todas las filas iniciales de una vez y después una por segundo.
-    fn poll(&mut self) -> Vec<UiExchangeSummary> {
+    fn poll(&mut self) -> Changes {
         let count = match self.last_poll {
             None => ROWS,
             Some(last) if last.elapsed() >= Duration::from_secs(1) => 1,
-            Some(_) => return Vec::new(),
+            Some(_) => return Changes::default(),
         };
         self.last_poll = Some(Instant::now());
-        self.take_batch(count)
+        Changes {
+            rows: self.take_batch(count),
+            gone: Vec::new(),
+        }
     }
 
     fn detail(&self, row: &UiExchangeSummary) -> DetailFuture {

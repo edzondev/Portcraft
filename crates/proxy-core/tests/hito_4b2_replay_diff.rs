@@ -1913,7 +1913,10 @@ async fn a_replay_leaves_no_trace_in_a_capture_that_was_cleared() {
             while let Ok(event) = events.try_recv() {
                 let (CaptureEvent::Started(summary)
                 | CaptureEvent::Completed(summary)
-                | CaptureEvent::Failed(summary)) = event;
+                | CaptureEvent::Failed(summary)) = event
+                else {
+                    panic!("{event:?}");
+                };
                 // El aviso de que acabó el original puede llegar aquí.
                 if summary.replay_of.is_some() {
                     seen.push(summary.id);

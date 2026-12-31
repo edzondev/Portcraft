@@ -59,6 +59,10 @@ Run `cargo run -p ui-gpui` to start the local proxy on `127.0.0.1:9090`. Point j
 
 Clients that use their own trust store or pin a certificate can reject the connection. Non-HTTP tunnels such as SSH may stop working in this mode. Portcraft still verifies the upstream certificate and returns `502` if it is invalid.
 
+### Long sessions
+
+The latest 1000 requests stay in memory. Older ones move to a temporary file, up to 1 GB, and open or compare the same way. The file is deleted when Portcraft closes. Replays are never written to it. If the capture fills up or the disk runs out of space, Portcraft discards the oldest requests and tells you how many. It keeps the selected request and those in an open Diff.
+
 ### Receiving webhooks
 
 **Receive webhooks**, in the sidebar, opens a receiver on the port you choose, 9091 by default. It only listens on this PC, on `127.0.0.1` and `::1`, so webhooks from the internet need a tunnel. It accepts `POST` requests with JSON or a form, captures them and answers `200`. Set a local destination such as `localhost:3000/api/webhooks` to deliver them there and return its response instead. If the webhooks waiting for delivery add up to 64 MB, new ones get a `503` until there is room.

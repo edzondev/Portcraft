@@ -1,8 +1,8 @@
-use crate::fixture::{Fixture, ROWS};
+use crate::fixture::Fixture;
 use crate::traffic::*;
 
 fn sample() -> Traffic {
-    let mut state = Traffic::new(ROWS);
+    let mut state = Traffic::default();
     state.ingest(Fixture::default().take_batch(10_000));
     state
 }
@@ -57,7 +57,7 @@ fn selection_tracks_identity_and_never_displays_hidden_detail() {
 #[test]
 fn pause_ignores_arrivals_clear_keeps_pause_and_resets_selection_and_hosts() {
     let mut source = Fixture::default();
-    let mut state = Traffic::new(ROWS);
+    let mut state = Traffic::default();
     state.ingest(source.take_batch(3));
     state.select(1);
     state.toggle_pause(&mut source);
@@ -101,7 +101,7 @@ fn fixture_has_large_json_and_server_errors() {
 #[test]
 fn pasted_url_and_new_arrivals_share_the_same_filter() {
     let mut fixture = Fixture::default();
-    let mut state = Traffic::new(ROWS);
+    let mut state = Traffic::default();
     state.ingest(fixture.take_batch(8));
     let url = state.row(7).unwrap().url();
     state.search(&url);
@@ -160,34 +160,59 @@ fn bodies_that_are_not_utf8_are_shown_or_labelled() {
 }
 
 #[test]
-fn rows_are_limited_and_selection_and_hosts_follow_evictions() {
+fn selection_and_totals_follow_what_is_discarded() {
     let mut fixture = Fixture::default();
-    let mut state = Traffic::new(5);
-    state.ingest(fixture.take_batch(5));
+    let mut state = Traffic::default();
+    state.ingest(fixture.take_batch(7));
     state.select(1);
-    assert_eq!(state.ingest(fixture.take_batch(1)), 1);
+    state.forget(&[1], 0);
     assert!(state.selected().is_none());
     state.select(4);
-    state.ingest(fixture.take_batch(1));
+    state.forget(&[2], 0);
     assert_eq!(state.selected().unwrap().id, 4);
     assert_eq!(state.len(), 5);
     assert_eq!(state.visible, [3, 4, 5, 6, 7]);
-    assert_eq!(state.hosts.values().sum::<usize>(), 5);
-    assert!(!state.hosts.contains_key("localhost:5173"));
+    let hosts = state.hosts.clone();
+    assert_eq!(hosts.values().sum::<usize>(), 5);
+    let bytes: usize = state.visible_rows().map(|row| row.bytes).sum();
+    assert_eq!(state.visible_bytes, bytes);
+    // Las cuentas son las mismas que si nunca hubieran estado.
+    let mut rest = Traffic::default();
+    rest.ingest(Fixture::default().take_batch(7).split_off(2));
+    assert_eq!((hosts, &state.apps), (rest.hosts, &rest.apps));
 }
 
-/// Un id que no llega nunca no ocupa el sitio de ninguna.
+/// No se van siempre las primeras: las que se están mirando se quedan. La tabla se mueve lo que ocupaban
+/// las que estaban por encima de lo que se ve.
 #[test]
-fn rows_are_limited_by_their_number_and_not_by_their_ids() {
-    let mut state = Traffic::new(2);
-    state.ingest(vec![completed(7, 200)]);
-    state.select(7);
-    assert_eq!(state.ingest(vec![completed(9, 200)]), 0);
-    assert_eq!(state.visible, [7, 9]);
-    assert_eq!(state.selected().unwrap().id, 7);
-    assert_eq!(state.ingest(vec![completed(10, 200)]), 1);
-    assert_eq!(state.visible, [9, 10]);
-    assert!(state.selected().is_none());
+fn only_the_rows_above_the_view_move_it() {
+    let rows = |ids: std::ops::Range<u64>| ids.map(|id| completed(id, 200)).collect();
+    let mut state = Traffic::default();
+    state.ingest(rows(0..10));
+    // Se ve desde la fila 4.
+    assert_eq!(state.forget(&[0, 2, 3, 4, 8], 4), 3);
+    assert_eq!(state.visible, [1, 5, 6, 7, 9]);
+    // Ni las que oculta el filtro ni las que no estaban.
+    state.search("status:404");
+    assert_eq!(state.forget(&[1, 2, 40], 5), 0);
+    assert_eq!(state.len(), 4);
+    // En el orden que sea.
+    let mut state = Traffic::default();
+    state.ingest(rows(0..10));
+    assert_eq!(state.forget(&[9, 3, 4, 0], 4), 2);
+}
+
+/// Lo que no se puede abrir no se enseña, y lo que llegue de ello después no lo devuelve.
+#[test]
+fn discarded_rows_leave_a_paused_table_for_good() {
+    let mut state = Traffic::default();
+    state.ingest(vec![pending(0), completed(1, 200)]);
+    state.toggle_pause(&mut Fixture::default());
+    state.forget(&[0], 0);
+    assert_eq!(state.visible, [1]);
+    state.toggle_pause(&mut Fixture::default());
+    state.ingest(vec![completed(0, 200)]);
+    assert_eq!(state.visible, [1]);
 }
 
 fn pending(id: u64) -> UiExchangeSummary {
@@ -212,7 +237,7 @@ fn completed(id: u64, status: u16) -> UiExchangeSummary {
 
 #[test]
 fn updates_replace_the_row_and_reapply_the_filters() {
-    let mut state = Traffic::new(ROWS);
+    let mut state = Traffic::default();
     state.search("status:4xx");
     state.ingest(vec![pending(0), pending(1), pending(2)]);
     assert!(state.visible.is_empty());
@@ -234,7 +259,7 @@ fn updates_replace_the_row_and_reapply_the_filters() {
 #[test]
 fn paused_rows_finish_and_resync_includes_skipped_ones_once() {
     let mut source = Fixture::default();
-    let mut state = Traffic::new(ROWS);
+    let mut state = Traffic::default();
     state.ingest(vec![pending(0)]);
     state.toggle_pause(&mut source);
     state.ingest(vec![pending(1), completed(0, 200)]);
@@ -285,7 +310,7 @@ fn comparison_uses_an_actual_matching_exchange() {
 
 #[test]
 fn comparison_needs_two_finished_responses() {
-    let mut state = Traffic::new(ROWS);
+    let mut state = Traffic::default();
     state.ingest(vec![completed(0, 200), pending(1)]);
     state.select(0);
     assert!(state.comparison().is_none());
@@ -305,7 +330,7 @@ fn replay(id: u64, original: u64) -> UiExchangeSummary {
 /// Aunque respondan lo mismo: es lo que se quiere saber al repetir una petición.
 #[test]
 fn a_replay_and_its_original_are_compared_with_each_other() {
-    let mut state = Traffic::new(5);
+    let mut state = Traffic::default();
     state.ingest(vec![
         completed(0, 200),
         completed(1, 500),
@@ -326,7 +351,7 @@ fn a_replay_and_its_original_are_compared_with_each_other() {
     assert_eq!(state.comparison().unwrap().id, 0);
 
     // Sin el original, como cualquier otra respuesta.
-    state.ingest(vec![completed(5, 200)]);
+    state.forget(&[0], 0);
     state.select(3);
     assert_eq!(state.comparison().unwrap().id, 1);
 }
@@ -337,7 +362,7 @@ fn a_stream_is_not_compared_with_another_response() {
         stream: Some(StreamKind::ServerSentEvents),
         ..completed(1, 200)
     };
-    let mut state = Traffic::new(ROWS);
+    let mut state = Traffic::default();
     state.ingest(vec![completed(0, 500), stream]);
     for id in [0, 1] {
         state.select(id);
@@ -358,7 +383,7 @@ async fn fixture_streams_have_messages_from_any_position() {
 }
 
 #[test]
-fn totals_follow_updates_and_evictions() {
+fn totals_follow_updates_and_discarded_rows() {
     let hook = |id, bytes, state| UiExchangeSummary {
         path: "/pagos?tienda=1".into(),
         from_webhook: true,
@@ -366,12 +391,13 @@ fn totals_follow_updates_and_evictions() {
         state,
         ..pending(id)
     };
-    let mut state = Traffic::new(2);
+    let mut state = Traffic::default();
     state.ingest(vec![hook(0, 0, ExchangeState::InProgress)]);
     state.ingest(vec![hook(0, 70, ExchangeState::Completed)]);
     assert_eq!(state.visible_bytes, 70);
     assert_eq!(state.hooks["/pagos"], 1);
     state.ingest(vec![completed(1, 200), completed(2, 200)]);
+    state.forget(&[0], 0);
     assert_eq!(state.visible_bytes, 0);
     assert!(state.hooks.is_empty());
     assert_eq!(state.apps.values().sum::<usize>(), 2);
@@ -389,7 +415,7 @@ fn hook(id: u64, path: &str) -> UiExchangeSummary {
 /// Las que más reciben y la elegida, siempre en el mismo orden.
 #[test]
 fn listed_webhook_paths_are_limited() {
-    let mut state = Traffic::new(ROWS);
+    let mut state = Traffic::default();
     let paths = (0..MAX_HOOKS as u64).map(|id| hook(id, &format!("/b/{id:03}")));
     state.ingest(paths.collect());
     let (listed, hidden) = state.listed_hooks();
@@ -413,7 +439,7 @@ fn listed_webhook_paths_are_limited() {
 /// Si el usuario escribe otro nombre del receptor, no se sabe que va ahí hasta que conecta.
 #[test]
 fn a_replay_can_turn_out_to_be_a_webhook() {
-    let mut state = Traffic::new(1);
+    let mut state = Traffic::default();
     let started = UiExchangeSummary {
         path: "/pagos".into(),
         replay_of: Some(0),
@@ -424,6 +450,7 @@ fn a_replay_can_turn_out_to_be_a_webhook() {
     state.ingest(vec![hook(1, "/pagos")]);
     assert_eq!(state.hooks["/pagos"], 1);
     state.ingest(vec![hook(2, "/otra")]);
+    state.forget(&[1], 0);
     assert_eq!(state.hooks.keys().collect::<Vec<_>>(), ["/otra"]);
 }
 
@@ -445,7 +472,7 @@ fn a_request_for_the_whole_server_has_a_url_without_a_path() {
 
 #[test]
 fn loopback_addresses_share_the_local_port_but_keep_their_urls() {
-    let mut traffic = Traffic::new(5);
+    let mut traffic = Traffic::default();
     let hosts = [
         "localhost:3000",
         "127.0.0.1:3000",
@@ -477,6 +504,7 @@ fn loopback_addresses_share_the_local_port_but_keep_their_urls() {
         completed(6, 200),
         completed(7, 200),
     ]);
+    traffic.forget(&[0, 1, 2], 0);
     assert_eq!(traffic.hosts.values().sum::<usize>(), 5);
     assert_eq!(traffic.hosts["localhost:3000"], 3);
     assert_eq!(traffic.visible, [3, 4]);

@@ -129,6 +129,66 @@ impl CapturedBody {
         }
     }
 
+    /// Bytes que tiene en SQLite.
+    pub(super) fn stored_len(&self) -> u64 {
+        match &self.content {
+            Content::Pending | Content::Memory(_) => 0,
+            Content::Stored { len, .. } => *len,
+        }
+    }
+
+    /// Lo que ocupan los tramos anotados.
+    pub(super) fn hidden_memory(&self) -> usize {
+        self.hidden.as_deref().map_or(0, size_of_val)
+    }
+
+    /// El mismo cuerpo sin nada en memoria, y lo que hay que escribir antes en su primer bloque.
+    pub(super) fn spill(&self, key: BodyKey, storage: &Storage) -> (Self, Option<Bytes>) {
+        let (content, bytes) = match &self.content {
+            Content::Memory(bytes) if !bytes.is_empty() => {
+                let len = bytes.len() as u64;
+                (Some(len), Some(bytes.clone()))
+            }
+            Content::Stored { len, .. } => (Some(*len), None),
+            Content::Pending | Content::Memory(_) => (None, None),
+        };
+        let content = match content {
+            Some(len) => Content::Stored {
+                preview: Bytes::new(),
+                len,
+                key,
+                storage: storage.clone(),
+            },
+            None => self.content.clone(),
+        };
+        let hidden = self.hidden.clone();
+        (
+            Self {
+                content,
+                hidden,
+                ..*self
+            },
+            bytes,
+        )
+    }
+
+    /// Recupera lo que quitó [`CapturedBody::spill`]. Falla con `NotFound` si el intercambio se descartó.
+    pub(super) async fn load(mut self) -> io::Result<Self> {
+        let Content::Stored { len, .. } = &self.content else {
+            return Ok(self);
+        };
+        if *len <= BLOCK_SIZE as u64 {
+            self.content = Content::Memory(self.read(0, BLOCK_SIZE).await?.into());
+            return Ok(self);
+        }
+        // Uno grande puede no estar, si SQLite no pudo guardarlo: lo dirá al leerlo.
+        let start = self.read(0, PREVIEW_SIZE).await.unwrap_or_default();
+        if let Content::Stored { preview, .. } = &mut self.content {
+            *preview = start.into();
+        }
+        Ok(self)
+    }
+
     fn captured_len(&self) -> u64 {
         match &self.content {
             Content::Pending => 0,

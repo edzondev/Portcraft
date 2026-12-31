@@ -37,11 +37,12 @@ struct App {
 
 impl App {
     async fn start(test: &str, max_entries: usize) -> Self {
-        let (thread, startup) = proxy::start(
-            LOOPBACK.parse().unwrap(),
-            config(test, max_entries),
-            Setup::default(),
-        );
+        Self::start_with(config(test, max_entries)).await
+    }
+
+    async fn start_with(config: CaptureConfig) -> Self {
+        let address = LOOPBACK.parse().unwrap();
+        let (thread, startup) = proxy::start(address, config, Setup::default());
         let Listening {
             address,
             captures,
@@ -50,7 +51,7 @@ impl App {
         } = startup.await.unwrap().unwrap();
         Self {
             address,
-            traffic: Traffic::new(captures.max_entries()),
+            traffic: Traffic::default(),
             source: Capture::new(captures),
             replays,
             thread,
@@ -58,7 +59,9 @@ impl App {
     }
 
     fn poll(&mut self) {
-        self.traffic.ingest(self.source.poll());
+        let changes = self.source.poll();
+        self.traffic.ingest(changes.rows);
+        self.traffic.forget(&changes.gone, 0);
     }
 
     async fn poll_until(&mut self, done: impl Fn(&Traffic) -> bool) {
@@ -111,11 +114,13 @@ fn directory(test: &str) -> PathBuf {
         .join(test)
 }
 
+/// Solo guarda en disco los cuerpos grandes: lo que no cabe en memoria se descarta.
 fn config(test: &str, max_entries: usize) -> CaptureConfig {
     let directory = directory(test);
     let _ = fs::remove_dir_all(&directory);
     CaptureConfig {
         max_entries,
+        max_disk_size: 0,
         directory,
         ..CaptureConfig::default()
     }
@@ -388,6 +393,52 @@ async fn evicted_exchanges_disappear_from_the_list_and_have_no_detail() {
     assert!(app.traffic.selected().is_none());
 }
 
+/// Lo que pasa a disco se sigue viendo igual, y lo que se descarta se cuenta.
+#[tokio::test]
+async fn what_leaves_the_memory_is_read_from_disk() {
+    let mut app = App::start_with(CaptureConfig {
+        max_disk_size: 1000,
+        ..config("spilled", 1)
+    })
+    .await;
+    let (origin, _task) = origin(response("200 OK", b"ok")).await;
+    get(app.address, origin, "/0").await;
+    get(app.address, origin, "/1").await;
+    app.poll_until(|traffic| traffic.len() == 2 && finished(traffic))
+        .await;
+    let first = app.traffic.row(0).unwrap().clone();
+    let spilled = async {
+        while app.source.store.get_detail(ExchangeId(first.id)).is_some() {
+            sleep(Duration::from_millis(5)).await;
+        }
+    };
+    timeout(LIMIT, spilled).await.expect("no pasó a disco");
+
+    app.traffic.select(first.id);
+    let detail = app.detail().await.unwrap();
+    assert!(detail.request.headers.contains("content-length: 4"));
+    assert!(detail.response.headers.contains("x-test: si"));
+    assert_eq!(detail.request.body.text, "hola");
+    assert_eq!(detail.response.body.text, "ok");
+    assert_eq!(detail.response.body.extent, Extent::Full);
+    let read = app.source.content(&first).await.unwrap();
+    assert_eq!((&read.row, &read.content[1].body[..]), (&first, &b"ok"[..]));
+    assert!(read.content.iter().all(|content| !content.incomplete));
+    assert_eq!(app.source.discarded(), Discarded::default());
+
+    // Se van los más antiguos, menos el que se está mirando.
+    app.source.protect(&[first.id]);
+    for n in 2..30 {
+        get(app.address, origin, &format!("/{n}")).await;
+    }
+    let gone = app.source.discarded().over_limit;
+    assert!(gone >= 3, "{gone}");
+    app.poll_until(|traffic| traffic.row(1).is_some_and(|row| row.id > gone))
+        .await;
+    assert_eq!(app.traffic.row(0), Some(&first));
+    assert!(app.detail().await.is_some());
+}
+
 /// Un replay sigue en marcha aunque se vacíe la captura. Lo que haga después no está en ella, pero
 /// gasta ids.
 #[tokio::test]
@@ -453,7 +504,10 @@ async fn a_forgotten_replay_does_not_push_out_any_row() {
 async fn lagging_behind_recovers_the_state_of_the_store() {
     let mut app = App::start("lagged", 50).await;
     let (origin, _task) = origin(response("200 OK", b"ok")).await;
-    // Dos eventos por petición: más de los 1024 que guarda el canal.
+    // La tabla ya la tiene: se tiene que ir aunque se pierda el aviso de que se descartó.
+    get(app.address, origin, "/vista").await;
+    app.poll_until(finished).await;
+    // Más de los 1024 eventos que guarda el canal: como poco, dos por petición.
     for n in 0..600 {
         get(app.address, origin, &format!("/{n}")).await;
     }
@@ -548,13 +602,13 @@ async fn resuming_reads_captures_even_if_the_events_were_already_drained() {
         get(app.address, origin, path).await;
         app.poll();
     }
-    assert_eq!(app.paths(), ["/primera"]);
+    // Ya no se puede abrir, así que se va aunque la tabla esté en pausa.
+    assert!(app.paths().is_empty());
     assert!(app.source.events.is_empty());
     app.traffic.toggle_pause(&mut app.source);
     app.poll_until(|traffic| traffic.len() == 2 && finished(traffic))
         .await;
     assert_eq!(app.paths(), ["/segunda", "/tercera"]);
-    assert!(app.traffic.selected().is_none());
 
     app.traffic.toggle_pause(&mut app.source);
     get(app.address, origin, "/borrada").await;
@@ -625,7 +679,7 @@ async fn websocket_messages_are_shown_while_it_is_open() {
     app.poll_until(|traffic| traffic.row(0).is_some_and(|row| row.bytes == 3))
         .await;
     // Sin mensajes nuevos no hay nada que volver a dibujar.
-    assert!(app.source.poll().is_empty());
+    assert!(app.source.poll().rows.is_empty());
 
     origin.write_all(b"\x88\x02\x03\xe8").await.unwrap();
     client.write_all(b"\x88\x82\0\0\0\0\x03\xe8").await.unwrap();

@@ -2,7 +2,10 @@
 #[cfg(test)]
 mod tests;
 
-use std::{collections::BTreeMap, mem};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    mem,
+};
 
 use proxy_core::{
     CaptureEvent, CaptureStore, CapturedBody, ExchangeId, ExchangeSummary, Header, Scheme,
@@ -10,8 +13,9 @@ use proxy_core::{
 use tokio::sync::broadcast::{Receiver, error::TryRecvError};
 
 use crate::traffic::{
-    BODY_LIMIT, Content, ContentFuture, DetailFuture, Exchange, ExchangeState, MessagesFuture,
-    StreamKind, TrafficSource, UiBody, UiExchangeDetail, UiExchangeSummary, UiMessage,
+    BODY_LIMIT, Changes, Content, ContentFuture, DetailFuture, Discarded, Exchange, ExchangeState,
+    MessagesFuture, StreamKind, TrafficSource, UiBody, UiExchangeDetail, UiExchangeSummary,
+    UiMessage,
 };
 
 /// Eventos que se procesan de una vez, para que una ráfaga no detenga el hilo de UI.
@@ -21,7 +25,10 @@ pub struct Capture {
     store: CaptureStore,
     events: Receiver<CaptureEvent>,
     /// Lo que ya estaba en el store al suscribirse y aún no se ha entregado.
-    snapshot: Vec<UiExchangeSummary>,
+    snapshot: Changes,
+    /// Ids de los que se han entregado y siguen en el store, para saber cuáles faltan en una lista
+    /// nueva si se pierde el aviso de que se descartaron.
+    listed: BTreeSet<u64>,
     /// Los anteriores se descartaron al limpiar.
     first_id: ExchangeId,
     /// Lo último que se entregó de los que siguen en curso, por id. El store no avisa de que ha
@@ -34,7 +41,8 @@ impl Capture {
         let mut capture = Self {
             events: store.subscribe(),
             store,
-            snapshot: Vec::new(),
+            snapshot: Changes::default(),
+            listed: BTreeSet::new(),
             first_id: ExchangeId(0),
             open: BTreeMap::new(),
         };
@@ -71,11 +79,16 @@ impl TrafficSource for Capture {
     fn resync(&mut self) {
         self.events = self.store.subscribe();
         self.open.clear();
-        self.snapshot = self.store.list_summaries().into_iter().map(row).collect();
+        let rows: Vec<_> = self.store.list_summaries().into_iter().map(row).collect();
+        let kept = rows.iter().map(|row| row.id).collect();
+        let before = mem::replace(&mut self.listed, kept);
+        // Lo que faltaba por entregar se sustituye, pero lo que ya se sabía descartado no.
+        self.snapshot.gone.extend(before.difference(&self.listed));
+        self.snapshot.rows = rows;
     }
 
-    fn poll(&mut self) -> Vec<UiExchangeSummary> {
-        let mut rows = mem::take(&mut self.snapshot);
+    fn poll(&mut self) -> Changes {
+        let mut changes = mem::take(&mut self.snapshot);
         for _ in 0..BATCH {
             match self.events.try_recv() {
                 Ok(
@@ -85,25 +98,42 @@ impl TrafficSource for Capture {
                 ) => {
                     // Los que estaban en curso al limpiar todavía avisan de que han terminado.
                     if summary.id >= self.first_id {
-                        rows.push(row(summary));
+                        self.listed.insert(summary.id.0);
+                        changes.rows.push(row(summary));
+                    }
+                }
+                Ok(CaptureEvent::Discarded(ids)) => {
+                    for ExchangeId(id) in ids {
+                        self.listed.remove(&id);
+                        changes.gone.push(id);
                     }
                 }
                 Err(TryRecvError::Lagged(_)) => {
                     self.resync();
-                    rows.append(&mut self.snapshot);
+                    changes.rows.append(&mut self.snapshot.rows);
+                    changes.gone.append(&mut self.snapshot.gone);
                 }
                 Err(TryRecvError::Empty | TryRecvError::Closed) => break,
             }
         }
-        self.follow(&mut rows);
-        rows
+        self.follow(&mut changes.rows);
+        changes
+    }
+
+    fn protect(&self, ids: &[u64]) {
+        let ids: Vec<_> = ids.iter().copied().map(ExchangeId).collect();
+        self.store.protect(&ids);
+    }
+
+    fn discarded(&self) -> Discarded {
+        self.store.discarded()
     }
 
     fn detail(&self, row: &UiExchangeSummary) -> DetailFuture {
         let store = self.store.clone();
         let id = ExchangeId(row.id);
         Box::pin(async move {
-            let detail = store.get_detail(id)?;
+            let detail = store.load_detail(id).await?;
             Some(UiExchangeDetail {
                 request: message(&detail.request_headers, &detail.request_body).await,
                 response: message(&detail.response_headers, &detail.response_body).await,
@@ -115,7 +145,7 @@ impl TrafficSource for Capture {
         let store = self.store.clone();
         let id = ExchangeId(row.id);
         Box::pin(async move {
-            let detail = store.get_detail(id)?;
+            let detail = store.load_detail(id).await?;
             let mut request = content(&detail.request_headers, &detail.request_body).await;
             // Todavía se está enviando. Que no haya una respuesta ya lo dice el estado.
             request.incomplete |= detail.request_body.is_pending();
@@ -138,8 +168,9 @@ impl TrafficSource for Capture {
     fn stream_messages(&self, row: &UiExchangeSummary, from: u64) -> MessagesFuture {
         let store = self.store.clone();
         let id = ExchangeId(row.id);
-        // Copiar los mensajes de un stream con mucho tráfico puede llevar milisegundos.
-        Box::pin(async move { store.get_messages(id, from) })
+        // Copiar los mensajes de un stream con mucho tráfico puede llevar milisegundos, y leerlos de
+        // disco, más.
+        Box::pin(async move { store.load_messages(id, from).await })
     }
 
     fn clear(&mut self) {

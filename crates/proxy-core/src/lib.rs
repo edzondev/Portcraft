@@ -68,9 +68,9 @@ use tokio_rustls::TlsAcceptor;
 
 pub use ca::CertificateAuthority;
 pub use capture::{
-    BodyPolicy, CaptureConfig, CaptureEvent, CaptureStore, CapturedBody, Direction, ExchangeDetail,
-    ExchangeId, ExchangeState, ExchangeSummary, Header, MessageKind, Protocol, REDACTED, Scheme,
-    StreamKind, StreamMessage, StreamMessages,
+    BodyPolicy, CaptureConfig, CaptureEvent, CaptureStore, CapturedBody, Direction, Discarded,
+    ExchangeDetail, ExchangeId, ExchangeState, ExchangeSummary, Header, MessageKind, Protocol,
+    REDACTED, Scheme, StreamKind, StreamMessage, StreamMessages,
 };
 use forward::{Forwarder, ResponseBody, Target, Tunnel};
 use origin::{Dialed, Purpose};

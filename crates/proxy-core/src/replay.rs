@@ -332,7 +332,7 @@ impl ReplayRequest {
     ///
     /// Es la petición que recibió el origen, con [`REDACTED`] donde la captura tapó algo.
     pub async fn new(captures: &CaptureStore, id: ExchangeId) -> Option<Self> {
-        let detail = captures.get_detail(id)?;
+        let detail = captures.load_detail(id).await?;
         let to_receiver = captures.went_to_receiver(id)?;
         let format = captures.request_format(id)?;
         let summary = detail.summary;

@@ -477,7 +477,7 @@ async fn secure_streams_are_captured_live_after_the_user_accepts_and_close_clean
     );
     let (chat, feed) = (captured[0].id, captured[1].id);
     // Lo mismo, como lo enseña la tabla de Studio.
-    let shown = Capture::new(app.captures.clone()).poll();
+    let shown = Capture::new(app.captures.clone()).poll().rows;
     let shown: Vec<_> = shown
         .iter()
         .map(|row| (row.protocol(), row.url()))
