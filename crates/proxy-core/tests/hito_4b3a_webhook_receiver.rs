@@ -137,6 +137,7 @@ async fn answers_200_and_captures_with_secrets_hidden() {
         assert_eq!(status(&received), 200, "{received}");
 
         let summary = ended(&mut events).await;
+        assert!(summary.webhook);
         assert_eq!(summary.state, ExchangeState::Completed);
         assert_eq!(summary.method, "POST");
         assert_eq!(summary.scheme, Scheme::Http);

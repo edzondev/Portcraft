@@ -1,6 +1,6 @@
 //! Repetir una petición: el formulario en el que se revisa y cómo acabó la última.
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 use std::{mem, ops::Range};
 

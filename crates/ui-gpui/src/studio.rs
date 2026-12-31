@@ -5,6 +5,7 @@ mod inspector;
 mod motion;
 mod replay;
 mod sidebar;
+mod webhooks;
 use gpui::{Animation, AnimationExt, StyleRefinement};
 use icons::glyph;
 use motion::{Glide, Tween};
@@ -34,6 +35,7 @@ use crate::{
 use diff::Comparison;
 use inspector::{Inspector, Messages, Tab, Tabs};
 use replay::{Form, Replay};
+use webhooks::Webhooks;
 
 /// Agrupa los cambios del tráfico: como mucho se redibuja una vez por intervalo.
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -207,6 +209,8 @@ pub struct Studio {
     /// Falta si no hay un proxy en marcha.
     https: Option<Https>,
     /// Igual que `https`.
+    webhooks: Option<Webhooks>,
+    /// Igual que `https`.
     replays: Option<Replays>,
     warning: Option<String>,
     feed: Feed,
@@ -269,7 +273,7 @@ impl Studio {
                     Err(io::Error::other("the proxy thread stopped unexpectedly"))
                 });
                 if view
-                    .update(cx, |this, cx| this.started(started, cx))
+                    .update_in(cx, |this, window, cx| this.started(started, window, cx))
                     .is_err()
                 {
                     return;
@@ -290,6 +294,7 @@ impl Studio {
             #[cfg(windows)]
             system: None,
             https: None,
+            webhooks: None,
             replays: None,
             warning,
             feed: Feed::Starting,
@@ -329,7 +334,12 @@ impl Studio {
         studio
     }
 
-    fn started(&mut self, started: io::Result<proxy::Listening>, cx: &mut Context<Self>) {
+    fn started(
+        &mut self,
+        started: io::Result<proxy::Listening>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.feed = match started {
             Ok(proxy) => {
                 #[cfg(windows)]
@@ -345,6 +355,7 @@ impl Studio {
                     status: https::Status::default(),
                     pending: None,
                 });
+                self.webhooks = Some(Webhooks::new(proxy.webhooks, window, cx));
                 self.replays = Some(proxy.replays);
                 self.traffic.limit = proxy.captures.max_entries();
                 Feed::Live {

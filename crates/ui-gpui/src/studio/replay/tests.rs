@@ -76,16 +76,16 @@ fn headers_are_read_as_they_are_shown() {
 }
 
 /// Lo mismo que abre `main`, con otro puerto y sin buscar la CA de quien lanza el test.
-struct App<'a> {
-    studio: Entity<Studio>,
-    cx: &'a mut VisualTestContext,
+pub struct App<'a> {
+    pub studio: Entity<Studio>,
+    pub cx: &'a mut VisualTestContext,
     /// El del cliente y los orígenes.
-    runtime: Runtime,
-    proxy: ProxyThread,
+    pub runtime: Runtime,
+    pub proxy: ProxyThread,
 }
 
 impl<'a> App<'a> {
-    fn open(cx: &'a mut TestAppContext) -> Self {
+    pub fn open(cx: &'a mut TestAppContext) -> Self {
         // El proxy y los replays despiertan a Studio desde sus hilos.
         cx.executor().allow_parking();
         cx.update(gpui_component::init);
@@ -110,23 +110,23 @@ impl<'a> App<'a> {
     }
 
     /// GPUI no cierra la ventana al acabar el test, y la captura no se borra mientras Studio la tenga.
-    fn close(self) {
+    pub fn close(self) {
         drop(self.studio);
         self.cx.update(|window, _| window.remove_window());
         self.runtime.block_on(self.proxy.stop()).unwrap();
     }
 
-    fn wait<T>(&self, action: impl Future<Output = T>) -> T {
+    pub fn wait<T>(&self, action: impl Future<Output = T>) -> T {
         let action = async { timeout(LIMIT, action).await };
         self.runtime.block_on(action).expect("no terminó")
     }
 
-    fn read<T>(&self, read: impl FnOnce(&Studio) -> T) -> T {
+    pub fn read<T>(&self, read: impl FnOnce(&Studio) -> T) -> T {
         self.studio.read_with(self.cx, |studio, _| read(studio))
     }
 
     /// Deja trabajar a Studio hasta que haya algo.
-    fn until<T>(&mut self, what: &str, mut find: impl FnMut(&mut Self) -> Option<T>) -> T {
+    pub fn until<T>(&mut self, what: &str, mut find: impl FnMut(&mut Self) -> Option<T>) -> T {
         let start = Instant::now();
         loop {
             if let Some(found) = find(self) {
@@ -140,24 +140,24 @@ impl<'a> App<'a> {
     }
 
     /// Dónde se ve un botón, si se ve.
-    fn button(&mut self, label: &'static str) -> Option<Bounds<Pixels>> {
+    pub fn button(&mut self, label: &'static str) -> Option<Bounds<Pixels>> {
         self.cx.debug_bounds(label)
     }
 
     /// Hace clic en un botón en cuanto se ve.
-    fn click(&mut self, label: &'static str) {
+    pub fn click(&mut self, label: &'static str) {
         let button = self.until(label, |app| app.button(label));
         self.cx.simulate_click(button.center(), Modifiers::none());
     }
 
-    fn origin(&self) -> (TcpListener, String) {
+    pub fn origin(&self) -> (TcpListener, String) {
         let listener = self.wait(TcpListener::bind(LOOPBACK)).unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         (listener, url)
     }
 
     /// La siguiente petición que recibe un origen, y dónde contestarla.
-    fn receive(&self, origin: &TcpListener) -> (String, TcpStream) {
+    pub fn receive(&self, origin: &TcpListener) -> (String, TcpStream) {
         self.wait(async {
             let (mut stream, _) = origin.accept().await.unwrap();
             let mut request = Vec::new();
@@ -168,14 +168,14 @@ impl<'a> App<'a> {
         })
     }
 
-    fn answer(&self, mut stream: TcpStream, status: &str) {
+    pub fn answer(&self, mut stream: TcpStream, status: &str) {
         let response =
             format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         self.wait(stream.write_all(response.as_bytes())).unwrap();
     }
 
     /// Envía una petición por el proxy. Devuelve la conexión del cliente.
-    fn send(&mut self, url: &str, headers: &str) -> TcpStream {
+    pub fn send(&mut self, url: &str, headers: &str) -> TcpStream {
         let proxy = self.until("el proxy", |app| {
             app.read(|studio| match studio.feed {
                 Feed::Live { address, .. } => address,
@@ -198,7 +198,7 @@ impl<'a> App<'a> {
     }
 
     /// Abre una petición y el formulario para repetirla.
-    fn edit(&mut self, id: u64) -> Entity<Form> {
+    pub fn edit(&mut self, id: u64) -> Entity<Form> {
         let studio = self.studio.clone();
         studio.update_in(self.cx, |studio, window, cx| studio.inspect(id, window, cx));
         self.click("Replay");

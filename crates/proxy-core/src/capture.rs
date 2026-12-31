@@ -217,6 +217,8 @@ pub struct ExchangeSummary {
     pub state: ExchangeState,
     /// El intercambio que repite. Falta si la petición la envió un cliente.
     pub replay_of: Option<ExchangeId>,
+    /// Si entró por un [`WebhookReceiver`](crate::WebhookReceiver), y no por el proxy.
+    pub webhook: bool,
 }
 
 /// Cabecera capturada. El nombre está en minúsculas y los bytes que no son UTF-8 aparecen como `�`.
@@ -397,6 +399,26 @@ impl CaptureStore {
         host: &HeaderValue,
         replay_of: Option<ExchangeId>,
     ) -> Arc<Exchange> {
+        self.register(request, scheme, host, replay_of, false)
+    }
+
+    /// Como [`CaptureStore::begin`], para una petición que llega al receptor de webhooks.
+    pub(crate) fn begin_webhook<B>(
+        &self,
+        request: &Request<B>,
+        host: &HeaderValue,
+    ) -> Arc<Exchange> {
+        self.register(request, Scheme::Http, host, None, true)
+    }
+
+    fn register<B>(
+        &self,
+        request: &Request<B>,
+        scheme: Scheme,
+        host: &HeaderValue,
+        replay_of: Option<ExchangeId>,
+        webhook: bool,
+    ) -> Arc<Exchange> {
         let path = request
             .uri()
             .path_and_query()
@@ -429,6 +451,7 @@ impl CaptureStore {
             response_size: 0,
             state: ExchangeState::InProgress,
             replay_of,
+            webhook,
         };
         let entry = Arc::new(Mutex::new(Entry {
             detail: ExchangeDetail {

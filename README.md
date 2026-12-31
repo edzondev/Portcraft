@@ -30,6 +30,15 @@ La aplicación empieza sin la CA y nunca la instala por su cuenta. «Enable HTTP
 
 «Compare» enseña las diferencias entre las cabeceras y los cuerpos de dos peticiones cualesquiera: elige cada una con un clic en la tabla.
 
+## Recibir webhooks
+
+«Receive webhooks», en la barra lateral, abre un receptor en el puerto que elijas (9091 por defecto). Solo escucha en este equipo, en `127.0.0.1` y `::1`: para que le llegue un webhook de Internet hace falta un túnel. No necesita que nada pase por el proxy.
+
+- **Qué hace con ellos.** Los captura y responde 200. Si indicas un destino, por ejemplo `localhost:3000/api/webhooks`, los entrega ahí y devuelve su respuesta. El destino tiene que ser un servidor de este equipo.
+- **Qué acepta.** Peticiones `POST` con JSON o un formulario. Las demás se rechazan, pero también aparecen en la tabla.
+- **Cuáles son webhooks.** Los que entran por el receptor, sea cual sea su ruta. Una petición a `/api/webhooks/…` que pasa por el proxy es tráfico normal.
+- **Cómo repetirlos.** Con «Replay», como cualquier otra petición. Vuelven a entrar por el receptor, así que tiene que estar activado.
+
 ## Requisitos
 
 - Windows 10/11 x64

@@ -242,6 +242,14 @@ impl Studio {
                     self.scope_item(Scope::App(name.clone()), name.clone(), "app", *n, cx)
                 }));
         }
+        if self.webhooks.is_some() || !t.hooks.is_empty() {
+            list = list
+                .child(heading("Webhooks").mt(px(16.)))
+                .children(self.webhooks.as_ref().map(|hooks| self.receiver(hooks, cx)))
+                .children(t.hooks.iter().map(|(path, n)| {
+                    self.scope_item(Scope::Hook(path.clone()), path.clone(), "hook", *n, cx)
+                }));
+        }
         let mut domains = t.domains.iter().collect::<Vec<_>>();
         domains.sort_by_key(|(name, _)| name.as_str() != "localhost");
         list = list
@@ -250,18 +258,6 @@ impl Studio {
             .children(domains.into_iter().map(|(name, n)| {
                 self.scope_item(Scope::Domain(name.clone()), name.clone(), "globe", *n, cx)
             }));
-        if !t.hooks.is_empty() {
-            list = list
-                .child(heading("Webhooks").mt(px(16.)))
-                .children(t.hooks.iter().map(|(name, n)| {
-                    let label = match name.as_str() {
-                        "stripe" => "Stripe",
-                        "github" => "GitHub",
-                        other => other,
-                    };
-                    self.scope_item(Scope::Hook(name.clone()), label.to_owned(), "hook", *n, cx)
-                }));
-        }
         #[cfg(windows)]
         let list = list.when_some(self.system.as_ref(), |list, system| {
             let (label, color) = match (system.pending, system.active) {

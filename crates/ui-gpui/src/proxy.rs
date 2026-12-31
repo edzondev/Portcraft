@@ -15,7 +15,7 @@ use std::sync::{
 };
 use tokio::{runtime, sync::oneshot};
 
-use crate::{https, replay::Replays};
+use crate::{https, replay::Replays, webhooks};
 
 pub const ADDRESS: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9090);
 
@@ -37,6 +37,7 @@ pub struct Listening {
     pub captures: CaptureStore,
     pub replays: Replays,
     pub https: https::Control,
+    pub webhooks: webhooks::Control,
     #[cfg(windows)]
     pub system: SystemControl,
 }
@@ -128,6 +129,10 @@ fn run(
             tokio::task::spawn_blocking(move || serve_system_proxy(port, commands, &closing))
         };
         let (https, requests) = https::channel();
+        let (webhooks, orders) = webhooks::channel();
+        let captures = proxy.captures().clone();
+        // Fuera de `serve`, que se descarta al cerrar, para detenerlo con el resto.
+        let mut receiver = None;
         let replays = ReplayConfig {
             extra_origin_roots: setup.origin_roots.clone(),
             ..ReplayConfig::default()
@@ -137,6 +142,7 @@ fn run(
             captures: proxy.captures().clone(),
             replays: Replays::new(proxy.captures().clone(), replays),
             https,
+            webhooks,
             #[cfg(windows)]
             system: SystemControl(control.clone()),
         }));
@@ -145,6 +151,7 @@ fn run(
         let start = tokio::select! {
             start = stopping => start.unwrap_or_else(|_| Instant::now()),
             never = https::serve(&mut proxy, setup, requests) => match never {},
+            never = webhooks::serve(&mut receiver, captures, orders) => match never {},
         };
         shutdown_start = Some(start);
         #[cfg(windows)]
@@ -157,8 +164,13 @@ fn run(
         let restored = Ok(());
 
         // Una conexión infinita podría agotar los dos segundos de gracia de
-        // proxy-core. Darle tiempo para soltar el listener y drenar las cortas.
-        let closed = tokio::time::timeout(proxy_budget(start.elapsed()), proxy.shutdown())
+        // proxy-core. Darle tiempo para soltar el listener y drenar las cortas. El receptor se detiene
+        // a la vez, dentro del mismo plazo.
+        let closing = async {
+            let (proxy, webhooks) = tokio::join!(proxy.shutdown(), webhooks::stop(&mut receiver));
+            proxy.and(webhooks)
+        };
+        let closed = tokio::time::timeout(proxy_budget(start.elapsed()), closing)
             .await
             .unwrap_or(Ok(()));
         restored.and(closed)

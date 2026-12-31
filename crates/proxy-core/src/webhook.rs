@@ -36,7 +36,7 @@ use tokio::{
 
 use crate::{
     ACCEPT_RETRY, SHUTDOWN_GRACE,
-    capture::{CaptureStore, Scheme, Side, Tap},
+    capture::{CaptureStore, Side, Tap},
     close, error_chain, http1_server,
     replay::Chunks,
     serve_http1,
@@ -516,7 +516,7 @@ async fn receive(
     let config = &connection.config;
     let exchange = connection
         .captures
-        .begin(&request, Scheme::Http, &connection.host, None);
+        .begin_webhook(&request, &connection.host);
     let (parts, body) = request.into_parts();
     let format = webhook_format(&parts);
     // La captura ya tiene las cabeceras originales, que son también las que recibe el destino.

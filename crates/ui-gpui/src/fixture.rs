@@ -257,6 +257,7 @@ impl Fixture {
                     state: ExchangeState::Completed,
                     // El pedido que se aceptó repite el que se rechazó ocho filas antes.
                     replay_of: (path == "/v1/orders" && status == 201).then(|| id - 8),
+                    from_webhook: matches!(path.as_str(), "/api/webhooks/stripe" | "/hooks/github"),
                     path,
                 }
             })
