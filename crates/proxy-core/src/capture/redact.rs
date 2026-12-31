@@ -82,6 +82,9 @@ fn percent_decode(mut text: &[u8]) -> Vec<u8> {
     decoded
 }
 
+/// Una de las dos funciones que siguen.
+type NextChar = fn(&[u8]) -> Option<(u8, &[u8])>;
+
 /// Primer carácter de un texto con escapes `%XX`, y lo que lo sigue. `None` si está a medias.
 ///
 /// Un `%` sin dos dígitos hexadecimales detrás se queda como está y no se lleva lo que lo sigue.
@@ -469,7 +472,7 @@ impl Masker {
     }
 
     /// Añade un byte al nombre. `next` separa el primer carácter según el formato.
-    fn push_name(&mut self, byte: u8, next: fn(&[u8]) -> Option<(u8, &[u8])>) {
+    fn push_name(&mut self, byte: u8, next: NextChar) {
         // Se guarda un carácter más de los que caben para saber que el nombre se pasó.
         if self.name.len() > MAX_NAME {
             return;
