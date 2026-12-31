@@ -7,11 +7,14 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+# Con `ring`, para comprobar que un origen acepta un WebSocket; rcgen ya trae los dos.
+base64 = { version = "0.23", default-features = false, features = ["alloc"] }
 futures-util.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 rcgen.workspace = true
+ring = { version = "0.17", default-features = false }
 rusqlite.workspace = true
 rustls.workspace = true
 rustls-native-certs.workspace = true

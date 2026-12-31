@@ -208,10 +208,14 @@ impl UiBody {
     }
 }
 
+pub(crate) fn is_binary(bytes: &[u8]) -> bool {
+    let binary = |byte: &u8| byte.is_ascii_control() && !matches!(byte, b'\t' | b'\n' | b'\r');
+    bytes.iter().any(binary)
+}
+
 /// `None` si no es texto. Otras codificaciones, como Latin-1, se muestran con `�`.
 pub(crate) fn decode(bytes: &[u8], cut: bool) -> Option<String> {
-    let binary = |byte: &u8| byte.is_ascii_control() && !matches!(byte, b'\t' | b'\n' | b'\r');
-    if bytes.iter().any(binary) {
+    if is_binary(bytes) {
         return None;
     }
     // El corte puede caer en mitad de un carácter: ese no es un byte inválido del cuerpo.

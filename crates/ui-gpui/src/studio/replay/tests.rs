@@ -214,7 +214,8 @@ impl<'a> App<'a> {
 fn clearing_forgets_what_was_completed_for_a_replay_in_progress(cx: &mut TestAppContext) {
     let mut app = App::open(cx);
     let (origin, url) = app.origin();
-    for stopped in [false, true] {
+    // Lo paran, o responde con una redirección que alguien tendría que confirmar o que se sigue.
+    for redirect in [None, Some("http://localhost:1/"), Some("/otra")] {
         let form = app.complete(&origin, &url).1.downgrade();
         app.click("Send");
         let (request, stream) = app.receive(&origin);
@@ -224,17 +225,26 @@ fn clearing_forgets_what_was_completed_for_a_replay_in_progress(cx: &mut TestApp
         // Lo único que se puede hacer con él es pararlo.
         assert!(app.button("Stop").is_some());
         assert!(form.upgrade().is_none());
-        if stopped {
-            app.click("Stop");
-        } else {
-            app.answer(
-                stream,
-                "307 Temporary Redirect\r\nLocation: http://localhost:1/",
-            );
+        match redirect {
+            None => app.click("Stop"),
+            Some(location) => {
+                let status = format!("307 Temporary Redirect\r\nLocation: {location}");
+                app.answer(stream, &status);
+            }
+        }
+        if redirect == Some("/otra") {
+            let (request, stream) = app.receive(&origin);
+            assert!(request.starts_with("POST /otra HTTP/1.1\r\n"), "{request}");
+            assert!(app.button("Stop").is_some());
+            app.answer(stream, "200 OK");
         }
         app.until("el final del replay", |app| {
             app.read(|studio| (!studio.replaying()).then_some(()))
         });
+        // Tampoco vuelve a la tabla, ni ahora ni con lo que se lea después.
+        app.cx.executor().advance_clock(POLL_INTERVAL);
+        app.cx.run_until_parked();
+        assert_eq!(app.read(|studio| studio.traffic.len()), 0);
         for label in ["Edit again", "Review redirect", "Dismiss"] {
             assert!(app.button(label).is_none(), "{label}");
         }

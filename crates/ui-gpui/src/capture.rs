@@ -22,8 +22,8 @@ pub struct Capture {
     events: Receiver<CaptureEvent>,
     /// Lo que ya estaba en el store al suscribirse y aún no se ha entregado.
     snapshot: Vec<UiExchangeSummary>,
-    /// Los intercambios desde este id todavía no han llegado a la interfaz.
-    next_id: u64,
+    /// Los anteriores se descartaron al limpiar.
+    first_id: ExchangeId,
     /// Lo último que se entregó de los que siguen en curso, por id. El store no avisa de que ha
     /// empezado una respuesta ni de cada mensaje de un stream.
     open: BTreeMap<u64, UiExchangeSummary>,
@@ -35,7 +35,7 @@ impl Capture {
             events: store.subscribe(),
             store,
             snapshot: Vec::new(),
-            next_id: 0,
+            first_id: ExchangeId(0),
             open: BTreeMap::new(),
         };
         capture.resync();
@@ -72,22 +72,19 @@ impl TrafficSource for Capture {
         self.events = self.store.subscribe();
         self.open.clear();
         self.snapshot = self.store.list_summaries().into_iter().map(row).collect();
-        if let Some(last) = self.snapshot.last() {
-            self.next_id = self.next_id.max(last.id.saturating_add(1));
-        }
     }
 
     fn poll(&mut self) -> Vec<UiExchangeSummary> {
         let mut rows = mem::take(&mut self.snapshot);
         for _ in 0..BATCH {
             match self.events.try_recv() {
-                Ok(CaptureEvent::Started(summary)) => {
-                    self.next_id = self.next_id.max(summary.id.0.saturating_add(1));
-                    rows.push(row(summary));
-                }
-                Ok(CaptureEvent::Completed(summary) | CaptureEvent::Failed(summary)) => {
-                    // Si no se entregó su `Started`, es de antes de limpiar y no debe reaparecer.
-                    if summary.id.0 < self.next_id {
+                Ok(
+                    CaptureEvent::Started(summary)
+                    | CaptureEvent::Completed(summary)
+                    | CaptureEvent::Failed(summary),
+                ) => {
+                    // Los que estaban en curso al limpiar todavía avisan de que han terminado.
+                    if summary.id >= self.first_id {
                         rows.push(row(summary));
                     }
                 }
@@ -143,7 +140,7 @@ impl TrafficSource for Capture {
     }
 
     fn clear(&mut self) {
-        self.store.clear();
+        self.first_id = self.store.clear();
         // Descarta también los eventos pendientes de lo que se acaba de borrar.
         self.resync();
     }

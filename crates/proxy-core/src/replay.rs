@@ -30,12 +30,15 @@ use url::Url;
 use crate::{
     CaptureStore, CapturedBody, ExchangeId, Header, Protocol, ProxyConfig, REDACTED, Scheme,
     capture::{Exchange, Source, remove_credentials, to_usize},
-    forward::{Forwarder, Target, host_header, opens_websocket, prepare},
-    tls::{normalize_host, origin_config},
+    forward::{Forwarder, Target, check_handshake, host_header, opens_websocket, prepare},
+    tls::origin_config,
 };
 
 /// Las que siguen los navegadores son 20; quien depura una petición quiere saberlo antes.
 const MAX_REDIRECTS: usize = 10;
+/// Muchas más de las que suele admitir un servidor, y muchas menos de las que llenan un `HeaderMap`:
+/// lleno, hace panic al añadirle otra, y hyper añade las suyas después de todo lo que se compruebe aquí.
+const MAX_HEADERS: usize = 1000;
 /// Parte del cuerpo que se entrega de una vez.
 const CHUNK_SIZE: usize = 64 * 1024;
 /// Margen para soltar la petición cuando ya no hace falta. Es de sobra, salvo que el origen conteste
@@ -131,7 +134,7 @@ impl Error for ReplayError {}
 #[derive(Debug)]
 pub struct Replayed {
     /// El intercambio que se puede comparar con el original. Las redirecciones que se siguieron están
-    /// en otros posteriores, también enlazados al original.
+    /// en otros posteriores, también enlazados al original. Si se vació la captura, no está en ella.
     pub exchange: ExchangeId,
     /// Redirección que falta por seguir, porque sale de su origen o porque ya van demasiadas. Se
     /// puede enviar con [`replay`] cuando alguien la confirme.
@@ -150,6 +153,8 @@ pub struct Replayed {
 ///
 /// Sigue como mucho diez redirecciones, y solo dentro del mismo origen. No guarda cookies entre una y
 /// otra. Necesita un runtime de Tokio.
+///
+/// [`CaptureStore::clear`] no la detiene, pero desde entonces ya no captura nada.
 pub async fn replay(
     captures: &CaptureStore,
     config: &ReplayConfig,
@@ -217,6 +222,7 @@ async fn receive(
     idle_timeout: Duration,
     stopping: &mut watch::Receiver<()>,
 ) -> Option<response::Parts> {
+    let requested = message.headers().clone();
     let sent = select! {
         sent = forwarder.send(message, &exchange) => sent.map_err(|(_, reason)| reason),
         _ = stopping.changed() => Err(STOPPED.to_owned()),
@@ -229,6 +235,11 @@ async fn receive(
         }
     };
     if let Some(websocket) = websocket {
+        // En el proxy lo comprueba el cliente; aquí no hay otro. Al soltar el WebSocket se cierra.
+        if let Err(problem) = check_handshake(&requested, response.headers()) {
+            exchange.finish(Err(problem));
+            return None;
+        }
         // El intercambio acaba con la conversación, sin esperar a que se cierre la conexión.
         drop(exchange);
         websocket.listen(stopping).await;
@@ -364,6 +375,12 @@ impl ReplayRequest {
             return Err(ReplayError::Incomplete(format!(
                 "el valor oculto de la cabecera {}",
                 header.name
+            )));
+        }
+        if self.headers.len() > MAX_HEADERS {
+            return Err(ReplayError::Invalid(format!(
+                "tiene {} cabeceras y no puede llevar más de {MAX_HEADERS}",
+                self.headers.len()
             )));
         }
         let body = self.body.bytes()?;
@@ -607,12 +624,14 @@ impl Destination {
         ReplayError::Invalid(format!("la URL no es válida: {reason}"))
     }
 
+    /// Conserva el punto final del host: el servidor lo recibe en `Host` y puede llevar ese nombre a
+    /// otra aplicación.
     fn origin(&self) -> Origin {
         let Target { scheme, authority } = &self.target;
         let port = authority
             .port_u16()
             .unwrap_or_else(|| self.target.usual_port());
-        (*scheme, normalize_host(authority.host()), port)
+        (*scheme, authority.host().to_ascii_lowercase(), port)
     }
 }
 

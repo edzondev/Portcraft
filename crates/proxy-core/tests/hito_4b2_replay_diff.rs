@@ -14,7 +14,7 @@
 
 use std::{
     convert::Infallible,
-    fs,
+    fmt, fs,
     net::SocketAddr,
     path::{Path, PathBuf},
     pin::Pin,
@@ -32,9 +32,10 @@ use hyper::{
 };
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use proxy_core::{
-    CaptureConfig, CaptureStore, CertificateAuthority, Direction, ExchangeId, ExchangeState,
-    ExchangeSummary, Header, HttpsConfig, MessageKind, Protocol, Proxy, ProxyConfig, REDACTED,
-    ReplayBody, ReplayConfig, ReplayError, ReplayRequest, Replayed, Scheme, StreamKind, replay,
+    CaptureConfig, CaptureEvent, CaptureStore, CertificateAuthority, Direction, ExchangeId,
+    ExchangeState, ExchangeSummary, Header, HttpsConfig, MessageKind, Protocol, Proxy, ProxyConfig,
+    REDACTED, ReplayBody, ReplayConfig, ReplayError, ReplayRequest, Replayed, Scheme, StreamKind,
+    replay,
 };
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
 use rustls::{
@@ -438,7 +439,7 @@ fn reason(summary: &ExchangeSummary) -> &str {
 const SECRET_BODY: &str = r#"{"user":"ana","password":"secreto-cuerpo","token":1234567}"#;
 
 /// Captura una petición con un secreto en cada sitio donde los tapa.
-async fn capture_with_secrets(setup: &Setup, origin: SocketAddr) -> ExchangeId {
+async fn capture_with_secrets(setup: &Setup, origin: impl fmt::Display) -> ExchangeId {
     let head = format!(
         "POST http://{origin}/pedidos?page=2&access_token=secreto-url HTTP/1.1\r\n\
          Host: {origin}\r\nAuthorization: Bearer secreto-cabecera\r\nCookie: sid=secreto-cookie\r\n\
@@ -714,6 +715,52 @@ async fn what_is_not_a_valid_request_is_explained_and_not_sent() {
     origin.assert_quiet();
 }
 
+/// Un `HeaderMap` lleno hace panic al añadirle otra, y al enviar se añaden varias. El formulario
+/// comprueba la petición con cada tecla.
+#[tokio::test]
+async fn too_many_headers_are_explained_and_not_sent() {
+    /// Las que caben en un `HeaderMap`.
+    const FULL: usize = 24_576;
+    let mut origin = Origin::start(|_| ok("")).await;
+    let setup = Setup::start("many_headers").await;
+    let get = setup.capture_get(origin.addr).await;
+    let head = format!("POST http://{0}/ HTTP/1.1\r\nHost: {0}\r\n", origin.addr);
+    let post = setup.capture(&head, "").await;
+    for _ in 0..2 {
+        origin.next().await;
+    }
+    let get = setup.draft(get).await;
+    let websocket = changed(&get, |request| {
+        request.url = format!("ws://{}/", origin.addr)
+    });
+    let with = |request: &ReplayRequest, count| {
+        changed(request, |request| {
+            request.headers = (0..count)
+                .map(|index| Header {
+                    name: format!("x-{index}"),
+                    value: "1".to_owned(),
+                })
+                .collect();
+        })
+    };
+    // Cada una añade unas cuantas: `host`, `content-length` o las de un WebSocket.
+    for draft in [get.clone(), setup.draft(post).await, websocket] {
+        for count in [FULL + 1, FULL, FULL - 1, FULL - 2, 1001] {
+            let request = with(&draft, count);
+            let error = request.check().unwrap_err();
+            assert!(matches!(error, ReplayError::Invalid(_)), "{error:?}");
+            assert_eq!(setup.replay(request).await.unwrap_err(), error);
+        }
+        assert_eq!(with(&draft, 1000).check(), Ok(()));
+    }
+    assert_eq!(setup.store.list_summaries().len(), 2);
+
+    // Son más de las que admite el origen, que es quien tiene que decirlo.
+    let summary = setup.replayed(with(&get, 1000)).await;
+    assert_eq!(summary.status, Some(431));
+    origin.assert_quiet();
+}
+
 #[tokio::test]
 async fn redirects_within_the_origin_are_followed() {
     let mut origin = Origin::start(|request| match request.uri().path() {
@@ -844,6 +891,43 @@ async fn every_change_of_origin_waits_for_confirmation() {
         (seen.uri().path(), &seen.body()[..]),
         ("/vuelta", SECRET_BODY.as_bytes())
     );
+}
+
+/// `localhost.` lleva al mismo servidor, pero el nombre le llega tal cual en `Host` y puede ser el de
+/// otra aplicación.
+#[tokio::test]
+async fn a_final_dot_in_the_host_is_another_origin() {
+    let mut origin = Origin::start(|request| {
+        let host = request.headers()["host"].to_str().unwrap();
+        redirect(307, &format!("http://{}/ruta", host.replace(':', ".:")))
+    })
+    .await;
+    let port = origin.addr.port();
+    let setup = Setup::start("final_dot").await;
+    let id = capture_with_secrets(&setup, format!("localhost:{port}")).await;
+    origin.next().await;
+    let mut request = setup.draft(id).await;
+    complete(&mut request);
+    let destination = format!("http://localhost.:{port}");
+
+    let written = changed(&request, |request| request.url = format!("{destination}/"));
+    assert_eq!(written.other_origin(), Some(destination.clone()));
+    // Las mayúsculas, en cambio, no distinguen nada.
+    let shouted = changed(&request, |request| {
+        request.url = format!("HTTP://LOCALHOST:{port}/");
+    });
+    assert_eq!(shouted.other_origin(), None);
+
+    let replayed = setup.replay(request).await.unwrap();
+    origin.next().await;
+    let next = replayed.redirect.expect("no avisó de la redirección");
+    assert_eq!(next.url, format!("{destination}/ruta"));
+    assert_eq!(next.other_origin(), Some(destination.clone()));
+    assert_eq!(value(&next.headers, "authorization"), None);
+    assert_eq!(value(&next.headers, "cookie"), None);
+    let error = setup.replay(next).await.unwrap_err();
+    assert_eq!(error, ReplayError::OtherHost(destination));
+    origin.assert_quiet();
 }
 
 #[tokio::test]
@@ -1360,6 +1444,51 @@ async fn a_websocket_closed_by_the_origin_ends_the_replay() {
     assert_eq!(summary.stream, Some(StreamKind::WebSocket));
 }
 
+/// Cuando hay un cliente lo comprueba él. En un replay no hay nadie más.
+#[tokio::test]
+async fn a_websocket_that_a_client_would_reject_is_not_listened_to() {
+    const UPGRADE: &str = "Connection: Upgrade\r\nUpgrade: websocket\r\n";
+    let setup = Setup::start("websocket_handshake").await;
+    let origin = TcpListener::bind(LOOPBACK).await.unwrap();
+    let request = rejected_handshake(&setup, &origin).await;
+    for (headers, problem) in [
+        (UPGRADE.to_owned(), "no lleva sec-websocket-accept"),
+        (
+            format!("{UPGRADE}Sec-WebSocket-Accept: AAAAAAAAAAAAAAAAAAAAAAAAAAA=\r\n"),
+            "sec-websocket-accept que no corresponde",
+        ),
+        (
+            "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n".to_owned(),
+            "no lleva «upgrade: websocket»",
+        ),
+    ] {
+        let serving = async {
+            let (mut stream, _) = origin.accept().await.unwrap();
+            read_head(&mut stream).await;
+            // Lo que viene detrás es una conversación de lo más normal: «hola» y un cierre.
+            let response = [
+                format!("HTTP/1.1 101 Switching Protocols\r\n{headers}\r\n").as_bytes(),
+                b"\x81\x04hola\x88\x02\x03\xe8",
+            ]
+            .concat();
+            stream.write_all(&response).await.unwrap();
+            // La conexión se cierra sin decir nada. Con datos por leer, Windows la corta.
+            let mut received = Vec::new();
+            let _ = stream.read_to_end(&mut received).await;
+            assert_eq!(received, b"", "{headers}");
+        };
+        let (summary, ()) = timeout(LIMIT, async {
+            tokio::join!(setup.replayed(request.clone()), serving)
+        })
+        .await
+        .expect("no se cerró");
+        assert!(reason(&summary).contains(problem), "{summary:?}");
+        assert_eq!(summary.status, Some(101));
+        let messages = setup.store.get_messages(summary.id, 0).unwrap();
+        assert!(messages.messages.is_empty(), "{messages:?}");
+    }
+}
+
 #[tokio::test]
 async fn an_http2_request_is_repeated_over_http1() {
     let (ca, acceptor) = origin_tls();
@@ -1489,6 +1618,108 @@ async fn a_replay_can_be_stopped_or_abandoned_at_any_time() {
             assert_eq!(summary.replay_of, Some(id));
         }
     }
+}
+
+/// Lee una petición de [`capture_with_secrets`] sin llevarse nada más.
+async fn read_with_secrets(stream: &mut TcpStream) -> String {
+    let head = read_head(stream).await;
+    let mut body = [0; SECRET_BODY.len()];
+    stream.read_exact(&mut body).await.unwrap();
+    assert_eq!(body, SECRET_BODY.as_bytes());
+    head
+}
+
+/// Vaciar la captura no detiene un replay, pero nada de lo que haga después puede volver a ella, y
+/// menos lo que se completó para enviarlo.
+#[tokio::test]
+async fn a_replay_leaves_no_trace_in_a_capture_that_was_cleared() {
+    const STREAM: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: a\n\n";
+    let origin = Origin::start(|_| ok("")).await;
+    let mut setup = Setup::start("cleared").await;
+    setup.config.response_timeout = SHORT;
+    let listener = TcpListener::bind(LOOPBACK).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let draft = async || {
+        let id = capture_with_secrets(&setup, origin.addr).await;
+        changed(&setup.draft(id).await, |request| {
+            complete(request);
+            request.url = format!("http://{addr}/");
+            request.any_host = true;
+        })
+    };
+    let accept = async || {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let head = read_with_secrets(&mut stream).await;
+        (head, stream)
+    };
+    let redirect = b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /otra\r\nContent-Length: 0\r\n\
+        Connection: close\r\n\r\n";
+
+    // Se vacía a medias, o entre que se pide y se envía.
+    for late in [true, false] {
+        // El segundo salto responde, falla o se queda abierto hasta que lo paran.
+        for (response, stopped) in [
+            ("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", false),
+            ("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nok", false),
+            (STREAM, true),
+        ] {
+            let request = draft().await;
+            let mut events = setup.store.subscribe();
+            let (running, stopping) = watch::channel(());
+            let replaying = replay(&setup.store, &setup.config, request, stopping);
+            if !late {
+                setup.store.clear();
+            }
+            let serving = async {
+                let (head, mut stream) = accept().await;
+                assert!(head.starts_with("POST / "), "{head}");
+                if late {
+                    setup.store.clear();
+                }
+                stream.write_all(redirect).await.unwrap();
+                let (head, mut stream) = accept().await;
+                assert!(head.starts_with("POST /otra "), "{head}");
+                assert_eq!(setup.store.list_summaries(), []);
+                stream.write_all(response.as_bytes()).await.unwrap();
+                if stopped {
+                    // Aunque nadie los vea, siguen siendo eventos: pueden callar cuanto quieran.
+                    sleep(SHORT * 2).await;
+                    drop(running);
+                    assert_eq!(stream.read(&mut [0; 1]).await.unwrap_or(0), 0);
+                } else {
+                    // La conexión sigue abierta: el replay acaba por su cuenta.
+                    running.closed().await;
+                }
+            };
+            let (replayed, ()) = timeout(LIMIT, async { tokio::join!(replaying, serving) })
+                .await
+                .expect("no terminó");
+            let replayed = replayed.unwrap();
+            assert!(replayed.redirect.is_none());
+            assert_eq!(setup.store.get_summary(replayed.exchange), None);
+            assert_eq!(setup.store.list_summaries(), []);
+
+            // Del primero ya se había avisado. Del resto no se dice ni que empieza ni que acaba.
+            let mut seen = Vec::new();
+            while let Ok(event) = events.try_recv() {
+                let (CaptureEvent::Started(summary)
+                | CaptureEvent::Completed(summary)
+                | CaptureEvent::Failed(summary)) = event;
+                // El aviso de que acabó el original puede llegar aquí.
+                if summary.replay_of.is_some() {
+                    seen.push(summary.id);
+                }
+            }
+            let expected = if late { 2 } else { 0 };
+            assert_eq!(seen, vec![replayed.exchange; expected]);
+        }
+    }
+
+    // Lo que se repite de la captura nueva sí queda en ella.
+    let id = setup.capture_get(origin.addr).await;
+    let summary = setup.replayed(setup.draft(id).await).await;
+    assert_eq!(setup.store.list_summaries().len(), 2);
+    assert_eq!(summary.state, ExchangeState::Completed);
 }
 
 /// Un cliente HTTP/2 puede decir que ha acabado en un frame aparte, que llega cuando el origen ya

@@ -1,11 +1,11 @@
 //! Diferencias entre dos intercambios. Puede tardar segundos: no se calcula en el hilo de la interfaz.
-use std::{iter, time::Duration};
+use std::{fmt::Write, iter, time::Duration};
 
 use gpui_component::diff::DiffFile;
 use similar::{DiffOp, TextDiff};
 
 use super::table::size_label;
-use crate::traffic::{Content, StreamKind, UiExchangeSummary, decode};
+use crate::traffic::{Content, ExchangeState, StreamKind, UiExchangeSummary, is_binary};
 
 /// Líneas de los dos lados que el visor puede tener en una sección sin que la interfaz se resienta.
 const MAX_LINES: usize = 400_000;
@@ -22,8 +22,15 @@ const MAX_LINE: usize = 1000;
 const DEADLINE: Duration = Duration::from_secs(2);
 
 const SAME: &str = "No differences. Values hidden by the capture are not compared.";
-const SAME_TEXT: &str = "Same text: only the spacing or the encoding is different.";
-const TOO_LARGE: &str = "This is too large to compare line by line.";
+const SAME_TEXT: &str =
+    "Same text: only the spacing is different. Values hidden by the capture are not compared.";
+const LOOK_THE_SAME: &str =
+    "These look the same but have different bytes: some of them are not UTF-8 text.";
+const LOST_BYTES: &str = "These look the same, but some bytes are not UTF-8 text and the capture does \
+    not keep them: they may be different.";
+const BINARY: &str =
+    "These are different. Binary or compressed content cannot be compared line by line.";
+const TOO_LARGE: &str = "These are different, but too large to compare line by line.";
 const INCOMPLETE: &str = "The capture does not have the whole body: it is still being sent, it was cut \
     short, there was no room for it, or it could not hide the secrets it may contain.";
 
@@ -58,7 +65,14 @@ impl Section {
         }
     }
 
-    fn lines(name: &str, info: String, language: &'static str, sides: [&str; 2]) -> Self {
+    /// `same` es el aviso si no cambia ninguna línea.
+    fn lines(
+        name: &str,
+        info: String,
+        language: &'static str,
+        sides: [&str; 2],
+        same: &str,
+    ) -> Self {
         let mut room = MAX_COMPARED + 1;
         let [left, right] = sides.map(|text| {
             let lines: Vec<_> = lines(text).take(room).collect();
@@ -73,28 +87,23 @@ impl Section {
             .timeout(DEADLINE)
             .diff_slices(&left, &right);
         let whole = total <= MAX_LINES;
-        let mut patch = diff.unified_diff();
-        patch
-            .context_radius(if whole { MAX_LINES } else { CONTEXT })
-            .header(name, name);
+        let hunks = diff.grouped_ops(if whole { MAX_LINES } else { CONTEXT });
+        if hunks.is_empty() {
+            return Self::notice(name, info, same);
+        }
         let size = |op: &DiffOp| op.old_range().len() + op.new_range().len();
-        let hunks = patch.iter_hunks();
-        if hunks
-            .map(|hunk| hunk.ops().iter().map(size).sum::<usize>())
-            .sum::<usize>()
-            > MAX_LINES
-        {
+        if hunks.iter().flatten().map(size).sum::<usize>() > MAX_LINES {
             return Self::notice(name, info, TOO_LARGE);
         }
-        let file = match DiffFile::parse(&patch.to_string()) {
-            Ok(mut files) => files.pop(),
+        let mut patch = format!("--- {name}\n+++ {name}\n");
+        for hunk in &hunks {
+            write_hunk(&mut patch, hunk, [&left, &right]);
+        }
+        let file = match DiffFile::parse(&patch) {
+            Ok(mut files) => files.remove(0),
             Err(error) => {
                 return Self::notice(name, info, format!("This cannot be compared: {error}"));
             }
-        };
-        // Sin cambios no hay parche.
-        let Some(file) = file else {
-            return Self::notice(name, info, SAME_TEXT);
         };
         Self {
             file: file.with_language(language),
@@ -113,7 +122,11 @@ pub(super) fn compare(sides: [&Exchange; 2]) -> Vec<Section> {
     let rows = sides.map(|side| &side.row);
     let [requests, responses] = [0, 1].map(|part| sides.map(|side| &side.content[part]));
     let targets = rows.map(|row| format!("{} {}", row.method, row.url()));
-    let results = rows.map(|row| format!("Status {}", row.status_label()));
+    let results = rows.map(|row| match &row.state {
+        // Dos que fallaron por motivos distintos no acabaron igual.
+        ExchangeState::Failed(reason) => format!("Status {}: {reason}", row.status_label()),
+        _ => format!("Status {}", row.status_label()),
+    });
     let waiting = |side: usize| rows[side].in_progress() && responses[side].size == 0;
     let response = if rows
         .iter()
@@ -145,10 +158,17 @@ fn headers(name: &str, first: [String; 2], content: [&Content; 2]) -> Section {
         lines.insert(0, &first[side]);
         lines.join("\n")
     });
+    let lost = [&left, &right].map(|side| side.contains(char::REPLACEMENT_CHARACTER));
+    let info = if lost.contains(&true) {
+        "bytes shown as � are not compared"
+    } else {
+        ""
+    };
     if left == right {
-        return Section::notice(name, String::new(), SAME);
+        let notice = if lost[0] { LOST_BYTES } else { SAME };
+        return Section::notice(name, info.to_owned(), notice);
     }
-    Section::lines(name, String::new(), "headers", [&left, &right])
+    Section::lines(name, info.to_owned(), "headers", [&left, &right], SAME_TEXT)
 }
 
 fn body(name: &str, content: [&Content; 2]) -> Option<Section> {
@@ -164,20 +184,75 @@ fn body(name: &str, content: [&Content; 2]) -> Option<Section> {
     if left.body == right.body {
         return Some(Section::notice(name, info, SAME));
     }
-    let [Some(left), Some(right)] = content.map(|content| decode(&content.body, false)) else {
-        let notice = "Binary or compressed content cannot be compared line by line.";
-        return Some(Section::notice(name, info, notice));
+    let [Some(left), Some(right)] = content.map(|content| text(&content.body)) else {
+        return Some(Section::notice(name, info, BINARY));
+    };
+    let is_utf8 = |side: &&Content| str::from_utf8(&side.body).is_ok();
+    let (info, same) = if content.iter().all(is_utf8) {
+        (info, SAME_TEXT)
+    } else {
+        // Un byte y el texto con el que se enseña se ven igual.
+        let info = format!(r"{info} · bytes shown as \xNN are not UTF-8");
+        (info, LOOK_THE_SAME)
     };
     let mut room = MAX_FORMATTED;
     let formatted =
         format_json(&left, &mut room).and_then(|left| Ok([left, format_json(&right, &mut room)?]));
     Some(match formatted {
         Ok([left, right]) => {
-            Section::lines(name, format!("JSON · {info}"), "json", [&left, &right])
+            let info = format!("JSON · {info}");
+            Section::lines(name, info, "json", [&left, &right], same)
         }
-        Err(Unformatted::NotJson) => Section::lines(name, info, "text", [&left, &right]),
+        Err(Unformatted::NotJson) => Section::lines(name, info, "text", [&left, &right], same),
         Err(Unformatted::TooLarge) => Section::notice(name, info, TOO_LARGE),
     })
+}
+
+/// El texto de un cuerpo, con los bytes que no son UTF-8 en hexadecimal: el `�` del detalle haría
+/// parecer iguales dos que no lo son. `None` si es binario.
+fn text(bytes: &[u8]) -> Option<String> {
+    if is_binary(bytes) {
+        return None;
+    }
+    let mut text = String::with_capacity(bytes.len());
+    for chunk in bytes.utf8_chunks() {
+        text.push_str(chunk.valid());
+        for byte in chunk.invalid() {
+            write!(text, "\\x{byte:02X}").expect("escribir en un `String` no falla");
+        }
+    }
+    Some(text)
+}
+
+/// Escribe un tramo en formato unificado.
+///
+/// `similar` sabe hacerlo, pero saca la cabecera de las posiciones de los cambios, y al moverlos para
+/// juntarlos no actualiza la del lado que no tocan: el visor rechaza el parche. Aquí se cuentan las
+/// líneas.
+fn write_hunk(patch: &mut String, ops: &[DiffOp], [left, right]: [&[&str]; 2]) {
+    let start = match ops.first() {
+        Some(&DiffOp::Equal {
+            old_index,
+            new_index,
+            ..
+        }) => [old_index, new_index],
+        // Antes de un cambio siempre hay líneas iguales, salvo al principio de todo.
+        _ => [0, 0],
+    };
+    let ranges = [DiffOp::old_range, DiffOp::new_range];
+    let [old, new] = [0, 1].map(|side| {
+        let count: usize = ops.iter().map(|op| ranges[side](op).len()).sum();
+        // Si no tiene líneas de un lado, va detrás de la que dice.
+        let first = start[side] + usize::from(count > 0);
+        format!("{first},{count}")
+    });
+    patch.extend(["@@ -", &old, " +", &new, " @@\n"]);
+    for (tag, lines) in ops.iter().flat_map(|op| op.iter_slices(left, right)) {
+        let tag = tag.to_string();
+        for line in lines {
+            patch.extend([&tag, *line, "\n"]);
+        }
+    }
 }
 
 /// Las líneas de un texto, sin el salto. Las larguísimas, que suelen ser de código minificado, se
@@ -297,7 +372,7 @@ mod tests {
     use gpui_component::diff::DiffSide;
 
     use super::*;
-    use crate::{fixture::Fixture, traffic::ExchangeState};
+    use crate::fixture::Fixture;
 
     fn content(headers: &str, body: &[u8]) -> Content {
         Content {
@@ -345,6 +420,15 @@ mod tests {
             .collect()
     }
 
+    /// El número de cada una de las líneas de `right`.
+    fn numbers(section: &Section) -> Vec<usize> {
+        let lines = section.file.source_lines();
+        lines
+            .filter(|(position, _)| position.side() == DiffSide::Modified)
+            .map(|(position, _)| position.line())
+            .collect()
+    }
+
     fn removed(section: &Section) -> Vec<&str> {
         let lines = section.file.source_lines();
         lines
@@ -359,6 +443,32 @@ mod tests {
         assert_eq!(changes(&section), (1, 2));
         assert_eq!(removed(&section), ["b"]);
         assert_eq!(right(&section), ["a", "x", "y", "c"]);
+    }
+
+    /// Con líneas repetidas se puede elegir cuál se da por añadida, y `similar` mueve los cambios para
+    /// juntarlos.
+    #[test]
+    fn repeated_lines_are_aligned() {
+        for (left, other) in [
+            ("6\n1", "1\n1"),
+            ("1\n1", "6\n1"),
+            ("a\nb\nc\nc", "c\nc\nc\nd"),
+            (
+                "data: a\n\ndata: b\n\n",
+                "data: b\n\ndata: b\n\ndata: b\n\n",
+            ),
+            ("<li>\n</li>\n<li>\n</li>", "</li>\n<li>\n</li>\n</li>"),
+        ] {
+            for sides in [[left, other], [other, left]] {
+                let section = bodies(sides[0], sides[1]);
+                let (deletions, additions) = changes(&section);
+                let [old, new] = sides.map(|side| side.split_terminator('\n').collect::<Vec<_>>());
+                assert_eq!(right(&section), new, "{sides:?}");
+                assert_eq!(removed(&section).len(), deletions);
+                assert_eq!(new.len() - additions, old.len() - deletions, "{sides:?}");
+                assert!(numbers(&section).into_iter().eq(1..=new.len()));
+            }
+        }
     }
 
     #[test]
@@ -599,9 +709,93 @@ mod tests {
         assert_eq!(bodies(gzip, gzip).notice, Some(SAME.to_owned()));
         // Un lado es texto y el otro no.
         assert!(bodies(gzip, "texto").notice.unwrap().contains("Binary"));
-        // Los dos se ven igual, `caf�`, y no lo son.
-        let section = bodies(b"caf\xe9", b"caf\xe8");
-        assert_eq!(section.notice, Some(SAME_TEXT.to_owned()));
+    }
+
+    /// En el detalle se ven igual, `caf�`, y no lo son.
+    #[test]
+    fn bytes_that_are_not_text_are_compared_too() {
+        let section = bodies(b"un caf\xe9\nfin", b"un caf\xe8\nfin");
+        assert_eq!(changes(&section), (1, 1));
+        assert_eq!(removed(&section), [r"un caf\xE9"]);
+        assert_eq!(right(&section), [r"un caf\xE8", "fin"]);
+        assert_eq!(
+            section.info,
+            r"11 B → 11 B · bytes shown as \xNN are not UTF-8"
+        );
+        // También si hay otro cambio, que no puede hacer pasar este por una línea igual.
+        let section = bodies(b"caf\xe9\nuno", b"caf\xe8\ndos");
+        assert_eq!(changes(&section), (2, 2));
+        // Y dentro de un JSON.
+        let section = bodies(b"{\"a\":\"\xe9\",\"b\":1}", b"{\"a\":\"\xe8\",\"b\":1}");
+        assert_eq!(changes(&section), (1, 1));
+        assert_eq!(removed(&section), [r#"  "a": "\xE9","#]);
+        // Lo que es UTF-8 se lee como siempre, aunque a su lado haya algo que no lo es.
+        let section = bodies("ñandú 🧪", [b"\xf1and\xfa ", "🧪".as_bytes()].concat());
+        assert_eq!(removed(&section), ["ñandú 🧪"]);
+        assert_eq!(right(&section), [r"\xF1and\xFA 🧪"]);
+    }
+
+    /// Un byte y el texto con el que se enseña se ven igual. No se puede decir que lo sean.
+    #[test]
+    fn what_looks_the_same_is_not_said_to_be() {
+        for (left, other) in [
+            (&b"caf\xe9"[..], &br"caf\xE9"[..]),
+            (b"{\"a\":\"\xe9\"}", br#"{ "a": "\xE9" }"#),
+        ] {
+            for sides in [[left, other], [other, left]] {
+                let section = bodies(sides[0], sides[1]);
+                assert_eq!(section.notice, Some(LOOK_THE_SAME.to_owned()));
+                let sizes = sides.map(|side| format!("{} B", side.len())).join(" → ");
+                assert!(section.info.contains(&sizes), "{}", section.info);
+            }
+        }
+    }
+
+    #[test]
+    fn failures_are_compared_by_their_reason() {
+        let failed = |status, reason: &str| {
+            let mut exchange = exchange(b"");
+            exchange.row.status = status;
+            exchange.row.state = ExchangeState::Failed(reason.to_owned());
+            exchange
+        };
+        let headers = |left, other| section("Response headers", [&left, &other]);
+        let section = headers(failed(None, "sin conexión"), failed(None, "sin respuesta"));
+        assert_eq!(removed(&section), ["Status Failed: sin conexión"]);
+        assert_eq!(
+            right(&section),
+            ["Status Failed: sin respuesta", "server: test"]
+        );
+        let section = headers(exchange(b""), failed(Some(200), "se cortó"));
+        assert_eq!(removed(&section), ["Status 200"]);
+        assert_eq!(right(&section), ["Status 200 ✕: se cortó", "server: test"]);
+        let section = headers(failed(None, "sin conexión"), failed(None, "sin conexión"));
+        assert_eq!(section.notice, Some(SAME.to_owned()));
+    }
+
+    /// La captura cambia por `�` los bytes de una cabecera que no son UTF-8, y ya no se sabe cuáles eran.
+    #[test]
+    fn headers_that_lost_bytes_are_not_said_to_be_the_same() {
+        let with = |value: &str| {
+            let mut exchange = exchange(b"");
+            exchange.content[0].headers = format!("accept: */*\nx-name: {value}");
+            exchange
+        };
+        let headers = |left, other| section("Request headers", [&with(left), &with(other)]);
+        let same = headers("caf\u{fffd}", "caf\u{fffd}");
+        assert_eq!(same.notice, Some(LOST_BYTES.to_owned()));
+        // Con otros cambios, la línea se ve igual en los dos lados.
+        let mixed = headers("caf\u{fffd}\nz: 1", "caf\u{fffd}\nz: 2");
+        assert_eq!(changes(&mixed), (1, 1));
+        for section in [same, mixed] {
+            assert!(section.info.contains('\u{fffd}'), "{}", section.info);
+        }
+
+        let same = headers("café", "café");
+        assert_eq!(
+            (same.notice, same.info),
+            (Some(SAME.to_owned()), String::new())
+        );
     }
 
     /// Aunque lo que hay sea igual, los cuerpos no tienen por qué serlo.

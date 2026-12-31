@@ -4712,11 +4712,13 @@ dependencies = [
 name = "proxy-core"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "futures-util",
  "http-body-util",
  "hyper",
  "hyper-util",
  "rcgen",
+ "ring",
  "rusqlite",
  "rustls",
  "rustls-native-certs",

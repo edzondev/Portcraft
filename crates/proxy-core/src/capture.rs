@@ -281,6 +281,8 @@ struct Inner {
 #[derive(Debug)]
 struct Recent {
     next_id: u64,
+    /// Los anteriores se descartaron al vaciar la captura.
+    first_id: ExchangeId,
     entries: VecDeque<(ExchangeId, Arc<Mutex<Entry>>)>,
 }
 
@@ -304,6 +306,7 @@ impl CaptureStore {
             storage: Storage::open(config.directory).await?,
             recent: Mutex::new(Recent {
                 next_id: 0,
+                first_id: ExchangeId(0),
                 entries: VecDeque::new(),
             }),
             events: broadcast::Sender::new(EVENT_CAPACITY),
@@ -364,18 +367,25 @@ impl CaptureStore {
         Some(Arc::clone(entry))
     }
 
-    /// Descarta todo lo capturado, incluidos los intercambios en curso.
-    pub fn clear(&self) {
+    /// Descarta todo lo capturado, incluidos los intercambios en curso y lo que les quede por hacer a
+    /// las repeticiones en marcha, que siguen sin dejar más rastro aquí.
+    ///
+    /// Devuelve el primer id que puede tener lo que se capture después. Los suscriptores todavía
+    /// reciben el final de los anteriores que estuvieran en curso.
+    pub fn clear(&self) -> ExchangeId {
         let mut recent = lock(&self.0.recent);
         for (_, entry) in recent.entries.drain(..) {
             self.0.discard(&entry);
         }
-        self.0.storage.forget_before(ExchangeId(recent.next_id));
+        recent.first_id = ExchangeId(recent.next_id);
+        self.0.storage.forget_before(recent.first_id);
         self.0.storage.prune();
+        recent.first_id
     }
 
     /// Registra una petición y avisa a los suscriptores. Si no llega de un cliente, `replay_of` es el
-    /// intercambio que repite.
+    /// intercambio que repite. Cuando ese se descartó al vaciar la captura, no hace ninguna de las dos
+    /// cosas: una repetición puede seguir en marcha después, y no debe devolverle nada.
     pub(crate) fn begin<B>(
         &self,
         request: &Request<B>,
@@ -388,6 +398,12 @@ impl CaptureStore {
             .path_and_query()
             .map_or("/", |path| path.as_str());
         let mut recent = lock(&self.0.recent);
+        // Con el bloqueo tomado: si la captura se vacía después, se lleva también este.
+        let cause = match replay_of {
+            None => Cause::Client,
+            Some(original) if original < recent.first_id => Cause::ForgottenReplay,
+            Some(_) => Cause::Replay,
+        };
         let id = ExchangeId(recent.next_id);
         recent.next_id = recent.next_id.saturating_add(1);
         let summary = ExchangeSummary {
@@ -418,10 +434,23 @@ impl CaptureStore {
                 request_body: CapturedBody::default(),
                 response_body: CapturedBody::default(),
             },
-            messages: Some(MessageLog::default()),
+            messages: (cause != Cause::ForgottenReplay).then(MessageLog::default),
         }));
 
-        recent.entries.push_back((id, Arc::clone(&entry)));
+        let exchange = Arc::new(Exchange {
+            id,
+            store: self.clone(),
+            cause,
+            started: Instant::now(),
+            entry: Arc::clone(&entry),
+            outcome: OnceLock::new(),
+            open: watch::Sender::new(()),
+        });
+        if cause == Cause::ForgottenReplay {
+            return exchange;
+        }
+
+        recent.entries.push_back((id, entry));
         while recent.entries.len() > self.0.max_entries
             && let Some((_, oldest)) = recent.entries.pop_front()
         {
@@ -434,16 +463,7 @@ impl CaptureStore {
         self.0.storage.forget_before(oldest);
         // Con el bloqueo tomado, para que los `Started` salgan en el orden de los ids.
         self.emit(CaptureEvent::Started(summary));
-
-        Arc::new(Exchange {
-            id,
-            store: self.clone(),
-            is_replay: replay_of.is_some(),
-            started: Instant::now(),
-            entry,
-            outcome: OnceLock::new(),
-            open: watch::Sender::new(()),
-        })
+        exchange
     }
 
     fn copy_headers(&self, headers: &HeaderMap) -> Vec<Header> {
@@ -566,13 +586,23 @@ pub(crate) enum Side {
     Response,
 }
 
+/// Por qué hay un intercambio.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cause {
+    /// Lo pidió un cliente del proxy.
+    Client,
+    Replay,
+    /// Repite uno que se descartó al vaciar la captura: no está en ella y nadie sabe de él.
+    ForgottenReplay,
+}
+
 /// Intercambio en curso. Lo comparten la petición y sus dos cuerpos, y termina al soltarlo el
 /// último: así un cliente que se va o un cierre del proxy tampoco lo dejan a medias.
 #[derive(Debug)]
 pub(crate) struct Exchange {
     id: ExchangeId,
     store: CaptureStore,
-    is_replay: bool,
+    cause: Cause,
     started: Instant,
     entry: Arc<Mutex<Entry>>,
     /// Cuenta el primer resultado; lo que ocurra después es consecuencia suya.
@@ -701,7 +731,7 @@ impl Exchange {
                 }
             }
         }
-        if self.is_replay {
+        if self.cause == Cause::Replay {
             self.store.0.free_replay_memory();
         }
     }
@@ -709,6 +739,9 @@ impl Exchange {
 
 impl Drop for Exchange {
     fn drop(&mut self) {
+        if self.cause == Cause::ForgottenReplay {
+            return;
+        }
         let duration = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let outcome = self.outcome.take();
         let summary = {
@@ -720,7 +753,7 @@ impl Drop for Exchange {
                     ExchangeState::Completed
                 }
                 (Some(Err(reason)), _) => ExchangeState::Failed(reason),
-                (None, _) if self.is_replay => {
+                (None, _) if self.cause == Cause::Replay => {
                     ExchangeState::Failed("la repetición se detuvo antes de terminar".to_owned())
                 }
                 (None, _) => ExchangeState::Failed(

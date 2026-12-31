@@ -16,7 +16,7 @@ use hyper::{
 };
 
 use super::{
-    BodyPolicy, Direction, Exchange, Side,
+    BodyPolicy, Cause, Direction, Exchange, Side,
     redact::{self, BodyRedaction, Masker},
     sse::EventParser,
     storage::{BLOCK_SIZE, BodyKey, Storage},
@@ -170,6 +170,8 @@ impl Tap {
     ) -> Self {
         let store = &exchange.store.0;
         let redaction = match store.bodies {
+            // Nadie va a ver la copia.
+            _ if exchange.cause == Cause::ForgottenReplay => BodyRedaction::Impossible,
             BodyPolicy::Full => BodyRedaction::Unneeded,
             BodyPolicy::Omit => BodyRedaction::Impossible,
             BodyPolicy::RedactSecrets => redact::body(headers),
@@ -196,10 +198,9 @@ impl Tap {
                 storage: store.storage.clone(),
                 // Lo que el usuario complete en una repetición puede volver en la respuesta, y no
                 // debe llegar al disco.
-                max_buffer: if exchange.is_replay {
-                    usize::MAX
-                } else {
-                    BLOCK_SIZE
+                max_buffer: match exchange.cause {
+                    Cause::Client => BLOCK_SIZE,
+                    Cause::Replay | Cause::ForgottenReplay => usize::MAX,
                 },
                 size: 0,
                 room,

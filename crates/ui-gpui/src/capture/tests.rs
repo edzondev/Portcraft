@@ -506,6 +506,31 @@ async fn resuming_reads_captures_even_if_the_events_were_already_drained() {
     assert_eq!(app.paths(), ["/nueva"]);
 }
 
+/// En pausa se lee que ha empezado, pero la fila se deja para cuando se reanude.
+#[tokio::test]
+async fn what_was_cleared_while_paused_does_not_come_back_when_it_ends() {
+    let mut app = App::start("clear-paused", 10).await;
+    let (origin, _task) = origin(response("200 OK", b"ok")).await;
+    let listener = TcpListener::bind(LOOPBACK).await.unwrap();
+    app.traffic.toggle_pause(&mut app.source);
+    let mut client = send(app.address, listener.local_addr().unwrap(), "/en-curso").await;
+    let (mut stream, _) = listener.accept().await.unwrap();
+    read_request(&mut stream).await;
+    app.poll();
+    app.source.clear();
+    app.traffic.clear();
+    app.traffic.toggle_pause(&mut app.source);
+
+    stream.write_all(&response("200 OK", b"ok")).await.unwrap();
+    client.read_to_end(&mut Vec::new()).await.unwrap();
+    get(app.address, origin, "/nueva").await;
+    app.poll_until(|traffic| {
+        finished(traffic) && traffic.visible_rows().last().unwrap().path == "/nueva"
+    })
+    .await;
+    assert_eq!(app.paths(), ["/nueva"]);
+}
+
 #[tokio::test]
 async fn websocket_messages_are_shown_while_it_is_open() {
     let mut app = App::start("websocket", 10).await;

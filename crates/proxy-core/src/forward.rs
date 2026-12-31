@@ -10,14 +10,15 @@ use std::{
     time::Duration,
 };
 
+use base64::prelude::{BASE64_STANDARD, Engine};
 use http_body_util::{Either, Full};
 use hyper::{
     HeaderMap, Method, Request, Response, StatusCode, Version,
     body::{Body, Bytes, Frame, Incoming, SizeHint},
     header::{
         CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, HOST, HeaderName, HeaderValue,
-        PROXY_AUTHENTICATE, PROXY_AUTHORIZATION, SEC_WEBSOCKET_EXTENSIONS, TE, TRANSFER_ENCODING,
-        UPGRADE,
+        PROXY_AUTHENTICATE, PROXY_AUTHORIZATION, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_EXTENSIONS,
+        SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_PROTOCOL, TE, TRANSFER_ENCODING, UPGRADE,
     },
     http::uri::{self, Authority, PathAndQuery, Uri},
     upgrade,
@@ -26,6 +27,7 @@ use hyper_util::{
     client::legacy::Client,
     rt::{TokioExecutor, TokioTimer},
 };
+use ring::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
 use rustls::{ClientConfig, ServerConfig};
 use tokio::{
     net::TcpStream,
@@ -295,18 +297,26 @@ impl Forwarder {
         request: Request<Source>,
         exchange: Arc<Exchange>,
     ) -> (Response<ResponseBody>, Option<WebSocket>) {
-        self.send(request, &exchange)
-            .await
-            .unwrap_or_else(|(status, reason)| {
+        match self.send(request, &exchange).await {
+            Ok((mut response, websocket)) => {
+                if websocket.is_some() {
+                    keep_upgrade(response.headers_mut());
+                }
+                (response, websocket)
+            }
+            Err((status, reason)) => {
                 let response = error_response(status, &unreachable(&reason));
                 exchange.respond(status, response.headers());
                 exchange.finish(Err(reason));
                 (response, None)
-            })
+            }
+        }
     }
 
     /// Envía una petición a su origen. Si no hay respuesta, devuelve el status que debe ver un cliente
     /// y el motivo, y no anota el fallo en `exchange`.
+    ///
+    /// Con un WebSocket, las cabeceras de la respuesta son las que envió el origen, sin comprobar.
     pub(crate) async fn send(
         &self,
         mut request: Request<Source>,
@@ -340,7 +350,6 @@ impl Forwarder {
         let exchange = Arc::clone(exchange);
         if switches_protocol(&response) {
             let origin = upgrade::on(&mut response);
-            keep_upgrade(response.headers_mut());
             let response = response.map(|_| Either::Right(Full::default()));
             return Ok((response, Some(WebSocket { origin, exchange })));
         }
@@ -508,6 +517,49 @@ pub(crate) fn opens_websocket(request: &Request<Source>) -> bool {
         && asks_for(UPGRADE, "websocket")
 }
 
+/// Comprueba que un 101 acepta el WebSocket que se pidió, como tiene que hacer quien lo abre
+/// (RFC 6455 §4.1). El motivo del fallo no contiene los valores de las cabeceras.
+pub(crate) fn check_handshake(request: &HeaderMap, response: &HeaderMap) -> Result<(), String> {
+    const GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    let is_websocket = |value: &str| value.eq_ignore_ascii_case("websocket");
+    let is_upgrade = |item: &str| item.eq_ignore_ascii_case("upgrade");
+    // Demuestra que el origen leyó la petición y que no contesta otra cosa.
+    let has_proof = single(request, SEC_WEBSOCKET_KEY).is_some_and(|key| {
+        let key = format!("{key}{GUID}");
+        let proof = BASE64_STANDARD.encode(digest(&SHA1_FOR_LEGACY_USE_ONLY, key.as_bytes()));
+        single(response, SEC_WEBSOCKET_ACCEPT) == Some(&proof)
+    });
+    let offered =
+        |protocol: &str| items(request, SEC_WEBSOCKET_PROTOCOL).any(|offered| offered == protocol);
+    let problem = if !single(response, UPGRADE).is_some_and(is_websocket) {
+        "no lleva «upgrade: websocket»"
+    } else if !items(response, CONNECTION).any(is_upgrade) {
+        "no lleva «connection: upgrade»"
+    } else if !response.contains_key(SEC_WEBSOCKET_ACCEPT) {
+        "no lleva sec-websocket-accept"
+    } else if !has_proof {
+        "lleva un sec-websocket-accept que no corresponde a la sec-websocket-key enviada"
+    } else if response.contains_key(SEC_WEBSOCKET_EXTENSIONS) {
+        "activa una extensión que no se pidió"
+    } else if response.contains_key(SEC_WEBSOCKET_PROTOCOL)
+        && !single(response, SEC_WEBSOCKET_PROTOCOL).is_some_and(offered)
+    {
+        "elige un subprotocolo que no se ofreció"
+    } else {
+        return Ok(());
+    };
+    Err(format!(
+        "el origen no aceptó bien el WebSocket: su respuesta {problem}"
+    ))
+}
+
+/// Valor de una cabecera que solo puede aparecer una vez.
+fn single(headers: &HeaderMap, name: HeaderName) -> Option<&str> {
+    let mut values = headers.get_all(name).into_iter();
+    let value = values.next()?.to_str().ok()?;
+    values.next().is_none().then(|| value.trim())
+}
+
 fn switches_protocol<B>(response: &Response<B>) -> bool {
     response.status() == StatusCode::SWITCHING_PROTOCOLS
 }
@@ -539,4 +591,118 @@ fn error_response(status: StatusCode, message: &str) -> Response<ResponseBody> {
         HeaderValue::from_static("text/plain; charset=utf-8"),
     );
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn headers(lines: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for line in lines.lines() {
+            let (name, value) = line.split_once(':').unwrap();
+            let name: HeaderName = name.parse().unwrap();
+            headers.append(name, value.parse().unwrap());
+        }
+        headers
+    }
+
+    /// Con la clave y la respuesta del ejemplo de la RFC 6455 (§1.3).
+    #[test]
+    fn handshakes_are_checked_like_a_client_does() {
+        const KEY: &str = "sec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==";
+        const ACCEPT: &str = "sec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=";
+        const UPGRADE: &str = "upgrade: websocket\nconnection: upgrade";
+        let accepted = format!("{UPGRADE}\n{ACCEPT}");
+        let with = |more: &str| format!("{accepted}\n{more}");
+        let offer = format!("{KEY}\nsec-websocket-protocol: a, b\nsec-websocket-protocol: c");
+        let check =
+            |request: &str, response: &str| check_handshake(&headers(request), &headers(response));
+
+        for (request, response) in [
+            (KEY, accepted.clone()),
+            (
+                KEY,
+                format!("Upgrade: WebSocket\nConnection: keep-alive, Upgrade\n{ACCEPT} "),
+            ),
+            (KEY, with("connection: keep-alive")),
+            // Elegir un subprotocolo no es obligatorio.
+            (&offer, accepted.clone()),
+            (&offer, with("sec-websocket-protocol: b")),
+            (&offer, with("sec-websocket-protocol: c")),
+        ] {
+            assert_eq!(check(request, &response), Ok(()), "{response}");
+        }
+
+        for (problem, request, responses) in [
+            (
+                "«upgrade: websocket»",
+                KEY,
+                vec![
+                    String::new(),
+                    format!("connection: upgrade\n{ACCEPT}"),
+                    format!("connection: upgrade\nupgrade: h2c\n{ACCEPT}"),
+                    with("upgrade: websocket"),
+                ],
+            ),
+            (
+                "«connection: upgrade»",
+                KEY,
+                vec![
+                    format!("upgrade: websocket\n{ACCEPT}"),
+                    format!("upgrade: websocket\nconnection: keep-alive\n{ACCEPT}"),
+                ],
+            ),
+            (
+                "no lleva sec-websocket-accept",
+                KEY,
+                vec![UPGRADE.to_owned()],
+            ),
+            (
+                "no corresponde",
+                KEY,
+                vec![
+                    format!("{UPGRADE}\nsec-websocket-accept:"),
+                    // Las mayúsculas cuentan.
+                    accepted.to_lowercase(),
+                    with(ACCEPT),
+                ],
+            ),
+            // Sin una clave no hay respuesta que valga.
+            (
+                "no corresponde",
+                "accept: */*",
+                vec![accepted.clone(), with(ACCEPT)],
+            ),
+            (
+                "no corresponde",
+                &format!("{KEY}\n{KEY}"),
+                vec![accepted.clone()],
+            ),
+            (
+                "una extensión",
+                KEY,
+                vec![with("sec-websocket-extensions: permessage-deflate")],
+            ),
+            (
+                "un subprotocolo",
+                KEY,
+                vec![with("sec-websocket-protocol: a")],
+            ),
+            (
+                "un subprotocolo",
+                &offer,
+                vec![
+                    with("sec-websocket-protocol: A"),
+                    with("sec-websocket-protocol: a, b"),
+                    with("sec-websocket-protocol: a\nsec-websocket-protocol: b"),
+                ],
+            ),
+        ] {
+            for response in responses {
+                let reason = check(request, &response).unwrap_err();
+                assert!(reason.contains(problem), "{response}: {reason}");
+            }
+        }
+    }
 }
