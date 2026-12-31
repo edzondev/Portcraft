@@ -18,6 +18,8 @@ ring = { version = "0.17", default-features = false }
 rusqlite.workspace = true
 rustls.workspace = true
 rustls-native-certs.workspace = true
+# Reserva un puerto sin escuchar en él hasta saber que nadie más lo usa; tokio ya lo trae.
+socket2 = "0.6"
 tokio.workspace = true
 tokio-rustls.workspace = true
 tokio-tungstenite.workspace = true

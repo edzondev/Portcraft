@@ -498,6 +498,11 @@ fn items(headers: &HeaderMap, name: HeaderName) -> impl Iterator<Item = &str> {
 /// Si el cuerpo lleva para la transferencia algo más que el `chunked` que quita hyper: los bytes que
 /// pasan por aquí no son su contenido, sino lo que tiene que deshacer quien lo reciba (RFC 9112 §6.1).
 pub(crate) fn has_transfer_coding(headers: &HeaderMap) -> bool {
+    // `items` se salta los valores que no son texto, y ahí puede haber una codificación.
+    let mut values = headers.get_all(TRANSFER_ENCODING).iter();
+    if values.any(|value| value.to_str().is_err()) {
+        return true;
+    }
     let mut codings = items(headers, TRANSFER_ENCODING)
         // `identity` es no codificarlo. Ya no existe, pero hay servidores que lo envían.
         .filter(|coding| !coding.is_empty() && !coding.eq_ignore_ascii_case("identity"));
@@ -612,7 +617,10 @@ mod tests {
         for line in lines.lines() {
             let (name, value) = line.split_once(':').unwrap();
             let name: HeaderName = name.parse().unwrap();
-            headers.append(name, value.parse().unwrap());
+            headers.append(
+                name,
+                HeaderValue::from_bytes(value.trim().as_bytes()).unwrap(),
+            );
         }
         headers
     }
@@ -636,6 +644,12 @@ mod tests {
             ),
             // hyper solo quita uno.
             ("transfer-encoding: chunked, chunked", true),
+            // Lo que no se entiende también puede ser una codificación.
+            (
+                "transfer-encoding: gzip; note=\"ñ\"\ntransfer-encoding: chunked",
+                true,
+            ),
+            ("transfer-encoding: ñ", true),
         ] {
             assert_eq!(has_transfer_coding(&headers(lines)), expected, "{lines}");
         }

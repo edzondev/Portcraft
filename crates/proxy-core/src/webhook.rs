@@ -1,0 +1,720 @@
+//! Receptor local de webhooks: los captura como el proxy y responde 200, sin reenviarlos.
+
+use std::{
+    convert::Infallible,
+    future::poll_fn,
+    io,
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+    time::Duration,
+};
+
+use http_body_util::{BodyExt, Either};
+use hyper::{
+    Method, Request, Response, StatusCode,
+    body::{Body, Bytes, Incoming},
+    header::{ALLOW, CONNECTION, CONTENT_TYPE, HeaderValue},
+    http::request,
+    service::service_fn,
+};
+use hyper_util::rt::TokioTimer;
+use socket2::{Domain, Socket, Type};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    net::{TcpListener, TcpStream},
+    select,
+    sync::{OwnedSemaphorePermit, Semaphore, watch},
+    task::{JoinHandle, JoinSet},
+    time::{Sleep, sleep, timeout},
+};
+
+use crate::{
+    ACCEPT_RETRY, SHUTDOWN_GRACE,
+    capture::{CaptureStore, Scheme, Side, Tap},
+    close, error_chain,
+    forward::ResponseBody,
+    http1_server,
+    replay::Chunks,
+    serve_http1,
+};
+
+/// Puertos que se prueban si se pide uno libre: el que elige Windows para `127.0.0.1` puede estar
+/// ocupado en `::1`.
+const FREE_PORT_ATTEMPTS: u32 = 10;
+/// `WSAEAFNOSUPPORT`: Windows tiene IPv6 desactivado.
+const NO_IPV6: i32 = 10047;
+/// Conexiones que esperan en cada dirección a que haya un hueco. Es lo que usa tokio.
+const BACKLOG: i32 = 1024;
+/// Con un plazo que no cabe en el reloj, hyper haría panic en cada conexión.
+const MAX_READ_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Puerto y límites del receptor de webhooks.
+#[derive(Clone, Debug)]
+pub struct WebhookConfig {
+    /// Puerto en `127.0.0.1` y en `::1`. Con 0 elige uno libre.
+    pub port: u16,
+    /// Bytes que puede ocupar un cuerpo, este tamaño incluido. Uno mayor recibe un 413.
+    ///
+    /// Si es mayor que [`CaptureConfig::max_body_size`](crate::CaptureConfig::max_body_size), lo que
+    /// pase de ahí se acepta sin guardarse.
+    pub max_body_size: u64,
+    /// Conexiones atendidas a la vez (al menos una). Las demás esperan su turno.
+    pub max_connections: usize,
+    /// Plazo para recibir las cabeceras de una petición y otro igual para su cuerpo. Una conexión sin
+    /// peticiones se cierra también al agotarse, y una en la que el cliente pase ese tiempo sin leer
+    /// las respuestas. Como mucho, 24 horas.
+    pub read_timeout: Duration,
+}
+
+impl Default for WebhookConfig {
+    fn default() -> Self {
+        Self {
+            // El siguiente al del proxy en la aplicación.
+            port: 9091,
+            max_body_size: 10 * 1024 * 1024,
+            max_connections: 512,
+            read_timeout: Duration::from_secs(30),
+        }
+    }
+}
+
+/// Receptor de webhooks en ejecución. Si se descarta sin llamar a [`WebhookReceiver::shutdown`], se
+/// cierra en segundo plano.
+///
+/// Acepta peticiones `POST` con JSON o un formulario `application/x-www-form-urlencoded`, los
+/// formatos en los que la captura sabe tapar secretos, y responde 200 sin contenido cuando ya están
+/// capturadas. Las demás reciben un 405, un 415 o, si el cuerpo no cabe, un 413, y también se
+/// capturan, sin el cuerpo o con lo que llegara de él: así se ve por qué falla un webhook. No se
+/// captura lo que no llega a ser una petición HTTP.
+///
+/// Como en el proxy, un 200 no garantiza que la copia del cuerpo esté entera. De uno comprimido se
+/// guarda solo el tamaño, porque no se pueden tapar sus secretos, y si SQLite no da abasto con muchos
+/// grandes a la vez se guarda el principio. [`CapturedBody::is_truncated`](crate::CapturedBody::is_truncated)
+/// lo indica.
+#[derive(Debug)]
+pub struct WebhookReceiver {
+    local_addrs: Vec<SocketAddr>,
+    /// No envía nada: al descartarlo, el bucle de `accept` y las conexiones saben que deben cerrar.
+    stop: watch::Sender<()>,
+    accept_loop: JoinHandle<()>,
+}
+
+impl WebhookReceiver {
+    /// Escucha en `127.0.0.1` y en `::1`, y guarda lo que reciba en `captures`, que puede ser el
+    /// store del proxy. Si Windows tiene IPv6 desactivado, solo en `127.0.0.1`.
+    ///
+    /// No se puede pedir otra dirección: no hay autenticación, así que cualquiera de la red podría
+    /// llenar la captura. Si el puerto está ocupado, falla con `AddrInUse`, o con
+    /// `PermissionDenied` si está reservado o en uso exclusivo, y un mensaje que se puede mostrar al
+    /// usuario. Con un `read_timeout` de más de 24 horas falla con `InvalidInput`.
+    ///
+    /// Necesita un runtime de Tokio activo.
+    pub async fn start(config: WebhookConfig, captures: CaptureStore) -> io::Result<Self> {
+        if config.read_timeout > MAX_READ_TIMEOUT {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("read_timeout no puede pasar de {MAX_READ_TIMEOUT:?}"),
+            ));
+        }
+        let listeners = listen(config.port)?;
+        let local_addrs = listeners
+            .iter()
+            .map(TcpListener::local_addr)
+            .collect::<io::Result<Vec<_>>>()?;
+        let (stop, stopping) = watch::channel(());
+        Ok(Self {
+            local_addrs,
+            stop,
+            accept_loop: tokio::spawn(accept_loop(listeners, config, captures, stopping)),
+        })
+    }
+
+    /// Puerto real en el que escucha.
+    pub fn port(&self) -> u16 {
+        self.local_addrs.first().map_or(0, SocketAddr::port)
+    }
+
+    /// Direcciones reales en las que escucha, todas loopback y con el mismo puerto.
+    pub fn local_addrs(&self) -> &[SocketAddr] {
+        &self.local_addrs
+    }
+
+    /// Deja de aceptar conexiones, cierra las inactivas y libera el puerto antes de volver. Las
+    /// peticiones en curso tienen 2 segundos para terminar; después se cortan.
+    pub async fn shutdown(self) -> io::Result<()> {
+        drop(self.stop);
+        self.accept_loop.await.map_err(io::Error::other)
+    }
+}
+
+/// Escucha en las dos direcciones loopback con el mismo puerto.
+fn listen(port: u16) -> io::Result<Vec<TcpListener>> {
+    // Hasta que termina `reserve` nadie se puede conectar: si el puerto era de otro programa, no se le
+    // ha quitado ninguna conexión.
+    let listeners =
+        reserve(port).and_then(|sockets| sockets.into_iter().map(start_listening).collect());
+    listeners.map_err(|error| match port {
+        0 => error,
+        _ => explain(port, &error),
+    })
+}
+
+fn start_listening(socket: Socket) -> io::Result<TcpListener> {
+    socket.set_nonblocking(true)?;
+    socket.listen(BACKLOG)?;
+    TcpListener::from_std(socket.into())
+}
+
+/// Se queda con el puerto en las dos direcciones, sin escuchar todavía.
+fn reserve(port: u16) -> io::Result<Vec<Socket>> {
+    let mut attempts = 1;
+    loop {
+        match reserve_exactly(port) {
+            Err(error) if port == 0 && is_taken(&error) && attempts < FREE_PORT_ATTEMPTS => {
+                attempts += 1;
+            }
+            result => return result,
+        }
+    }
+}
+
+fn reserve_exactly(port: u16) -> io::Result<Vec<Socket>> {
+    let v4 = bind((Ipv4Addr::LOCALHOST, port).into(), None)?;
+    let port = v4
+        .local_addr()?
+        .as_socket()
+        .map_or(port, |addr| addr.port());
+    check_other_programs(port)?;
+    let mut sockets = vec![v4];
+    match bind((Ipv6Addr::LOCALHOST, port).into(), Some(true)) {
+        Ok(v6) => sockets.push(v6),
+        Err(error) if lacks_ipv6(&error) => {}
+        Err(error) => return Err(error),
+    }
+    Ok(sockets)
+}
+
+/// Pide una dirección sin escuchar en ella. `only_v6` solo tiene sentido en IPv6.
+fn bind(addr: SocketAddr, only_v6: Option<bool>) -> io::Result<Socket> {
+    let socket = Socket::new(Domain::for_address(addr), Type::STREAM, None)?;
+    if let Some(only_v6) = only_v6 {
+        socket.set_only_v6(only_v6)?;
+    }
+    socket.bind(&addr.into())?;
+    Ok(socket)
+}
+
+/// Falla si otro programa tiene el puerto en todas las direcciones, como hacen muchos servidores de
+/// desarrollo. Windows deja escuchar también en una concreta, que tiene prioridad: el receptor se
+/// quedaría con las peticiones locales de ese programa sin que nadie se enterara.
+///
+/// Los sockets de aquí solo piden el puerto para ver si choca. Nunca llegan a escuchar, así que no
+/// abren nada a la red. Hace falta probar cada modo: Windows no avisa si son distintos.
+fn check_other_programs(port: u16) -> io::Result<()> {
+    let v4 = SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
+    let v6 = SocketAddr::from((Ipv6Addr::UNSPECIFIED, port));
+    for (addr, only_v6) in [(v4, None), (v6, Some(true)), (v6, Some(false))] {
+        match bind(addr, only_v6) {
+            Err(error) if is_taken(&error) => return Err(error),
+            // Si falla por otra cosa, como no tener IPv6, tampoco lo usa nadie.
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Windows deniega el acceso, en vez de decir que está ocupado, si el otro programa pidió el puerto en
+/// exclusiva o si el propio sistema lo tiene reservado, por ejemplo para Hyper-V.
+fn is_taken(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
+    )
+}
+
+fn lacks_ipv6(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::AddrNotAvailable || error.raw_os_error() == Some(NO_IPV6)
+}
+
+/// Añade al error lo que el usuario puede hacer. Conserva su tipo.
+fn explain(port: u16, error: &io::Error) -> io::Error {
+    let problem = match error.kind() {
+        io::ErrorKind::AddrInUse => {
+            format!("el puerto {port} ya lo usa otro programa: ciérralo o elige otro puerto")
+        }
+        io::ErrorKind::PermissionDenied => format!(
+            "Windows no deja usar el puerto {port}, porque lo tiene reservado o porque otro programa \
+             lo usa en exclusiva: elige otro puerto"
+        ),
+        _ => format!("no se pudo escuchar en el puerto {port}"),
+    };
+    io::Error::new(error.kind(), format!("{problem} ({error})"))
+}
+
+async fn accept_loop(
+    listeners: Vec<TcpListener>,
+    config: WebhookConfig,
+    captures: CaptureStore,
+    mut stopping: watch::Receiver<()>,
+) {
+    let slots = Arc::new(Semaphore::new(
+        config.max_connections.clamp(1, Semaphore::MAX_PERMITS),
+    ));
+    let config = Arc::new(config);
+    let mut connections = JoinSet::new();
+    let mut next = 0;
+
+    loop {
+        select! {
+            _ = stopping.changed() => break,
+            Some(_) = connections.join_next() => {}
+            accepted = accept(&listeners, &mut next, &slots) => match accepted {
+                Ok((stream, slot)) => {
+                    connections.spawn(serve(
+                        stream,
+                        slot,
+                        Arc::clone(&config),
+                        captures.clone(),
+                        stopping.clone(),
+                    ));
+                }
+                Err(_) => sleep(ACCEPT_RETRY).await,
+            },
+        }
+    }
+
+    drop(listeners);
+    let all_closed = async { while connections.join_next().await.is_some() {} };
+    if timeout(SHUTDOWN_GRACE, all_closed).await.is_err() {
+        connections.shutdown().await;
+    }
+}
+
+/// Espera primero un hueco, que sirve para cualquiera de las direcciones: con uno para cada una, la
+/// que no recibe nada podría quedarse con el último.
+///
+/// Empieza por la dirección `next` y deja en ella la siguiente a la que atendió: si empezara siempre
+/// por la misma, bastaría con que no parara de recibir para que la otra no se atendiera nunca.
+async fn accept(
+    listeners: &[TcpListener],
+    next: &mut usize,
+    slots: &Arc<Semaphore>,
+) -> io::Result<(TcpStream, OwnedSemaphorePermit)> {
+    let slot = Arc::clone(slots)
+        .acquire_owned()
+        .await
+        .map_err(io::Error::other)?;
+    let (stream, _) = poll_fn(|cx| {
+        let turns = listeners.iter().enumerate().cycle().skip(*next);
+        for (index, listener) in turns.take(listeners.len()) {
+            if let Poll::Ready(accepted) = listener.poll_accept(cx) {
+                *next = index.saturating_add(1) % listeners.len();
+                return Poll::Ready(accepted);
+            }
+        }
+        Poll::Pending
+    })
+    .await?;
+    Ok((stream, slot))
+}
+
+async fn serve(
+    stream: TcpStream,
+    _slot: OwnedSemaphorePermit,
+    config: Arc<WebhookConfig>,
+    captures: CaptureStore,
+    mut stopping: watch::Receiver<()>,
+) {
+    // Solo afecta a la latencia: si falla, la conexión sirve igual.
+    let _ = stream.set_nodelay(true);
+    // Solo falla si el cliente ya se fue.
+    let Ok(local_addr) = stream.local_addr() else {
+        return;
+    };
+    let Ok(host) = HeaderValue::from_str(&local_addr.to_string()) else {
+        return;
+    };
+    let service = service_fn(|request| Box::pin(receive(request, &host, &config, &captures)));
+    let mut server = http1_server();
+    server
+        .timer(TokioTimer::new())
+        .header_read_timeout(config.read_timeout)
+        // Hay clientes que cierran su mitad de la conexión tras enviar la petición y esperan la
+        // respuesta. Aquí no hace falta enterarse de que se han ido: se contesta enseguida.
+        .half_close(true);
+    let stream = WriteTimeout {
+        inner: stream,
+        limit: config.read_timeout,
+        stalled: None,
+    };
+    let served = serve_http1(&server, stream, service, &mut stopping).await;
+    if let Some((stream, _)) = served {
+        close(stream, &mut stopping).await;
+    }
+}
+
+/// Conexión que falla si el cliente pasa `limit` sin leer nada de lo que se le envía. hyper no lee más
+/// peticiones mientras tanto, así que tampoco vencería el plazo de las cabeceras.
+#[derive(Debug)]
+struct WriteTimeout<I> {
+    inner: I,
+    limit: Duration,
+    /// Está solo mientras hay una escritura parada.
+    stalled: Option<Pin<Box<Sleep>>>,
+}
+
+impl<I> WriteTimeout<I> {
+    /// Pone el plazo en marcha si `written` no ha avanzado y lo quita en cuanto avanza.
+    fn watch<T>(
+        &mut self,
+        cx: &mut Context<'_>,
+        written: Poll<io::Result<T>>,
+    ) -> Poll<io::Result<T>> {
+        if written.is_ready() {
+            self.stalled = None;
+            return written;
+        }
+        let limit = self.limit;
+        self.stalled
+            .get_or_insert_with(|| Box::pin(sleep(limit)))
+            .as_mut()
+            .poll(cx)
+            .map(|()| Err(io::ErrorKind::TimedOut.into()))
+    }
+}
+
+impl<I: AsyncRead + Unpin> AsyncRead for WriteTimeout<I> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<I: AsyncWrite + Unpin> AsyncWrite for WriteTimeout<I> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let written = Pin::new(&mut self.inner).poll_write(cx, buf);
+        self.watch(cx, written)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let flushed = Pin::new(&mut self.inner).poll_flush(cx);
+        self.watch(cx, flushed)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let closed = Pin::new(&mut self.inner).poll_shutdown(cx);
+        self.watch(cx, closed)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let written = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+        self.watch(cx, written)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+}
+
+/// Captura una petición y la responde. `host` es la dirección en la que se recibió y no el `Host` que
+/// lleva, que elige quien la envía: una repetición va a donde diga la captura.
+async fn receive(
+    request: Request<Incoming>,
+    host: &HeaderValue,
+    config: &WebhookConfig,
+    captures: &CaptureStore,
+) -> Result<Response<ResponseBody>, Infallible> {
+    let exchange = captures.begin(&request, Scheme::Http, host, None);
+    let (mut parts, body) = request.into_parts();
+    let format = webhook_format(&parts);
+    if let Ok(format) = &format {
+        // La captura ya tiene la cabecera original. Quien tapa los secretos la leería a su manera, y
+        // podría ver otro formato en lo que dicen los parámetros.
+        parts.headers.insert(CONTENT_TYPE, format.clone());
+    }
+    let body = Tap::new(
+        Either::Left(body),
+        Side::Request,
+        &parts.headers,
+        Arc::clone(&exchange),
+    );
+    // Al volver ya se ha soltado el cuerpo: está en la captura antes de responder.
+    let received = match format {
+        Ok(_) => timeout(config.read_timeout, read(body, config.max_body_size))
+            .await
+            .unwrap_or(Err(Rejection::TooSlow(config.read_timeout))),
+        Err(rejection) => {
+            drop(body);
+            Err(rejection)
+        }
+    };
+
+    let mut response = Response::new(Bytes::new());
+    if let Err(rejection) = received {
+        let (status, message) = rejection.describe(config.max_body_size);
+        if matches!(rejection, Rejection::TooSlow(_) | Rejection::Broken(_)) {
+            exchange.finish(Err(message.clone()));
+        }
+        *response.status_mut() = status;
+        let headers = response.headers_mut();
+        // Puede quedar cuerpo sin leer, y detrás no se encontraría la siguiente petición.
+        headers.insert(CONNECTION, HeaderValue::from_static("close"));
+        if status == StatusCode::METHOD_NOT_ALLOWED {
+            headers.insert(ALLOW, HeaderValue::from_static("POST"));
+        }
+        // La respuesta a un HEAD no lleva cuerpo.
+        if parts.method != Method::HEAD {
+            headers.insert(
+                CONTENT_TYPE,
+                HeaderValue::from_static("text/plain; charset=utf-8"),
+            );
+            *response.body_mut() = format!("{message}\n").into();
+        }
+    }
+    exchange.respond(response.status(), response.headers());
+    let (parts, body) = response.into_parts();
+    let body = Tap::new(
+        Either::Right(Chunks(body)),
+        Side::Response,
+        &parts.headers,
+        exchange,
+    );
+    Ok(Response::from_parts(parts, Either::Left(body)))
+}
+
+/// Por qué no se acepta una petición.
+#[derive(Debug)]
+enum Rejection {
+    Method,
+    ContentType,
+    TooLarge,
+    TooSlow(Duration),
+    /// La conexión se cortó o el cuerpo no es HTTP válido. Contiene el motivo.
+    Broken(String),
+}
+
+impl Rejection {
+    fn describe(&self, max_body_size: u64) -> (StatusCode, String) {
+        match self {
+            Self::Method => (
+                StatusCode::METHOD_NOT_ALLOWED,
+                "Portcraft solo recibe webhooks con POST".to_owned(),
+            ),
+            Self::ContentType => (
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "Portcraft solo recibe webhooks con un Content-Type JSON o \
+                 application/x-www-form-urlencoded"
+                    .to_owned(),
+            ),
+            Self::TooLarge => (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("El cuerpo del webhook pasa del límite de {max_body_size} bytes"),
+            ),
+            Self::TooSlow(limit) => (
+                StatusCode::REQUEST_TIMEOUT,
+                format!("El cuerpo del webhook no llegó entero en {limit:?}"),
+            ),
+            Self::Broken(reason) => (
+                StatusCode::BAD_REQUEST,
+                format!("No se pudo leer el cuerpo del webhook: {reason}"),
+            ),
+        }
+    }
+}
+
+/// Comprueba que la petición es un webhook y devuelve el `Content-Type` de su cuerpo, sin parámetros.
+///
+/// Es más estricto que la captura, que ante la duda tapa de más. Todos los tipos JSON se devuelven
+/// igual: se tapan igual.
+fn webhook_format(request: &request::Parts) -> Result<HeaderValue, Rejection> {
+    if request.method != Method::POST {
+        return Err(Rejection::Method);
+    }
+    let mut values = request.headers.get_all(CONTENT_TYPE).iter();
+    let (Some(value), None) = (values.next(), values.next()) else {
+        return Err(Rejection::ContentType);
+    };
+    let (main, sub) = media_type(value.as_bytes()).ok_or(Rejection::ContentType)?;
+    match (main.as_slice(), sub.as_slice()) {
+        (b"application", b"x-www-form-urlencoded") => Ok(HeaderValue::from_static(
+            "application/x-www-form-urlencoded",
+        )),
+        (b"application" | b"text", b"json") => Ok(HeaderValue::from_static("application/json")),
+        (_, sub) if sub.len() > b"+json".len() && sub.ends_with(b"+json") => {
+            Ok(HeaderValue::from_static("application/json"))
+        }
+        _ => Err(Rejection::ContentType),
+    }
+}
+
+/// Tipo y subtipo de un `Content-Type`, en minúsculas. `None` si no es válido entero, con sus
+/// parámetros (RFC 9110 §8.3.1): puede llevar una lista de tipos, y cada programa haría caso a uno.
+fn media_type(value: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let (main, rest) = token(value.trim_ascii())?;
+    let (sub, mut rest) = token(rest.strip_prefix(b"/")?)?;
+    loop {
+        rest = rest.trim_ascii_start();
+        if rest.is_empty() {
+            return Some((main.to_ascii_lowercase(), sub.to_ascii_lowercase()));
+        }
+        rest = rest.strip_prefix(b";")?.trim_ascii_start();
+        // Se admite un `;` sin nada detrás.
+        if rest.is_empty() || rest.starts_with(b";") {
+            continue;
+        }
+        let (_, value) = token(rest)?;
+        let value = value.strip_prefix(b"=")?;
+        rest = match value.strip_prefix(b"\"") {
+            Some(quoted) => after_quotes(quoted)?,
+            None => token(value)?.1,
+        };
+    }
+}
+
+/// Separa el nombre o valor sin comillas con el que empieza `text` (RFC 9110 §5.6.2).
+fn token(text: &[u8]) -> Option<(&[u8], &[u8])> {
+    let is_token = |byte: &u8| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(byte);
+    let end = text.iter().position(|byte| !is_token(byte));
+    let (token, rest) = text.split_at_checked(end.unwrap_or(text.len()))?;
+    (!token.is_empty()).then_some((token, rest))
+}
+
+/// Lo que sigue a las comillas que cierran. `None` si faltan.
+fn after_quotes(mut text: &[u8]) -> Option<&[u8]> {
+    loop {
+        text = match text {
+            [b'"', rest @ ..] => return Some(rest),
+            [b'\\', _, rest @ ..] | [_, rest @ ..] => rest,
+            [] => return None,
+        };
+    }
+}
+
+/// Lee el cuerpo entero, que se captura al pasar, sin acumularlo aquí.
+async fn read(mut body: Tap, max_size: u64) -> Result<(), Rejection> {
+    // Es lo que dice `Content-Length`, o cero.
+    if body.size_hint().lower() > max_size {
+        return Err(Rejection::TooLarge);
+    }
+    let mut room = max_size;
+    while let Some(frame) = body.frame().await {
+        let frame = frame.map_err(|error| Rejection::Broken(error_chain(&*error)))?;
+        // Si no son datos, son los trailers.
+        let size = frame.data_ref().map_or(0, Bytes::len) as u64;
+        room = room.checked_sub(size).ok_or(Rejection::TooLarge)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Si se escuchara antes de saber si el puerto es de otro programa, las conexiones que llegaran
+    /// entretanto se perderían en vez de llegarle.
+    #[tokio::test]
+    async fn a_reserved_port_does_not_take_connections() {
+        let sockets = reserve(0).unwrap();
+        for socket in &sockets {
+            let addr = socket.local_addr().unwrap().as_socket().unwrap();
+            let connected = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200));
+            assert!(connected.is_err(), "{addr}");
+        }
+        let port = sockets[0].local_addr().unwrap().as_socket().unwrap().port();
+        drop(sockets);
+        for listener in listen(port).unwrap() {
+            let addr = listener.local_addr().unwrap();
+            std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(5)).unwrap();
+        }
+    }
+
+    #[test]
+    fn content_types() {
+        let is_webhook = |request: request::Builder| {
+            webhook_format(&request.body(()).unwrap().into_parts().0).is_ok()
+        };
+        for (expected, values) in [
+            (
+                true,
+                &[
+                    "application/json",
+                    "APPLICATION/Json ; Charset=\"utf-8\"",
+                    "application/json;",
+                    "application/json;; charset=utf-8 ;",
+                    "text/json",
+                    "application/vnd.github.v3+json",
+                    "application/x-www-form-urlencoded; charset=UTF-8",
+                    r#"application/json; note="a, text/plain; \" b""#,
+                ][..],
+            ),
+            (
+                false,
+                &[
+                    "",
+                    "json",
+                    "/json",
+                    "application/",
+                    "application/notjson",
+                    "application/+json",
+                    "application/json+xml",
+                    "application/x-www-form-urlencoded2",
+                    "text/x-www-form-urlencoded",
+                    "text/plain",
+                    r#"text/plain; note="a, application/json, b""#,
+                    r#"text/plain; note="application/json"#,
+                    "application/json, text/plain",
+                    "application/json, application/json",
+                    "application/json charset=utf-8",
+                    "application/json; charset",
+                    "application/json; charset=",
+                    "application/json; charset = utf-8",
+                    r#"application/json; note="a"#,
+                    r#"application/json; note="a\""#,
+                    r#"application/json; note="a"b"#,
+                    "application /json",
+                ][..],
+            ),
+        ] {
+            for value in values {
+                let request = Request::post("/").header(CONTENT_TYPE, *value);
+                let twice = Request::post("/")
+                    .header(CONTENT_TYPE, *value)
+                    .header(CONTENT_TYPE, *value);
+                assert_eq!(is_webhook(request), expected, "{value}");
+                assert!(!is_webhook(twice), "{value} dos veces");
+            }
+        }
+        assert!(!is_webhook(Request::post("/")));
+    }
+
+    #[test]
+    fn a_reserved_port_is_explained() {
+        let denied = io::Error::from(io::ErrorKind::PermissionDenied);
+        assert!(is_taken(&denied));
+        let error = explain(8080, &denied);
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        let message = error.to_string();
+        assert!(message.contains("8080") && message.contains("elige otro puerto"));
+    }
+
+    #[test]
+    fn only_a_missing_ipv6_is_tolerated() {
+        assert!(lacks_ipv6(&io::Error::from_raw_os_error(NO_IPV6)));
+        assert!(lacks_ipv6(&io::ErrorKind::AddrNotAvailable.into()));
+        assert!(!lacks_ipv6(&io::ErrorKind::AddrInUse.into()));
+        assert!(!lacks_ipv6(&io::ErrorKind::PermissionDenied.into()));
+    }
+}

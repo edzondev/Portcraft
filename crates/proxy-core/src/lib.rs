@@ -8,7 +8,8 @@
 //! WebSocket no van comprimidos aunque los dos extremos sepan hacerlo, y uno de más de 64 MB cierra
 //! la conexión.
 //!
-//! Una petición capturada se puede volver a enviar con [`replay()`].
+//! Una petición capturada se puede volver a enviar con [`replay()`]. Un [`WebhookReceiver`] captura
+//! además los webhooks que se envíen a este equipo.
 
 // Un panic provocado por datos de red corta la conexión sin un error que mostrar al usuario.
 #![cfg_attr(
@@ -31,6 +32,7 @@ mod origin;
 mod replay;
 mod tls;
 mod trust;
+mod webhook;
 mod websocket;
 
 use std::{
@@ -73,6 +75,7 @@ use forward::{Forwarder, ResponseBody, Target, Tunnel};
 pub use replay::{ReplayBody, ReplayConfig, ReplayError, ReplayRequest, Replayed, replay};
 pub use tls::HttpsConfig;
 pub use trust::{install_ca, is_ca_installed, uninstall_all_cas, uninstall_ca, user_declined};
+pub use webhook::{WebhookConfig, WebhookReceiver};
 
 /// Tiempo que tienen las respuestas en curso para terminar al cerrar. Un stream SSE no acaba nunca.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
@@ -287,7 +290,8 @@ async fn serve(
     let _ = stream.set_nodelay(true);
     let tunnel = OnceLock::new();
     let service = service_fn(|request| Box::pin(forwarder.forward(request, &tunnel)));
-    let Some((stream, early)) = serve_http1(stream, service, &mut stopping).await else {
+    let Some((stream, early)) = serve_http1(&http1_server(), stream, service, &mut stopping).await
+    else {
         return;
     };
     let Some(tunnel) = tunnel.into_inner() else {
@@ -454,7 +458,8 @@ async fn serve_tunneled<I>(
     let websocket = OnceLock::new();
     let service =
         service_fn(|request| Box::pin(forwarder.forward_tunneled(request, target, &websocket)));
-    let Some((stream, early)) = serve_http1(stream, service, stopping).await else {
+    let Some((stream, early)) = serve_http1(&http1_server(), stream, service, stopping).await
+    else {
         return;
     };
     match websocket.into_inner() {
@@ -463,9 +468,17 @@ async fn serve_tunneled<I>(
     }
 }
 
+/// Lo que comparten el proxy y el receptor de webhooks al hablar HTTP/1.
+fn http1_server() -> http1::Builder {
+    let mut server = http1::Builder::new();
+    server.preserve_header_case(true).auto_date_header(false);
+    server
+}
+
 /// Atiende peticiones hasta que la conexión no admite más. La devuelve sin cerrar, con los bytes
 /// que sobraron, salvo que el cliente se haya ido o el proxy se esté cerrando.
 async fn serve_http1<I, S>(
+    server: &http1::Builder,
     stream: I,
     service: S,
     stopping: &mut watch::Receiver<()>,
@@ -475,10 +488,7 @@ where
     S: Service<Request<Incoming>, Response = Response<ResponseBody>, Error = Infallible> + Unpin,
     S::Future: Unpin,
 {
-    let mut connection = http1::Builder::new()
-        .preserve_header_case(true)
-        .auto_date_header(false)
-        .serve_connection(TokioIo::new(stream), service);
+    let mut connection = server.serve_connection(TokioIo::new(stream), service);
     let served = select! {
         served = poll_fn(|cx| connection.poll_without_shutdown(cx)) => Some(served),
         _ = stopping.changed() => None,
