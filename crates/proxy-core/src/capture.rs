@@ -37,7 +37,6 @@ pub(crate) use body::{Source, Tap, to_usize};
 use messages::MessageLog;
 pub use messages::{Direction, MessageKind, StreamMessage, StreamMessages};
 use redact::Masker;
-pub(crate) use redact::is_json_or_form;
 use storage::Storage;
 
 /// Texto que sustituye a lo que se tapa en las cabeceras y en las URL.

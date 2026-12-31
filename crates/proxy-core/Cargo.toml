@@ -18,7 +18,7 @@ ring = { version = "0.17", default-features = false }
 rusqlite.workspace = true
 rustls.workspace = true
 rustls-native-certs.workspace = true
-# Solo para ver si otro programa ya usa un puerto; tokio ya lo trae.
+# Reserva un puerto sin escuchar en él hasta saber que nadie más lo usa; tokio ya lo trae.
 socket2 = "0.6"
 tokio.workspace = true
 tokio-rustls.workspace = true

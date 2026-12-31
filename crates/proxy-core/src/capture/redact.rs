@@ -216,32 +216,20 @@ pub(super) enum BodyRedaction {
 }
 
 pub(super) fn body(headers: &HeaderMap) -> BodyRedaction {
-    let (json, form) = formats(headers);
-    // Los eventos SSE suelen llevar JSON.
-    let state = match (json || is_event_stream(headers), form) {
+    let (mut json, mut form) = (false, false);
+    for name in content_types(headers) {
+        // También `application/problem+json` y `application/x-ndjson`. Los eventos SSE suelen
+        // llevar JSON.
+        json |= name.ends_with(b"json") || name == EVENT_STREAM;
+        form |= name == b"application/x-www-form-urlencoded";
+    }
+    let state = match (json, form) {
         (false, false) => return BodyRedaction::Unneeded,
         (true, false) if !is_compressed(headers) => State::Json(Json::Outside),
         (false, true) if !is_compressed(headers) => State::Form(Form::Name),
         _ => return BodyRedaction::Impossible,
     };
     BodyRedaction::Mask(Masker::new(state))
-}
-
-/// Si las cabeceras anuncian JSON y si anuncian un formulario.
-fn formats(headers: &HeaderMap) -> (bool, bool) {
-    let (mut json, mut form) = (false, false);
-    for name in content_types(headers) {
-        // También `application/problem+json` y `application/x-ndjson`.
-        json |= name.ends_with(b"json");
-        form |= name == b"application/x-www-form-urlencoded";
-    }
-    (json, form)
-}
-
-/// Si es uno de los formatos en los que se pueden tapar secretos, y se sabe cuál.
-pub(crate) fn is_json_or_form(headers: &HeaderMap) -> bool {
-    let (json, form) = formats(headers);
-    json != form
 }
 
 const EVENT_STREAM: &[u8] = b"text/event-stream";

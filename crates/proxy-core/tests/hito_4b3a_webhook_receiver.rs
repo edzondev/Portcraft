@@ -215,6 +215,20 @@ async fn only_post_with_json_or_a_form() {
         ("POST", "Content-Type: \u{ff}json/\r\n", 415),
         // No se sabría cuál de los dos es, ni por tanto qué tapar.
         ("POST", &format!("{JSON}{form}"), 415),
+        ("POST", &format!("{JSON}{JSON}"), 415),
+        ("POST", "Content-Type: application/json, text/html\r\n", 415),
+        ("POST", "Content-Type: application/notjson\r\n", 415),
+        (
+            "POST",
+            "Content-Type: text/plain; note=\"a, application/json, b\"\r\n",
+            415,
+        ),
+        // Aquí las comas son del parámetro.
+        (
+            "POST",
+            "Content-Type: application/json; note=\"a, text/plain; b\"\r\n",
+            200,
+        ),
     ] {
         let received = send(v4(&receiver), &request(method, "/", headers, b"{}")).await;
         assert_eq!(status(&received), expected, "{method} {headers}");
@@ -371,6 +385,75 @@ async fn one_slot_serves_both_addresses() {
         let received = send(addr, &request("POST", "/", JSON, b"{}")).await;
         assert_eq!(status(&received), 200);
     }
+}
+
+/// Con un solo hueco y las dos colas llenas, ninguna dirección puede quedarse con todos los turnos.
+#[tokio::test]
+async fn a_busy_address_does_not_starve_the_other() {
+    let (receiver, store) = start(WebhookConfig {
+        max_connections: 1,
+        ..config()
+    })
+    .await;
+    // Ocupa el hueco: con el 200 recibido, la conexión sigue abierta.
+    let mut busy = TcpStream::connect(v4(&receiver)).await.unwrap();
+    let head = format!("POST /busy HTTP/1.1\r\nHost: a\r\n{JSON}Content-Length: 2\r\n\r\n{{}}");
+    busy.write_all(head.as_bytes()).await.unwrap();
+    let mut answer = [0; 12];
+    timeout(LIMIT, busy.read_exact(&mut answer))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&answer, b"HTTP/1.1 200");
+
+    let mut queued = Vec::new();
+    for addr in [[v4(&receiver); 8], [v6(&receiver); 8]].concat() {
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(&request("POST", "/", JSON, b"{}"))
+            .await
+            .unwrap();
+        queued.push(client);
+    }
+    assert_eq!(store.list_summaries().len(), 1);
+    drop(busy);
+    // A la vez: el receptor espera un momento a que cada cliente cierre antes de seguir.
+    let mut clients = JoinSet::new();
+    for mut client in queued {
+        clients.spawn(async move { status(&read_all(&mut client).await) });
+    }
+    assert_eq!(clients.join_all().await, [200; 16]);
+
+    let hosts = store
+        .list_summaries()
+        .into_iter()
+        .map(|summary| summary.host);
+    let turns = [v6(&receiver), v4(&receiver)].map(|addr| addr.to_string());
+    assert_eq!(hosts.skip(1).collect::<Vec<_>>(), vec![turns; 8].concat());
+}
+
+/// Un plazo que no cabe en el reloj haría fallar cada conexión, así que se rechaza al arrancar.
+#[tokio::test]
+async fn an_endless_read_timeout_is_rejected() {
+    let store = CaptureStore::open(CaptureConfig::default()).await.unwrap();
+    let config = WebhookConfig {
+        read_timeout: Duration::MAX,
+        ..config()
+    };
+    let error = WebhookReceiver::start(config, store.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(error.to_string().contains("read_timeout"), "{error}");
+
+    // El mayor que se admite funciona.
+    let (receiver, _) = start(WebhookConfig {
+        read_timeout: Duration::from_secs(24 * 60 * 60),
+        ..self::config()
+    })
+    .await;
+    let received = send(v4(&receiver), &request("POST", "/", JSON, b"{}")).await;
+    assert_eq!(status(&received), 200);
 }
 
 /// Un socket que tiene el puerto sin escuchar en él: así el test no abre nada a la red.
