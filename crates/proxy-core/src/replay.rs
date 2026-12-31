@@ -7,6 +7,7 @@ use std::{
     convert::Infallible,
     error::Error,
     fmt, mem,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     ops::Range,
     pin::Pin,
     sync::Arc,
@@ -96,6 +97,8 @@ pub struct ReplayRequest {
     /// El que ya recibió lo que lleva: el de la captura o, si sigue una redirección, el que la envió.
     /// Falta si la captura no tiene una URL válida, y entonces cualquier destino es otro.
     origin: Option<Origin>,
+    /// El receptor de webhooks que la recibió, si es un webhook.
+    receiver: Option<Origin>,
 }
 
 /// Cuerpo de una petición que se va a repetir.
@@ -120,6 +123,9 @@ pub enum ReplayError {
     Incomplete(String),
     /// Iría a este origen sin permiso: ver [`ReplayRequest::any_host`].
     OtherHost(String),
+    /// Es un webhook, y su receptor ya no escucha en este puerto, que puede ser ahora de otro
+    /// programa.
+    ReceiverOff(u16),
     /// No es una petición válida. Contiene el motivo.
     Invalid(String),
 }
@@ -131,6 +137,11 @@ impl fmt::Display for ReplayError {
             Self::OtherHost(origin) => {
                 write!(f, "la petición iría a otro origen sin permiso: {origin}")
             }
+            Self::ReceiverOff(port) => write!(
+                f,
+                "el receptor de webhooks no está activo en el puerto {port}: actívalo ahí para \
+                 repetirla"
+            ),
             Self::Invalid(reason) => f.write_str(reason),
         }
     }
@@ -162,6 +173,10 @@ pub struct Replayed {
 /// Sigue como mucho diez redirecciones, y solo dentro del mismo origen. No guarda cookies entre una y
 /// otra. Necesita un runtime de Tokio.
 ///
+/// Un webhook vuelve a su receptor, que tiene que guardar lo que recibe en `captures` y seguir en
+/// marcha en el mismo puerto. De un receptor no se sigue ninguna redirección: manda todas las rutas al
+/// mismo destino, que recibiría otra vez lo mismo.
+///
 /// [`CaptureStore::clear`] no la detiene, pero desde entonces ya no captura nada.
 pub async fn replay(
     captures: &CaptureStore,
@@ -170,6 +185,12 @@ pub async fn replay(
     mut stopping: watch::Receiver<()>,
 ) -> Result<Replayed, ReplayError> {
     let (mut destination, mut message) = request.build()?;
+    let on_receiver = destination
+        .local_port()
+        .is_some_and(|port| captures.is_receiving(port));
+    if let Some(port) = request.receiver().filter(|_| !on_receiver) {
+        return Err(ReplayError::ReceiverOff(port));
+    }
     // El esquema no cambia: una redirección que lo haga sale del origen.
     let origin_tls = match destination.target.scheme {
         Scheme::Http => None,
@@ -194,6 +215,9 @@ pub async fn replay(
             Some(request.original),
         );
         let first = *first.get_or_insert(exchange.id());
+        if on_receiver {
+            exchange.mark_to_receiver();
+        }
         let ended = exchange.ended();
         let response = receive(
             &forwarder,
@@ -208,6 +232,9 @@ pub async fn replay(
         let Some(next) = response.and_then(|response| request.redirected(&response)) else {
             break (first, None);
         };
+        if on_receiver && next.other_origin().is_none() {
+            break (first, None);
+        }
         // No tiene permiso para salir de su origen, aunque la primera sí lo tuviera.
         match next.build() {
             Ok(built) if redirects < MAX_REDIRECTS => {
@@ -290,6 +317,7 @@ impl ReplayRequest {
     /// Es la petición que recibió el origen, con [`REDACTED`] donde la captura tapó algo.
     pub async fn new(captures: &CaptureStore, id: ExchangeId) -> Option<Self> {
         let detail = captures.get_detail(id)?;
+        let to_receiver = captures.went_to_receiver(id)?;
         let summary = detail.summary;
         let mut request = Request::new(Either::Right(Chunks::default()));
         *request.method_mut() = summary.method.parse().ok()?;
@@ -348,8 +376,10 @@ impl ReplayRequest {
         let whole_server = summary.path == "*";
         let path = if whole_server { "" } else { &summary.path };
         let url = format!("{scheme}://{}{path}", summary.host);
+        let origin = Destination::parse(&url).ok().map(|url| url.origin());
         Some(Self {
-            origin: Destination::parse(&url).ok().map(|url| url.origin()),
+            receiver: origin.clone().filter(|_| to_receiver),
+            origin,
             url,
             headers,
             body,
@@ -376,7 +406,16 @@ impl ReplayRequest {
         (self.origin.as_ref() != Some(&destination.origin())).then(|| destination.to_string())
     }
 
-    /// Si se puede enviar tal como está. Es lo que comprueba [`replay`] antes de conectar.
+    /// Si es un webhook y vuelve a su receptor, el puerto en el que tiene que estar activo. Falta si va
+    /// a otro origen.
+    pub fn receiver(&self) -> Option<u16> {
+        let receiver = self.receiver.as_ref()?;
+        let destination = Destination::parse(&self.url).ok()?;
+        (destination.origin() == *receiver).then_some(receiver.2)
+    }
+
+    /// Si se puede enviar tal como está. Es lo que comprueba [`replay`] antes de conectar, además de
+    /// que [`ReplayRequest::receiver`] siga activo.
     pub fn check(&self) -> Result<(), ReplayError> {
         self.build().map(drop)
     }
@@ -682,6 +721,17 @@ impl Destination {
             .port_u16()
             .unwrap_or_else(|| self.target.usual_port());
         (*scheme, authority.host().to_ascii_lowercase(), port)
+    }
+
+    /// El puerto, si es HTTP y va a una de las direcciones en las que escucha un receptor de webhooks.
+    fn local_port(&self) -> Option<u16> {
+        let (scheme, host, port) = self.origin();
+        let ip = host.trim_start_matches('[').trim_end_matches(']');
+        let is_local = host.trim_end_matches('.') == "localhost"
+            || [Ipv4Addr::LOCALHOST.into(), Ipv6Addr::LOCALHOST.into()]
+                .map(|local: IpAddr| Ok(local))
+                .contains(&ip.parse());
+        (scheme == Scheme::Http && is_local).then_some(port)
     }
 }
 

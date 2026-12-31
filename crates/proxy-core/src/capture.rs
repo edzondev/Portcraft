@@ -279,6 +279,8 @@ struct Inner {
     storage: Storage,
     recent: Mutex<Recent>,
     events: broadcast::Sender<CaptureEvent>,
+    /// Puertos de los receptores de webhooks en marcha que guardan aquí lo que reciben.
+    receivers: Mutex<Vec<u16>>,
 }
 
 /// Entradas ordenadas por id: se añaden al final y se expulsan por el principio.
@@ -297,6 +299,24 @@ struct Entry {
     detail: ExchangeDetail,
     /// `None` cuando la entrada sale del store: nadie podría ver los mensajes que lleguen después.
     messages: Option<MessageLog>,
+    /// Si la recibió un receptor de webhooks: es un webhook o la repetición de uno.
+    to_receiver: bool,
+}
+
+/// Un receptor de webhooks en marcha. Deja de constar al soltarlo.
+#[derive(Debug)]
+pub(crate) struct Receiving {
+    store: CaptureStore,
+    port: u16,
+}
+
+impl Drop for Receiving {
+    fn drop(&mut self) {
+        let mut ports = lock(&self.store.0.receivers);
+        if let Some(index) = ports.iter().position(|port| *port == self.port) {
+            ports.swap_remove(index);
+        }
+    }
 }
 
 impl CaptureStore {
@@ -316,6 +336,7 @@ impl CaptureStore {
                 entries: VecDeque::new(),
             }),
             events: broadcast::Sender::new(EVENT_CAPACITY),
+            receivers: Mutex::default(),
         })))
     }
 
@@ -361,6 +382,25 @@ impl CaptureStore {
         let entry = self.entry(id)?;
         let messages = lock(&entry).messages.as_ref()?.since(from);
         Some(messages)
+    }
+
+    /// Anota que un receptor de webhooks escucha en `port`.
+    pub(crate) fn receiving(&self, port: u16) -> Receiving {
+        lock(&self.0.receivers).push(port);
+        Receiving {
+            store: self.clone(),
+            port,
+        }
+    }
+
+    /// Si ahora mismo escucha en `port` un receptor de webhooks.
+    pub(crate) fn is_receiving(&self, port: u16) -> bool {
+        lock(&self.0.receivers).contains(&port)
+    }
+
+    /// Si un intercambio lo recibió un receptor de webhooks. `None` si ya se descartó.
+    pub(crate) fn went_to_receiver(&self, id: ExchangeId) -> Option<bool> {
+        self.entry(id).map(|entry| lock(&entry).to_receiver)
     }
 
     fn entry(&self, id: ExchangeId) -> Option<Arc<Mutex<Entry>>> {
@@ -462,6 +502,7 @@ impl CaptureStore {
                 response_body: CapturedBody::default(),
             },
             messages: (cause != Cause::ForgottenReplay).then(MessageLog::default),
+            to_receiver: webhook,
         }));
 
         let exchange = Arc::new(Exchange {
@@ -650,6 +691,11 @@ impl Exchange {
             // Falla al cerrarse, que es lo que se espera.
             let _ = open.changed().await;
         }
+    }
+
+    /// La petición va a un receptor de webhooks.
+    pub(crate) fn mark_to_receiver(&self) {
+        lock(&self.entry).to_receiver = true;
     }
 
     pub(crate) fn is_stream(&self) -> bool {

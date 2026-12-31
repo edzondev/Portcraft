@@ -37,6 +37,12 @@ impl Webhooks {
 }
 
 impl Studio {
+    /// Si el receptor está en marcha en ese puerto, sin nada pendiente.
+    pub(super) fn receives_on(&self, port: u16) -> bool {
+        let state = self.webhooks.as_ref().map(|hooks| &hooks.state);
+        matches!(state, Some(State::On(receiving)) if receiving.port == port)
+    }
+
     fn start_webhooks(&mut self, cx: &mut Context<Self>) {
         let Some(hooks) = &mut self.webhooks else {
             return;

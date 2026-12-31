@@ -15,6 +15,7 @@ const LIMIT: Duration = Duration::from_secs(5);
 const START: &str = "Receive webhooks";
 const STOP: &str = "Stop receiving";
 const PROBLEM: &str = "Webhook problem";
+const RECEIVER_OFF: &str = "Webhook receiver is off";
 
 /// Un puerto que acaba de quedar libre.
 fn free_port(app: &App) -> u16 {
@@ -218,6 +219,44 @@ fn a_webhook_is_forwarded_and_replayed_like_any_other_request(cx: &mut TestAppCo
             (None, true, Some(200)),
         ]
     );
+    app.close();
+}
+
+/// El puerto puede ser ahora de otro programa, que no tiene por qué recibir el webhook.
+#[gpui::test]
+fn a_webhook_is_only_replayed_while_its_receiver_is_on(cx: &mut TestAppContext) {
+    let mut app = App::open(cx);
+    let port = receive_webhooks(&mut app, "");
+    let client = post(&app, port, "/pagos");
+    response(&app, client);
+    let id = rows(&mut app, 1).remove(0).id;
+    app.edit(id);
+    assert!(app.button(RECEIVER_OFF).is_none());
+
+    app.click(STOP);
+    app.until("el aviso", |app| app.button(RECEIVER_OFF));
+    app.until("el receptor apagado", |app| app.button(START));
+    let other = app.wait(TcpListener::bind(("127.0.0.1", port))).unwrap();
+    app.click("Send");
+    app.read(|studio| assert!(studio.replay.is_none()));
+
+    // En otro puerto tampoco.
+    receive_webhooks(&mut app, "");
+    assert!(app.button(RECEIVER_OFF).is_some());
+    app.click("Send");
+    app.read(|studio| assert!(studio.replay.is_none()));
+    app.click(STOP);
+    app.until("el receptor apagado", |app| app.button(START));
+    assert!(app.wait(async { timeout(Duration::ZERO, other.accept()).await.is_err() }));
+    drop(other);
+
+    fill(&mut app, "Webhook port", &port.to_string());
+    app.click(START);
+    app.until("el receptor en marcha", |app| app.button(STOP));
+    assert!(app.button(RECEIVER_OFF).is_none());
+    app.click("Send");
+    let rows = rows(&mut app, 3);
+    assert!(rows.iter().all(|row| row.status == Some(200)));
     app.close();
 }
 
