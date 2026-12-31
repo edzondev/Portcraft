@@ -371,7 +371,8 @@ impl Forwarder {
             ));
         }
         let headers = response.headers();
-        // Con las que envió el origen, igual que en `tap`.
+        // Con las que envió el origen, igual que en `tap`. Un receptor de webhooks ya ha quitado las que
+        // nombra `Connection`, y dice el formato por `link`.
         let to_receiver = response.extensions().get::<ToReceiver>();
         let link = to_receiver.and_then(|to_receiver| to_receiver.0.as_deref());
         let format = Link::answered(link, headers);

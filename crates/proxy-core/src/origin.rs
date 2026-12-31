@@ -63,7 +63,8 @@ pub(crate) struct Dialed {
 /// Lo llevan las conexiones con un receptor de webhooks, sea cual sea el nombre del host. También si
 /// empezó o se paró mientras se conectaba: quien ocupe después su puerto no debe recibir lo mismo.
 ///
-/// Las de una repetición llevan además lo que comparten con él.
+/// Llevan además lo que comparten con él, salvo si no se sabe con quién son. Solo sirve para una petición,
+/// así que estas conexiones no se reutilizan.
 #[derive(Clone, Debug)]
 pub(crate) struct ToReceiver(pub(crate) Option<Arc<Link>>);
 
@@ -113,7 +114,10 @@ impl OriginConnector {
         let stream = self.http.clone().call(uri).await?.into_inner();
         let to_receiver = match (&self.purpose, self.captures.peer(&stream, &before)) {
             (Purpose::Proxy | Purpose::Replay(None), Peer::Other) => None,
-            (Purpose::Proxy, Peer::Receiver(_) | Peer::Unsure) => Some(ToReceiver(None)),
+            (Purpose::Proxy, Peer::Receiver(receiver)) => {
+                Some(ToReceiver(Some(receiver.announce(&stream, false)?)))
+            }
+            (Purpose::Proxy, Peer::Unsure) => Some(ToReceiver(None)),
             (Purpose::Replay(only), Peer::Receiver(receiver))
                 if only.as_ref().is_none_or(|only| receiver.is(only)) =>
             {
@@ -202,7 +206,12 @@ impl<T: AsyncRead + AsyncWrite + Send + Unpin> OriginStream for T {}
 impl Connection for Origin {
     fn connected(&self) -> Connected {
         match &self.to_receiver {
-            Some(to_receiver) => Connected::new().extra(to_receiver.clone()),
+            Some(to_receiver) => {
+                let connected = Connected::new().extra(to_receiver.clone());
+                // La siguiente petición encontraría el formato de la respuesta a esta.
+                connected.poison();
+                connected
+            }
             None => Connected::new(),
         }
     }
