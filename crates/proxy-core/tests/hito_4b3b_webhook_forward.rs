@@ -922,6 +922,14 @@ fn only_local_targets_are_valid() {
         "example.com#@localhost:3000",
         "localhost:3000/hook?a=1",
         "localhost:3000/hook#a",
+        "[::1]extra:3000",
+        "[::1]3000",
+        "[::1]:",
+        "[::1]:0",
+        "[127.0.0.1]:3000",
+        "[localhost]:3000",
+        "::1",
+        "localhost:+3000",
         "localhost:",
         "localhost:0",
         "localhost:99999",
@@ -932,4 +940,180 @@ fn only_local_targets_are_valid() {
         assert!(error.contains("destino"), "{error}");
         assert!(!error.contains("s3cr3t"), "{error}");
     }
+}
+
+/// `Connection` puede nombrar cualquier cabecera. Al remitente no le llega, pero la captura la necesita
+/// para saber qué tapar.
+#[tokio::test]
+async fn a_hop_by_hop_content_type_does_not_reveal_secrets() {
+    let body = r#"{"token":"s3cr3t"}"#;
+    let destination = Destination::start(&format!(
+        "HTTP/1.1 200 OK\r\nConnection: Content-Type\r\n{JSON}Content-Length: {}\r\n\r\n{body}",
+        body.len()
+    ))
+    .await;
+    let (receiver, store) = start(forwarding_to(&destination.addr.to_string())).await;
+    let mut events = store.subscribe();
+    let answer = send(v4(&receiver), &webhook()).await;
+    assert!(answer.ends_with(body), "{answer}");
+    assert!(!answer.to_lowercase().contains("content-type"), "{answer}");
+    let detail = store.get_detail(ended(&mut events).await.id).unwrap();
+    assert_eq!(detail.response_body.preview(), br#"{"token":"******"}"#);
+}
+
+/// Corta la conexión con un reset en vez de cerrarla.
+fn reset(client: TcpStream) {
+    SockRef::from(&client)
+        .set_linger(Some(Duration::ZERO))
+        .unwrap();
+}
+
+/// Un webhook que ya está en el destino, sin contestar: el remitente y la conexión con el destino.
+async fn in_flight(receiver: &WebhookReceiver, listener: &TcpListener) -> (TcpStream, TcpStream) {
+    let mut sender = TcpStream::connect(v4(receiver)).await.unwrap();
+    sender.write_all(&webhook()).await.unwrap();
+    let (mut destination, _) = timeout(LIMIT, listener.accept()).await.unwrap().unwrap();
+    destination.set_nodelay(true).unwrap();
+    read_request(&mut destination).await;
+    (sender, destination)
+}
+
+async fn is_closed(stream: &mut TcpStream) -> bool {
+    let read = timeout(LIMIT, stream.read(&mut [0; 16])).await;
+    matches!(read, Ok(Ok(0) | Err(_)))
+}
+
+/// Las cabeceras ya no se pueden entregar cuando llega el cuerpo, y aun así tiene que capturarse.
+#[tokio::test]
+async fn an_answer_is_captured_whole_after_the_sender_resets() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (receiver, store) = start(WebhookConfig {
+        forward_timeout: SHORT * 3,
+        ..forwarding_to(&listener.local_addr().unwrap().to_string())
+    })
+    .await;
+    let mut events = store.subscribe();
+    let part = vec![b'x'; 100_000];
+    for finishes in [true, false] {
+        let (sender, mut destination) = in_flight(&receiver, &listener).await;
+        reset(sender);
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+            part.len() * 3
+        );
+        destination.write_all(head.as_bytes()).await.unwrap();
+        for _ in 0..if finishes { 3 } else { 2 } {
+            sleep(Duration::from_millis(100)).await;
+            destination.write_all(&part).await.unwrap();
+        }
+        let summary = ended(&mut events).await;
+        assert_eq!(summary.status, Some(200));
+        let body = store.get_detail(summary.id).unwrap().response_body;
+        assert_eq!(body.is_truncated(), !finishes);
+        let expected = part.len() * if finishes { 3 } else { 2 };
+        assert_eq!(body.read(0, usize::MAX).await.unwrap().len(), expected);
+        if finishes {
+            assert_eq!(summary.state, ExchangeState::Completed);
+        } else {
+            assert!(failure(&summary).contains("1.5s"), "{summary:?}");
+        }
+        assert!(is_closed(&mut destination).await);
+    }
+}
+
+/// Sin remitente, la entrega sigue siendo del receptor: ocupa su hueco y termina con él.
+#[tokio::test]
+async fn shutdown_also_waits_for_deliveries_without_a_sender() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (receiver, store) = start(forwarding_to(&listener.local_addr().unwrap().to_string())).await;
+    let head = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n";
+    let mut destinations = Vec::new();
+    for _ in 0..2 {
+        let (sender, mut destination) = in_flight(&receiver, &listener).await;
+        reset(sender);
+        destination.write_all(head.as_bytes()).await.unwrap();
+        destinations.push(destination);
+    }
+    sleep(Duration::from_millis(200)).await;
+    let closing = tokio::spawn(receiver.shutdown());
+    sleep(Duration::from_millis(200)).await;
+    destinations[0].write_all(b"ok").await.unwrap();
+    timeout(LIMIT, closing).await.unwrap().unwrap().unwrap();
+
+    // Al volver no queda nada a medias.
+    let summaries = store.list_summaries();
+    assert_eq!(summaries[0].state, ExchangeState::Completed);
+    failure(&summaries[1]);
+    assert!(is_closed(&mut destinations[1]).await);
+}
+
+/// Mientras el remitente no lee, nadie pide más respuesta. El plazo tiene que vencer igual.
+#[tokio::test]
+async fn a_sender_that_does_not_read_does_not_extend_the_timeout() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (receiver, store) = start(WebhookConfig {
+        max_connections: 1,
+        forward_timeout: SHORT,
+        ..forwarding_to(&listener.local_addr().unwrap().to_string())
+    })
+    .await;
+    let mut events = store.subscribe();
+    let (sender, mut destination) = in_flight(&receiver, &listener).await;
+    let began = Instant::now();
+    let endless = tokio::spawn(async move {
+        let head = "HTTP/1.1 200 OK\r\nContent-Length: 1000000000000\r\n\r\n";
+        destination.write_all(head.as_bytes()).await.unwrap();
+        while destination.write_all(&[b'x'; 64 * 1024]).await.is_ok() {}
+    });
+    let summary = ended(&mut events).await;
+    assert!(failure(&summary).contains("500ms"), "{summary:?}");
+    timeout(LIMIT, endless)
+        .await
+        .expect("sigue abierta")
+        .unwrap();
+
+    // El único hueco queda libre, sin esperar a los 30 segundos de `read_timeout`.
+    let next = {
+        let receiver = v4(&receiver);
+        tokio::spawn(async move { send(receiver, &webhook()).await })
+    };
+    let (mut destination, _) = timeout(LIMIT, listener.accept()).await.unwrap().unwrap();
+    read_request(&mut destination).await;
+    destination.write_all(OK.as_bytes()).await.unwrap();
+    assert_eq!(status(&next.await.unwrap()), 200);
+    assert!(began.elapsed() < Duration::from_secs(5));
+    drop(sender);
+}
+
+/// El plazo es del destino: si contestó a tiempo, el remitente puede leer a su ritmo.
+#[tokio::test]
+async fn a_slow_sender_gets_an_answer_that_arrived_in_time() {
+    let body = "x".repeat(300_000);
+    let answer = format!("HTTP/1.1 200 OK\r\nContent-Length: 300000\r\n\r\n{body}");
+    let destination = Destination::start(&answer).await;
+    let (receiver, _) = start(WebhookConfig {
+        forward_timeout: SHORT,
+        ..forwarding_to(&destination.addr.to_string())
+    })
+    .await;
+    let mut sender = TcpStream::connect(v4(&receiver)).await.unwrap();
+    sender.write_all(&webhook()).await.unwrap();
+    sleep(SHORT * 2).await;
+    assert!(read_all(&mut sender).await.ends_with(&body));
+}
+
+/// Con `chunked` hay un final explícito, y el remitente creería que tiene la respuesta entera.
+#[tokio::test]
+async fn a_cut_chunked_answer_does_not_look_complete() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (receiver, _) = start(WebhookConfig {
+        forward_timeout: SHORT,
+        ..forwarding_to(&listener.local_addr().unwrap().to_string())
+    })
+    .await;
+    let (mut sender, mut destination) = in_flight(&receiver, &listener).await;
+    let part = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n";
+    destination.write_all(part.as_bytes()).await.unwrap();
+    let answer = read_all(&mut sender).await;
+    assert!(answer.ends_with("2\r\nab\r\n"), "{answer:?}");
 }
