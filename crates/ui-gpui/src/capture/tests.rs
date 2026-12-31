@@ -269,6 +269,90 @@ async fn failures_keep_the_reason_and_mark_the_body_as_incomplete() {
     assert_eq!(row.status, Some(502));
 }
 
+/// Sin esto, el Diff daría por iguales dos cuerpos porque lo es lo que llegó de ellos.
+#[tokio::test]
+async fn a_body_without_its_end_is_incomplete_even_if_no_byte_is_missing() {
+    const EVENTS: &[u8] = b"data: hola\n\n";
+    let mut app = App::start("cut", 10).await;
+    let content = async |app: &App| {
+        let row = app.traffic.row(app.traffic.len() - 1).unwrap();
+        let content = app.source.content(row).await.unwrap();
+        (row.state.clone(), content)
+    };
+
+    // La respuesta se corta después de unos bytes, antes del primero o en mitad de unos eventos.
+    let events = [
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 99\r\n\r\n",
+        EVENTS,
+    ];
+    for (head, received) in [
+        (
+            &b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhola"[..],
+            &b"hola"[..],
+        ),
+        (b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n", b""),
+        (&events.concat(), EVENTS),
+    ] {
+        let (cut, _task) = origin(head.to_vec()).await;
+        let mut client = send(app.address, cut, "/cortada").await;
+        let _ = client.read_to_end(&mut Vec::new()).await;
+        app.poll_until(finished).await;
+        let (state, [request, response]) = content(&app).await;
+        assert!(matches!(state, ExchangeState::Failed(_)), "{state:?}");
+        assert_eq!(
+            (&request.body[..], request.incomplete),
+            (&b"hola"[..], false)
+        );
+        assert_eq!(
+            (&response.body[..], response.size),
+            (received, received.len())
+        );
+        assert!(response.incomplete, "{received:?}");
+    }
+
+    // El cliente aún está enviando la petición: que no haya nada no quiere decir que esté vacía.
+    let listener = TcpListener::bind(LOOPBACK).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let mut client = TcpStream::connect(app.address).await.unwrap();
+    let head = format!(
+        "POST http://{address}/ HTTP/1.1\r\nHost: {address}\r\nContent-Length: 8\r\n\r\nhola"
+    );
+    client.write_all(head.as_bytes()).await.unwrap();
+    let (mut stream, _) = listener.accept().await.unwrap();
+    read_request(&mut stream).await;
+    app.poll_until(|traffic| traffic.len() == 4).await;
+    let (state, [request, _]) = content(&app).await;
+    assert_eq!((state, request.size), (ExchangeState::InProgress, 0));
+    assert!(request.incomplete);
+    client.write_all(b"hola").await.unwrap();
+    read_until(&mut stream, b"hola").await;
+    stream.write_all(&response("200 OK", b"ok")).await.unwrap();
+    app.poll_until(finished).await;
+    let (_, [request, response]) = content(&app).await;
+    assert_eq!(
+        (&request.body[..], request.incomplete),
+        (&b"holahola"[..], false)
+    );
+    assert_eq!(
+        (&response.body[..], response.incomplete),
+        (&b"ok"[..], false)
+    );
+
+    // Unos eventos no tienen otro final que dejar de escucharlos: no les falta nada.
+    let client = send(app.address, address, "/eventos").await;
+    let (mut stream, _) = listener.accept().await.unwrap();
+    read_request(&mut stream).await;
+    let head = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n";
+    stream.write_all(&[head, EVENTS].concat()).await.unwrap();
+    app.poll_until(|traffic| traffic.row(4).is_some_and(|row| row.bytes == EVENTS.len()))
+        .await;
+    drop(client);
+    app.poll_until(finished).await;
+    let (state, [_, response]) = content(&app).await;
+    assert_eq!(state, ExchangeState::Completed);
+    assert_eq!((&response.body[..], response.incomplete), (EVENTS, false));
+}
+
 #[tokio::test]
 async fn only_the_start_of_a_large_body_is_read() {
     let mut app = App::start("large", 10).await;
@@ -432,6 +516,9 @@ async fn websocket_messages_are_shown_while_it_is_open() {
     assert_eq!((row.protocol(), row.status), ("WS", Some(101)));
     assert_eq!(row.url(), url);
     app.traffic.select(row.id);
+    // Ni la petición ni la respuesta llevan cuerpo, así que no les falta nada.
+    let sides = app.source.content(&row).await.unwrap();
+    assert!(sides.iter().all(|side| !side.incomplete));
 
     client.write_all(b"\x81\x84\0\0\0\0hola").await.unwrap();
     let sent = app.messages(0, 1).await;

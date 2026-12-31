@@ -10,8 +10,8 @@ use proxy_core::{
 use tokio::sync::broadcast::{Receiver, error::TryRecvError};
 
 use crate::traffic::{
-    BODY_LIMIT, Content, ContentFuture, DetailFuture, MessagesFuture, StreamKind, TrafficSource,
-    UiBody, UiExchangeDetail, UiExchangeSummary, UiMessage,
+    BODY_LIMIT, Content, ContentFuture, DetailFuture, ExchangeState, MessagesFuture, StreamKind,
+    TrafficSource, UiBody, UiExchangeDetail, UiExchangeSummary, UiMessage,
 };
 
 /// Eventos que se procesan de una vez, para que una ráfaga no detenga el hilo de UI.
@@ -119,10 +119,19 @@ impl TrafficSource for Capture {
         let id = ExchangeId(row.id);
         Box::pin(async move {
             let detail = store.get_detail(id)?;
-            Some([
-                content(&detail.request_headers, &detail.request_body).await,
-                content(&detail.response_headers, &detail.response_body).await,
-            ])
+            let mut request = content(&detail.request_headers, &detail.request_body).await;
+            // Todavía se está enviando. Que no haya una respuesta ya lo dice el estado.
+            request.incomplete |= detail.request_body.is_pending();
+            let mut response = content(&detail.response_headers, &detail.response_body).await;
+            let summary = detail.summary;
+            // Unos eventos no tienen otro final que dejar de escucharlos. Si no falló nada, lo que se
+            // recibió es todo lo que hay.
+            if summary.stream == Some(StreamKind::ServerSentEvents)
+                && summary.state == ExchangeState::Completed
+            {
+                response.incomplete = response.body.len() < response.size;
+            }
+            Some([request, response])
         })
     }
 
@@ -172,10 +181,14 @@ async fn message(headers: &[Header], body: &CapturedBody) -> UiMessage {
 }
 
 async fn content(headers: &[Header], body: &CapturedBody) -> Content {
+    let size = to_usize(body.size());
+    let bytes = read(body, usize::MAX).await;
     Content {
         headers: header_lines(headers),
-        body: read(body, usize::MAX).await,
-        size: to_usize(body.size()),
+        // La lectura también puede quedarse corta.
+        incomplete: body.is_truncated() || bytes.len() < size,
+        body: bytes,
+        size,
     }
 }
 

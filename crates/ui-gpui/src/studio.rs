@@ -98,6 +98,8 @@ fn tool(id: &'static str, icon: &'static str, hint: &'static str) -> Stateful<Di
         .rounded(px(5.))
         .text_color(rgb(MUTED))
         .hover(|s| s.bg(rgb(RAISED)).text_color(rgb(TEXT)))
+        // Para que lo encuentren los tests. En la aplicación no hace nada.
+        .debug_selector(|| hint.to_owned())
         .tooltip(move |window, cx| Tooltip::new(hint).build(window, cx))
         .child(glyph(icon))
 }
@@ -106,6 +108,7 @@ fn button(icon: &'static str, label: impl Into<SharedString>) -> Stateful<Div> {
     let label = label.into();
     line()
         .id(label.clone())
+        .debug_selector(|| label.to_string())
         .cursor_pointer()
         .gap(px(7.))
         .rounded(px(6.))
@@ -425,12 +428,9 @@ impl Studio {
             source.clear();
         }
         self.traffic.clear();
-        // También lo que se completó para repetir una petición. Un replay en marcha sigue a la vista
-        // para poder pararlo.
+        // También lo que se completó para repetir una petición.
         self.draft = None;
-        if !self.replaying() {
-            self.replay = None;
-        }
+        self.forget_replay();
         self.set_tool(None, cx);
         self.filtered(cx);
     }

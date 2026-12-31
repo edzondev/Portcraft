@@ -13,6 +13,9 @@ const MAX_LINES: usize = 400_000;
 const CONTEXT: usize = 3;
 /// Líneas de los dos lados que se comparan. Dos JSON tan grandes como permite la captura no llegan.
 const MAX_COMPARED: usize = 4_000_000;
+/// Bytes de los dos lados de un JSON con cada valor en su línea. También caben los de dos tan
+/// grandes como permite la captura, salvo que casi todo sea sangrado.
+const MAX_FORMATTED: usize = 128 * 1024 * 1024;
 /// Bytes de la línea más larga que se enseña entera.
 const MAX_LINE: usize = 1000;
 /// Al agotarse, lo que falte por alinear sale como quitado y añadido.
@@ -21,6 +24,8 @@ const DEADLINE: Duration = Duration::from_secs(2);
 const SAME: &str = "No differences. Values hidden by the capture are not compared.";
 const SAME_TEXT: &str = "Same text: only the spacing or the encoding is different.";
 const TOO_LARGE: &str = "This is too large to compare line by line.";
+const INCOMPLETE: &str = "The capture does not have the whole body: it is still being sent, it was cut \
+    short, there was no room for it, or it could not hide the secrets it may contain.";
 
 /// Un intercambio con todo lo que tiene la captura de él.
 pub(super) struct Exchange {
@@ -54,12 +59,16 @@ impl Section {
     }
 
     fn lines(name: &str, info: String, language: &'static str, sides: [&str; 2]) -> Self {
-        let [left, right] =
-            sides.map(|text| lines(text).take(MAX_COMPARED + 1).collect::<Vec<_>>());
-        let total = left.len() + right.len();
-        if total > MAX_COMPARED {
+        let mut room = MAX_COMPARED + 1;
+        let [left, right] = sides.map(|text| {
+            let lines: Vec<_> = lines(text).take(room).collect();
+            room -= lines.len();
+            lines
+        });
+        if room == 0 {
             return Self::notice(name, info, TOO_LARGE);
         }
+        let total = left.len() + right.len();
         let diff = TextDiff::configure()
             .timeout(DEADLINE)
             .diff_slices(&left, &right);
@@ -144,14 +153,13 @@ fn headers(name: &str, first: [String; 2], content: [&Content; 2]) -> Section {
 
 fn body(name: &str, content: [&Content; 2]) -> Option<Section> {
     let [left, right] = content;
+    let info = content.map(|content| size_label(content.size)).join(" → ");
+    // Va antes que nada: lo que falta puede ser todo, y lo que hay, igual en los dos.
+    if left.incomplete || right.incomplete {
+        return Some(Section::notice(name, info, INCOMPLETE));
+    }
     if left.size + right.size == 0 {
         return None;
-    }
-    let info = content.map(|content| size_label(content.size)).join(" → ");
-    if content.iter().any(|side| side.body.len() < side.size) {
-        let notice = "The capture does not have the whole body: it was too large, or it could not \
-            hide the secrets it may contain.";
-        return Some(Section::notice(name, info, notice));
     }
     if left.body == right.body {
         return Some(Section::notice(name, info, SAME));
@@ -160,11 +168,15 @@ fn body(name: &str, content: [&Content; 2]) -> Option<Section> {
         let notice = "Binary or compressed content cannot be compared line by line.";
         return Some(Section::notice(name, info, notice));
     };
-    Some(match (format_json(&left), format_json(&right)) {
-        (Some(left), Some(right)) => {
+    let mut room = MAX_FORMATTED;
+    let formatted =
+        format_json(&left, &mut room).and_then(|left| Ok([left, format_json(&right, &mut room)?]));
+    Some(match formatted {
+        Ok([left, right]) => {
             Section::lines(name, format!("JSON · {info}"), "json", [&left, &right])
         }
-        _ => Section::lines(name, info, "text", [&left, &right]),
+        Err(Unformatted::NotJson) => Section::lines(name, info, "text", [&left, &right]),
+        Err(Unformatted::TooLarge) => Section::notice(name, info, TOO_LARGE),
     })
 }
 
@@ -188,53 +200,66 @@ fn lines(text: &str) -> impl Iterator<Item = &str> {
     })
 }
 
+/// Por qué se queda un texto sin formato.
+#[derive(Debug, PartialEq, Eq)]
+enum Unformatted {
+    /// No es JSON, o está tan anidado que el sangrado ocuparía más que los datos.
+    NotJson,
+    TooLarge,
+}
+
 /// Da una línea a cada valor de un JSON, para comparar dos aunque solo uno venga así de origen. No
 /// cambia nada más que los espacios.
 ///
-/// `None` si no es JSON, si tiene más líneas de las que se pueden comparar o si está tan anidado que
-/// el sangrado ocuparía más que los datos.
-fn format_json(text: &str) -> Option<String> {
+/// Descuenta de `room` cada byte antes de escribirlo: con el sangrado, unos pocos megabytes pueden
+/// ocupar cientos.
+fn format_json(text: &str, room: &mut usize) -> Result<String, Unformatted> {
     const MAX_DEPTH: usize = 64;
+    const INDENT: &str = "  ";
     let mut output = String::new();
     let mut open = Vec::new();
     let mut previous = "";
-    let mut lines = 0;
     let mut rest = text.trim_ascii_start();
     while !rest.is_empty() {
-        let token = json_token(rest)?;
+        let token = json_token(rest).ok_or(Unformatted::NotJson)?;
         rest = rest[token.len()..].trim_ascii_start();
         let opens = matches!(token, "{" | "[");
         let closes = matches!(token, "}" | "]");
         // Varios valores seguidos valen, pero fuera de ellos no puede haber nada.
         let next_value = open.is_empty() && opens && !previous.is_empty();
         if open.is_empty() && !opens {
-            return None;
+            return Err(Unformatted::NotJson);
         }
         if closes && open.pop() != Some(if token == "}" { "{" } else { "[" }) {
-            return None;
+            return Err(Unformatted::NotJson);
         }
         let empty = closes && matches!(previous, "{" | "[");
-        if next_value || !empty && (closes || matches!(previous, "{" | "[" | ",")) {
-            lines += 1;
-            if lines > MAX_COMPARED {
-                return None;
-            }
-            output.push('\n');
-            output.extend(iter::repeat_n("  ", open.len()));
-        }
+        let new_line = next_value || !empty && (closes || matches!(previous, "{" | "[" | ","));
+        let (line, depth) = if new_line {
+            ("\n", open.len())
+        } else {
+            ("", 0)
+        };
+        let space = if token == ":" { " " } else { "" };
+        let size = line.len() + INDENT.len() * depth + token.len() + space.len();
+        *room = room.checked_sub(size).ok_or(Unformatted::TooLarge)?;
+        output.push_str(line);
+        output.extend(iter::repeat_n(INDENT, depth));
         output.push_str(token);
-        if token == ":" {
-            output.push(' ');
-        }
+        output.push_str(space);
         if opens {
             open.push(token);
             if open.len() > MAX_DEPTH {
-                return None;
+                return Err(Unformatted::NotJson);
             }
         }
         previous = token;
     }
-    open.is_empty().then_some(output)
+    if open.is_empty() {
+        Ok(output)
+    } else {
+        Err(Unformatted::NotJson)
+    }
 }
 
 /// Lo primero que hay en un JSON. Los valores que tapa la captura son asteriscos, también los que no
@@ -279,6 +304,7 @@ mod tests {
             headers: headers.to_owned(),
             body: body.to_vec(),
             size: body.len(),
+            incomplete: false,
         }
     }
 
@@ -401,6 +427,25 @@ mod tests {
         }
     }
 
+    /// Cada lado cabe por su cuenta. Los dos son JSON de poco más de un megabyte, pero con el sangrado
+    /// de 64 niveles pasan de 70.
+    #[test]
+    fn both_sides_share_the_limits() {
+        let deep = |last| {
+            let (open, close) = ("[".repeat(64), "]".repeat(64));
+            format!("{open}{}{last}{close}", "0,".repeat(600_000))
+        };
+        for (left, right) in [
+            (deep(1), deep(2)),
+            (
+                "a\n".repeat(MAX_COMPARED / 2),
+                "a\n".repeat(MAX_COMPARED / 2 + 1),
+            ),
+        ] {
+            assert_eq!(bodies(left, right).notice, Some(TOO_LARGE.to_owned()));
+        }
+    }
+
     #[test]
     fn headers_are_compared_by_name_and_with_the_url_and_the_status() {
         let mut left = exchange(b"");
@@ -463,6 +508,20 @@ mod tests {
             right(&section),
             ["{", "  \"a\": 1", "}", "{", "  \"b\": 3", "}"]
         );
+    }
+
+    /// El límite es de lo que se escribe, que con el sangrado puede ser mucho más que lo que se lee.
+    #[test]
+    fn formatting_takes_the_room_of_what_it_writes() {
+        let json = r#"[{"a":1},[],{"b":[true]}]"#;
+        let format = |mut room| {
+            let written = format_json(json, &mut room).map(|text| text.len());
+            (written, room)
+        };
+        let size = format(usize::MAX).0.unwrap();
+        assert!(size > json.len());
+        assert_eq!(format(size), (Ok(size), 0));
+        assert_eq!(format(size - 1).0, Err(Unformatted::TooLarge));
     }
 
     /// Formatear solo un lado haría parecer distinto lo que es igual.
@@ -545,14 +604,31 @@ mod tests {
         assert_eq!(section.notice, Some(SAME_TEXT.to_owned()));
     }
 
+    /// Aunque lo que hay sea igual, los cuerpos no tienen por qué serlo.
     #[test]
     fn what_the_capture_does_not_have_is_not_compared() {
         let whole = exchange(b"hola");
-        let mut cut = exchange(b"hola");
-        cut.content[1].size = 20 * 1024 * 1024;
-        let section = |other| section("Response body", [&whole, other]);
-        assert!(section(&cut).notice.unwrap().contains("whole body"));
+        // No cupo, se cortó después de los mismos bytes o antes del primero.
+        for (part, start, size) in [
+            (1, &b"hola"[..], 20 * 1024 * 1024),
+            (1, b"hola", 4),
+            (1, b"", 0),
+            (0, b"", 0),
+        ] {
+            let mut cut = exchange(b"hola");
+            cut.content[part] = Content {
+                size,
+                incomplete: true,
+                ..content("", start)
+            };
+            let name = ["Request body", "Response body"][part];
+            for sides in [[&whole, &cut], [&cut, &whole], [&cut, &cut]] {
+                let notice = section(name, sides).notice.unwrap();
+                assert!(notice.contains("whole body"), "{part} {size}: {notice}");
+            }
+        }
 
+        let section = |other| section("Response body", [&whole, other]);
         let mut open = exchange(b"");
         open.row.state = ExchangeState::InProgress;
         assert!(section(&open).notice.unwrap().contains("in progress"));

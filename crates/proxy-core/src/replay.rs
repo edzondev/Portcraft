@@ -77,11 +77,12 @@ pub struct ReplayRequest {
     /// el de la URL.
     pub headers: Vec<Header>,
     pub body: ReplayBody,
-    /// Permite enviarla a un origen que no sea el de la captura: otro esquema, host o puerto. Solo
-    /// debe activarlo una decisión del usuario.
+    /// Permite enviarla a [`ReplayRequest::other_origin`]. Solo debe activarlo una decisión del
+    /// usuario.
     pub any_host: bool,
     method: Method,
     original: ExchangeId,
+    /// El que ya recibió lo que lleva: el de la captura o, si sigue una redirección, el que la envió.
     /// Falta si la captura no tiene una URL válida, y entonces cualquier destino es otro.
     origin: Option<Origin>,
 }
@@ -117,10 +118,7 @@ impl fmt::Display for ReplayError {
         match self {
             Self::Incomplete(part) => write!(f, "falta completar o quitar {part}"),
             Self::OtherHost(origin) => {
-                write!(
-                    f,
-                    "la petición iría a {origin}, que no es el origen de la captura"
-                )
+                write!(f, "la petición iría a otro origen sin permiso: {origin}")
             }
             Self::Invalid(reason) => f.write_str(reason),
         }
@@ -136,8 +134,11 @@ pub struct Replayed {
     /// en otros posteriores, también enlazados al original.
     pub exchange: ExchangeId,
     /// Redirección que falta por seguir, porque sale de su origen o porque ya van demasiadas. Se
-    /// puede enviar con [`replay`] cuando alguien la confirme. Si sale de su origen, va sin las
-    /// cabeceras que llevan credenciales, pero con el cuerpo entero si la respuesta fue un 307 o 308.
+    /// puede enviar con [`replay`] cuando alguien la confirme.
+    ///
+    /// Si sale de su origen, aunque sea para volver al de la captura, [`ReplayRequest::other_origin`]
+    /// dice a cuál va. No lleva las cabeceras con credenciales, pero sí el cuerpo entero si la
+    /// respuesta fue un 307 o 308.
     pub redirect: Option<ReplayRequest>,
 }
 
@@ -194,8 +195,9 @@ pub async fn replay(
         let Some(next) = response.and_then(|response| request.redirected(&response)) else {
             break (first, None);
         };
+        // No tiene permiso para salir de su origen, aunque la primera sí lo tuviera.
         match next.build() {
-            Ok(built) if built.0.origin() == destination.origin() && redirects < MAX_REDIRECTS => {
+            Ok(built) if redirects < MAX_REDIRECTS => {
                 (destination, message) = built;
                 request = next;
                 redirects = redirects.saturating_add(1);
@@ -203,13 +205,7 @@ pub async fn replay(
             _ => break (first, Some(next)),
         }
     };
-    Ok(Replayed {
-        exchange,
-        redirect: redirect.map(|redirect| ReplayRequest {
-            any_host: false,
-            ..redirect
-        }),
-    })
+    Ok(Replayed { exchange, redirect })
 }
 
 /// Envía la petición y recibe la respuesta, que se captura al leerla. `None` si no llegó entera o si
@@ -341,7 +337,8 @@ impl ReplayRequest {
         self.original
     }
 
-    /// Origen al que iría, si no es el de la captura. También falta si la URL no es válida.
+    /// Origen (esquema, host y puerto) al que iría, si no es el que ya recibió lo que lleva: el de la
+    /// captura o, en una redirección, el que la envió. También falta si la URL no es válida.
     pub fn other_origin(&self) -> Option<String> {
         let destination = Destination::parse(&self.url).ok()?;
         (self.origin.as_ref() != Some(&destination.origin())).then(|| destination.to_string())
@@ -430,6 +427,8 @@ impl ReplayRequest {
 
         let mut next = Self {
             url: url.into(),
+            any_host: false,
+            origin: Some(from.origin()),
             ..self.clone()
         };
         if becomes_get {
@@ -442,7 +441,6 @@ impl ReplayRequest {
             next.headers
                 .retain(|header| !header.name.eq_ignore_ascii_case(HOST.as_str()));
             remove_credentials(&mut next.headers);
-            next.any_host = false;
         }
         Some(next)
     }

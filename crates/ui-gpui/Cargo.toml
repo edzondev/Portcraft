@@ -25,6 +25,8 @@ windows-sys = { workspace = true, features = ["Win32_System_Threading"] }
 
 [dev-dependencies]
 futures-util.workspace = true
+# Ventanas simuladas, para probar la interfaz sin abrir ninguna.
+gpui = { workspace = true, features = ["test-support"] }
 # El certificado de un origen de prueba.
 rcgen.workspace = true
 # Un cliente que confía en lo mismo que Windows, para comprobar qué se intercepta.

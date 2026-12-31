@@ -25,7 +25,7 @@ La aplicación empieza sin la CA y nunca la instala por su cuenta. «Enable HTTP
 «Replay» vuelve a enviar una petición capturada, tal cual o con los cambios que hagas. La respuesta se guarda como un intercambio nuevo, enlazado al original.
 
 - **Qué pasa con los secretos.** La captura no los guarda. En la petición que vas a repetir aparece `[REDACTADO]` donde había una contraseña o un token, y no se envía hasta que lo completes o lo quites. Lo que escribas no llega al disco, y en la captura de la repetición vuelve a salir tapado.
-- **A dónde se envía.** Al origen de la captura, salvo que escribas otro en la URL. Las redirecciones se siguen solo dentro del mismo origen. Si una lleva a otro, Portcraft espera a que la confirmes y le quita las cabeceras con credenciales.
+- **A dónde se envía.** Al origen de la captura, salvo que escribas otro en la URL. Las redirecciones se siguen solo dentro del mismo origen. Si una lleva a otro, Portcraft espera a que la confirmes y le quita las cabeceras con credenciales. El cuerpo sí va entero cuando la redirección pide repetirlo (307 o 308).
 - **Cuánto espera.** 10 segundos para conectar y 120 sin noticias del servidor. Los streams SSE y los WebSocket siguen abiertos hasta que pulses «Stop».
 
 «Compare» enseña las diferencias entre las cabeceras y los cuerpos de dos peticiones cualesquiera: elige cada una con un clic en la tabla.

@@ -156,8 +156,10 @@ pub struct Content {
     /// Una por línea.
     pub headers: String,
     pub body: Vec<u8>,
-    /// Bytes que tenía el cuerpo: más que los de `body` si la captura no lo tiene entero.
+    /// Bytes del cuerpo que pasaron por el proxy, se guardaran o no.
     pub size: usize,
+    /// A `body` le falta el final, aunque tenga todo lo que pasó: la transferencia se pudo cortar.
+    pub incomplete: bool,
 }
 
 /// Parte de un cuerpo que se enseña en el detalle.

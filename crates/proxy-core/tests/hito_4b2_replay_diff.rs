@@ -802,30 +802,48 @@ async fn a_redirect_to_another_origin_waits_for_confirmation() {
     origin.assert_quiet();
 }
 
-/// Confirmar un destino no confirma los siguientes, ni siquiera si es el de la captura.
+/// Confirmar un destino no confirma los siguientes, ni siquiera si es el de la captura: lo que se
+/// completó para uno puede ser un secreto para el otro.
 #[tokio::test]
 async fn every_change_of_origin_waits_for_confirmation() {
     let mut origin = Origin::start(|_| ok("")).await;
     let back = format!("http://{}/vuelta", origin.addr);
     let target = back.clone();
     let mut other = Origin::start(move |request| match request.uri().path() {
-        "/" => redirect(302, "/dentro"),
-        _ => redirect(302, &target),
+        "/" => redirect(307, "/dentro"),
+        _ => redirect(307, &target),
     })
     .await;
     let setup = Setup::start("back").await;
-    let id = setup.capture_get(origin.addr).await;
+    let id = capture_with_secrets(&setup, origin.addr).await;
     origin.next().await;
-    let request = setup.draft_to(id, format!("http://{}/", other.addr)).await;
+    let mut request = setup.draft(id).await;
+    complete(&mut request);
+    request.url = format!("http://{}/", other.addr);
+    request.any_host = true;
     let replayed = setup.replay(request).await.unwrap();
     assert_eq!(other.next().await.uri(), "/");
     assert_eq!(other.next().await.uri(), "/dentro");
 
     let next = replayed.redirect.expect("no avisó de la redirección");
     assert_eq!((next.url.as_str(), next.any_host), (back.as_str(), false));
+    // Lleva el cuerpo entero a un origen distinto del que lo recibió: hay que decir a cuál.
+    assert_eq!(text(&next), SECRET_BODY);
+    assert_eq!(value(&next.headers, "authorization"), None);
+    let destination = format!("http://{}", origin.addr);
+    assert_eq!(next.other_origin(), Some(destination.clone()));
+    let error = setup.replay(next.clone()).await.unwrap_err();
+    assert_eq!(error, ReplayError::OtherHost(destination));
     origin.assert_quiet();
-    setup.replayed(next).await;
-    assert_eq!(origin.next().await.uri(), "/vuelta");
+
+    let confirmed = changed(&next, |request| request.any_host = true);
+    let summary = setup.replayed(confirmed).await;
+    assert_eq!(summary.replay_of, Some(id));
+    let seen = origin.next().await;
+    assert_eq!(
+        (seen.uri().path(), &seen.body()[..]),
+        ("/vuelta", SECRET_BODY.as_bytes())
+    );
 }
 
 #[tokio::test]
@@ -838,6 +856,14 @@ async fn endless_redirects_stop() {
     assert_eq!(setup.store.list_summaries().len(), 1 + 1 + 10);
     let next = replayed.redirect.expect("no dijo dónde se quedó");
     assert_eq!(next.url, format!("http://{}/otra-vez", origin.addr));
+    assert_eq!(next.other_origin(), None);
+
+    // Tampoco sale de su origen la que da vueltas en uno que eligió el usuario.
+    let other = Origin::start(|_| redirect(302, "/otra-vez")).await;
+    let request = setup.draft_to(id, format!("http://{}/", other.addr)).await;
+    let next = setup.replay(request).await.unwrap().redirect.unwrap();
+    assert_eq!(next.url, format!("http://{}/otra-vez", other.addr));
+    assert_eq!(next.other_origin(), None);
 }
 
 #[tokio::test]
@@ -1463,4 +1489,35 @@ async fn a_replay_can_be_stopped_or_abandoned_at_any_time() {
             assert_eq!(summary.replay_of, Some(id));
         }
     }
+}
+
+/// Un cliente HTTP/2 puede decir que ha acabado en un frame aparte, que llega cuando el origen ya
+/// tiene el cuerpo y hasta ha contestado. A ese cuerpo no le falta nada.
+#[tokio::test]
+async fn an_http2_upload_is_whole_once_it_has_its_length() {
+    let (ca, acceptor) = origin_tls();
+    let mut origin = Origin::start_with(Some(acceptor), |_| ok("")).await;
+    let setup = Setup::start_with("http2_upload", Some(&ca), |_| {}).await;
+    let tunnel = setup.tunnel(origin.addr, "h2").await;
+    let (mut sender, connection) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tunnel))
+            .await
+            .unwrap();
+    tokio::spawn(connection);
+    let (unfinished, chunks) = mpsc::unbounded_channel();
+    unfinished.send("hola").unwrap();
+    let request = Request::post(format!("https://{}/", origin.addr))
+        .version(Version::HTTP_2)
+        .header("content-length", 4)
+        .body(Live(chunks))
+        .unwrap();
+    let response = timeout(LIMIT, sender.send_request(request)).await;
+    response.unwrap().unwrap().collect().await.unwrap();
+    assert_eq!(&origin.next().await.body()[..], b"hola");
+
+    let id = setup.finished(setup.last()).await.id;
+    let body = setup.store.get_detail(id).unwrap().request_body;
+    assert_eq!((body.preview(), body.is_truncated()), (&b"hola"[..], false));
+    assert_eq!(text(&setup.draft(id).await), "hola");
+    drop(unfinished);
 }

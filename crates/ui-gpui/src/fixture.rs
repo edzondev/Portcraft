@@ -119,6 +119,7 @@ impl TrafficSource for Fixture {
                 headers,
                 size: body.len(),
                 body: body.into_bytes(),
+                incomplete: false,
             }))
         })
     }

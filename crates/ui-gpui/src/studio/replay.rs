@@ -1,4 +1,7 @@
 //! Repetir una petición: el formulario en el que se revisa y cómo acabó la última.
+#[cfg(test)]
+mod tests;
+
 use std::{mem, ops::Range};
 
 use gpui::{ClickEvent, WeakEntity};
@@ -105,7 +108,8 @@ pub(super) struct Form {
     headers: Entity<EditorState>,
     body: Body,
     split: Entity<ResizableState>,
-    /// El origen al que irá si no es el de la captura, o por qué no se puede enviar.
+    /// El origen al que irá, si es otro ([`ReplayRequest::other_origin`]), o por qué no se puede
+    /// enviar.
     review: Result<Option<String>, Problem>,
 }
 
@@ -302,7 +306,7 @@ impl Form {
             Ok(Some(origin)) => (
                 AMBER,
                 format!(
-                    "This was not captured from {origin}. Check that it should receive these \
+                    "This goes to a different origin, {origin}. Check that it should receive these \
                      headers and this body."
                 ),
             ),
@@ -418,8 +422,9 @@ impl Render for Form {
 
 /// El último replay.
 pub(super) struct Replay {
-    /// Para volver a enviarlo sin tener que completarlo todo otra vez.
-    form: Entity<Form>,
+    /// Para volver a enviarlo sin tener que completarlo todo otra vez. Falta si se vació la captura
+    /// mientras estaba en marcha: solo se puede parar, y su resultado se descarta.
+    form: Option<Entity<Form>>,
     /// Id del intercambio que repite.
     original: u64,
     progress: Progress,
@@ -484,7 +489,8 @@ impl Studio {
         self.set_tool(Some(Tool::Replay(form)), cx);
     }
 
-    /// Cierra el formulario y olvida lo que se hubiera completado.
+    /// Cierra el formulario y olvida lo que se hubiera completado, salvo que sea lo último que se
+    /// envió: «Edit again» lo sigue ofreciendo.
     fn cancel_replay(&mut self, cx: &mut Context<Self>) {
         if matches!(&self.tool, Some(Tool::Replay(form)) if self.draft.as_ref() == Some(form)) {
             self.draft = None;
@@ -496,6 +502,19 @@ impl Studio {
     pub(super) fn replaying(&self) -> bool {
         let last = self.replay.as_ref().map(|replay| &replay.progress);
         matches!(last, Some(Progress::Running { .. }))
+    }
+
+    /// Olvida el último y lo que se completó para enviarlo. Uno en marcha sigue a la vista, pero solo
+    /// para poder pararlo.
+    pub(super) fn forget_replay(&mut self) {
+        match &mut self.replay {
+            Some(Replay {
+                form,
+                progress: Progress::Running { .. },
+                ..
+            }) => *form = None,
+            _ => self.replay = None,
+        }
     }
 
     fn send_replay(
@@ -511,7 +530,7 @@ impl Studio {
         let original = request.original().0;
         let sending = replays.send(request);
         self.replay = Some(Replay {
-            form,
+            form: Some(form),
             original,
             progress: Progress::Running {
                 stop: Some(sending.stop),
@@ -535,6 +554,11 @@ impl Studio {
         let (Some(replay), Some(replays)) = (&mut self.replay, &self.replays) else {
             return;
         };
+        cx.notify();
+        if replay.form.is_none() {
+            self.replay = None;
+            return;
+        }
         replay.progress = match result {
             Ok(Ok(Replayed { exchange, redirect })) => Progress::Done {
                 rows: Box::new([ExchangeId(replay.original), exchange].map(|id| replays.row(id))),
@@ -543,7 +567,6 @@ impl Studio {
             Ok(Err(error)) => Progress::NotSent(error.to_string()),
             Err(_) => Progress::NotSent("the proxy stopped".to_owned()),
         };
-        cx.notify();
     }
 
     /// Cómo va el último replay y qué se puede hacer con él.
@@ -612,9 +635,11 @@ impl Studio {
                     band.child(button("compare", "Compare with original").on_click(open))
                 }),
         };
-        let form = replay.form.clone();
-        let edit = cx.listener(move |this, _, window, cx| {
-            this.show_form(form.clone(), window, cx);
+        let edit = cx.listener(|this, _, window, cx| {
+            let form = this.replay.as_ref().and_then(|replay| replay.form.clone());
+            if let Some(form) = form {
+                this.show_form(form, window, cx);
+            }
         });
         let dismiss = cx.listener(|this, _, _, cx| {
             this.replay = None;
@@ -643,66 +668,4 @@ fn outcome(row: Option<&UiExchangeSummary>, redirect: Option<&ReplayRequest>) ->
         });
     }
     (status_color(row), text)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn text(body: &str) -> ReplayBody {
-        ReplayBody::Text(body.to_owned())
-    }
-
-    #[test]
-    fn every_hidden_value_is_found_where_it_is() {
-        let url = "https://localhost/año?token=[REDACTADO]&page=2";
-        let headers = "accept: */*\nauthorization: [REDACTADO]\ncookie: a=[REDACTADO]\nx-id: 1";
-        let body = r#"{"password":"[REDACTADO]","pin":[REDACTADO]}"#;
-        let found = hidden(url, headers, &text(body));
-        let labels: Vec<_> = found.iter().map(|value| value.label.as_str()).collect();
-        assert_eq!(labels, ["URL", "authorization", "cookie", "Body"]);
-        for value in &found {
-            let text = match value.field {
-                Field::Url => url,
-                Field::Headers => headers,
-                Field::Body => body,
-            };
-            assert_eq!(&text[value.range.clone()], REDACTED);
-        }
-        assert!(found[1].range.end < found[2].range.start);
-    }
-
-    #[test]
-    fn a_hidden_value_is_completed_or_removed_one_at_a_time() {
-        let url = "https://localhost/?page=2";
-        let headers = "authorization: Bearer abc\nx-id: 1";
-        let find = |body| hidden(url, headers, &text(body));
-        let first = find(r#"{"password":"[REDACTADO]","pin":[REDACTADO]}"#);
-        let second = find(r#"{"password":"abc","pin":[REDACTADO]}"#);
-        assert_eq!((first.len(), second.len()), (1, 1));
-        assert_ne!(first, second);
-        assert_eq!(find(r#"{"password":"abc"}"#), []);
-    }
-
-    #[test]
-    fn a_body_that_was_not_captured_has_to_be_written_again() {
-        let found = |body| hidden("https://localhost/", "accept: */*", &body).len();
-        assert_eq!(found(ReplayBody::Unavailable { size: 9 }), 1);
-        assert_eq!(found(text("")), 0);
-        assert_eq!(found(ReplayBody::Binary(vec![0, 159].into())), 0);
-    }
-
-    #[test]
-    fn headers_are_read_as_they_are_shown() {
-        let text = "accept: */*\nx-time: 12:30\nx-empty: \nset-cookie: a\nset-cookie: b";
-        let headers = parse_headers(text).unwrap();
-        assert_eq!(header_lines(&headers), text);
-        // Y también escritas con menos cuidado.
-        let headers = parse_headers("\r\n  Accept :*/*  \r\n\n").unwrap();
-        assert_eq!(header_lines(&headers), "Accept: */*");
-
-        let error = parse_headers("accept: */*\n\nBearer secreto").unwrap_err();
-        assert!(error.contains("line 3"), "{error}");
-        assert!(!error.contains("secreto"), "{error}");
-    }
 }

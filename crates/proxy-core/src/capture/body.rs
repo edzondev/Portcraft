@@ -106,8 +106,9 @@ impl CapturedBody {
         }
     }
 
-    /// Todavía no ha terminado de pasar, que no es lo mismo que estar vacío.
-    pub(crate) fn is_pending(&self) -> bool {
+    /// Todavía no ha terminado de pasar, que no es lo mismo que estar vacío. Se queda así el de una
+    /// respuesta que no llegó.
+    pub fn is_pending(&self) -> bool {
         matches!(self.content, Content::Pending)
     }
 
@@ -117,14 +118,16 @@ impl CapturedBody {
         self.hidden.as_deref()
     }
 
-    /// Descuenta de `free` una copia larga que no está en SQLite y, si no cabe, la suelta.
+    /// Descuenta de `free` lo que ocupa la copia en memoria. Si no cabe, la suelta y no deja sitio
+    /// para ninguna más.
     pub(super) fn keep_within(&mut self, free: &mut u64) {
-        if let Content::Memory(bytes) = &self.content
-            && bytes.len() > BLOCK_SIZE
-        {
+        if let Content::Memory(bytes) = &self.content {
             match free.checked_sub(bytes.len() as u64) {
                 Some(rest) => *free = rest,
-                None => self.content = Content::Memory(Bytes::new()),
+                None => {
+                    *free = 0;
+                    self.content = Content::Memory(Bytes::new());
+                }
             }
         }
     }
@@ -266,8 +269,9 @@ impl Body for Tap {
 
 impl Drop for Tap {
     fn drop(&mut self) {
-        // Si se conoce la longitud, hyper suelta el cuerpo sin esperar al `None` final.
-        if self.inner.is_end_stream() {
+        // Si se conoce la longitud, hyper suelta el cuerpo sin esperar al `None` final. En HTTP/2, el
+        // aviso de que no hay más puede venir en otro frame, y ni siquiera haber llegado.
+        if self.inner.is_end_stream() || self.inner.size_hint().exact() == Some(0) {
             self.ended(Ok(()));
         }
         self.exchange.set_body(self.side, self.recorder.finish());

@@ -74,8 +74,8 @@ pub struct CaptureConfig {
     ///
     /// Cada uno retiene en memoria sus cabeceras y como máximo 128 KB de cuerpos. Los mensajes de
     /// los streams van aparte. También los cuerpos de las repeticiones, que nunca se escriben en
-    /// disco: entre todos ocupan como mucho ocho veces `max_body_size`, y al llegar ahí se vacían
-    /// los más antiguos.
+    /// disco: entre todos ocupan como mucho ocho veces `max_body_size`, sin contar los que se están
+    /// recibiendo, y al llegar ahí se vacían los más antiguos.
     pub max_entries: usize,
     /// Bytes que se guardan de cada cuerpo. El resto se reenvía igual, pero no se copia.
     pub max_body_size: u64,
@@ -552,8 +552,10 @@ impl Inner {
         let mut free = self.max_body_size.saturating_mul(REPLAY_BODIES);
         for (_, entry) in lock(&self.recent).entries.iter().rev() {
             let detail = &mut lock(entry).detail;
-            detail.response_body.keep_within(&mut free);
-            detail.request_body.keep_within(&mut free);
+            if detail.summary.replay_of.is_some() {
+                detail.response_body.keep_within(&mut free);
+                detail.request_body.keep_within(&mut free);
+            }
         }
     }
 }
@@ -746,7 +748,7 @@ mod tests {
 
     use http_body_util::{BodyExt, Either};
 
-    use super::*;
+    use super::{storage::BLOCK_SIZE, *};
     use crate::replay::Chunks;
 
     async fn store(max_stream_memory: usize) -> CaptureStore {
@@ -859,36 +861,58 @@ mod tests {
         }
     }
 
-    /// Sus cuerpos no van al disco: sin un límite, repetir una descarga grande llenaría la memoria.
+    /// Sus cuerpos no van al disco: sin un límite, repetir descargas llenaría la memoria. Cuentan
+    /// también los que caben en un bloque, que en los demás intercambios tampoco salen de ella.
     #[tokio::test]
     async fn old_replays_release_their_bodies() {
-        const SIZE: usize = 100 * 1024;
-        let config = CaptureConfig {
-            max_body_size: SIZE as u64,
-            ..CaptureConfig::default()
-        };
-        let store = CaptureStore::open(config).await.unwrap();
-        let host = HeaderValue::from_static("a.example");
-        let copy = async |replay_of| {
-            let exchange = store.begin(&Request::new(()), Scheme::Http, &host, replay_of);
-            let id = exchange.id;
-            let body = Either::Right(Chunks(vec![b'x'; SIZE].into()));
-            let body = Tap::new(body, Side::Response, &HeaderMap::new(), exchange);
-            body.collect().await.unwrap();
-            id
-        };
-        let original = copy(None).await;
-        let mut replays = Vec::new();
-        for _ in 0..REPLAY_BODIES + 2 {
-            replays.push(copy(Some(original)).await);
+        for size in [BLOCK_SIZE, BLOCK_SIZE * 2] {
+            let config = CaptureConfig {
+                max_body_size: size as u64,
+                ..CaptureConfig::default()
+            };
+            let store = CaptureStore::open(config).await.unwrap();
+            let host = HeaderValue::from_static("a.example");
+            let sent = [(Side::Request, size / 4), (Side::Response, size)];
+            let copy = async |replay_of| {
+                let exchange = store.begin(&Request::new(()), Scheme::Http, &host, replay_of);
+                for (side, size) in sent {
+                    let body = Either::Right(Chunks(vec![b'x'; size].into()));
+                    let body = Tap::new(body, side, &HeaderMap::new(), Arc::clone(&exchange));
+                    body.collect().await.unwrap();
+                }
+                exchange.id
+            };
+            let kept = async |id| {
+                let detail = store.get_detail(id).unwrap();
+                let bodies = [detail.request_body, detail.response_body];
+                assert_eq!(
+                    bodies.each_ref().map(CapturedBody::size),
+                    sent.map(|(_, size)| size as u64)
+                );
+                let mut kept = Vec::new();
+                for body in bodies {
+                    kept.push(body.read(0, usize::MAX).await.unwrap().len());
+                }
+                kept
+            };
+
+            // Caben los seis últimos y sobra algo menos de lo que ocupa una respuesta.
+            let mut replays = Vec::new();
+            let mut others = vec![copy(None).await];
+            for index in 0..10 {
+                replays.push(copy(Some(others[0])).await);
+                if index == 5 {
+                    others.push(copy(None).await);
+                }
+            }
+            let (emptied, whole) = replays.split_at(4);
+            for &id in emptied {
+                assert_eq!(kept(id).await, [0, 0], "{size}: {id:?}");
+            }
+            for &id in whole.iter().chain(&others) {
+                assert_eq!(kept(id).await, [size / 4, size], "{size}: {id:?}");
+            }
         }
-        let body = |id| store.get_detail(id).unwrap().response_body;
-        for (index, id) in replays.into_iter().enumerate() {
-            assert_eq!(body(id).is_truncated(), index < 2, "{index}");
-            assert_eq!(body(id).size(), SIZE as u64);
-        }
-        // El original está en el disco: no cuenta.
-        assert!(!body(original).is_truncated());
     }
 
     #[tokio::test]
