@@ -24,6 +24,8 @@ use gpui_component::{
 };
 use std::{io, net::SocketAddr, time::Duration};
 
+#[cfg(windows)]
+use crate::proxy::SystemState;
 use crate::{
     capture::Capture,
     fixture::{self, Fixture},
@@ -191,8 +193,18 @@ enum Tool {
 #[cfg(windows)]
 struct SystemToggle {
     control: proxy::SystemControl,
-    active: bool,
+    state: SystemState,
     pending: bool,
+}
+
+/// Se ve mientras el proxy del sistema siga activo.
+#[cfg(windows)]
+fn system_notice(state: SystemState) -> Option<&'static str> {
+    (state == SystemState::Unprotected).then_some(
+        "System proxy is on, but the program that opened Portcraft can also close the process that \
+         restores it. If you lose your connection after Portcraft is terminated, open Portcraft \
+         again.",
+    )
 }
 
 /// Interceptación de HTTPS, según la última respuesta del proxy.
@@ -346,7 +358,7 @@ impl Studio {
                 {
                     self.system = Some(SystemToggle {
                         control: proxy.system,
-                        active: false,
+                        state: SystemState::Off,
                         pending: false,
                     });
                 }
@@ -559,8 +571,8 @@ impl Studio {
                 if let Some(system) = &mut this.system {
                     system.pending = false;
                     this.warning = match result {
-                        Ok(active) => {
-                            system.active = active;
+                        Ok(state) => {
+                            system.state = state;
                             None
                         }
                         Err(error) => Some(format!(
@@ -831,7 +843,15 @@ impl Render for Studio {
             .https
             .as_ref()
             .and_then(|https| https.status.problem.as_deref());
-        let messages = self.feed.messages(self.warning.as_deref()).chain(problem);
+        #[cfg(windows)]
+        let notice = self.system.as_ref().and_then(|s| system_notice(s.state));
+        #[cfg(not(windows))]
+        let notice = None;
+        let messages = self
+            .feed
+            .messages(self.warning.as_deref())
+            .chain(notice)
+            .chain(problem);
         column()
             .size_full()
             .font_family(SANS)
@@ -890,6 +910,15 @@ impl Render for Studio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn only_an_unprotected_system_proxy_warns() {
+        assert_eq!(system_notice(SystemState::Off), None);
+        assert_eq!(system_notice(SystemState::On), None);
+        let notice = system_notice(SystemState::Unprotected).unwrap();
+        assert!(notice.contains("System proxy is on") && notice.contains("open Portcraft again"));
+    }
 
     #[test]
     fn a_busy_port_does_not_hide_the_recovery_warning() {

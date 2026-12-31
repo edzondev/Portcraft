@@ -43,8 +43,17 @@ pub struct Listening {
 }
 
 #[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SystemState {
+    Off,
+    On,
+    /// Activo, pero quien abrió Portcraft puede cerrar a la vez el watchdog que lo restauraría.
+    Unprotected,
+}
+
+#[cfg(windows)]
 enum SystemCommand {
-    Toggle(oneshot::Sender<io::Result<bool>>),
+    Toggle(oneshot::Sender<io::Result<SystemState>>),
     Stop,
 }
 
@@ -53,7 +62,7 @@ pub struct SystemControl(mpsc::Sender<SystemCommand>);
 
 #[cfg(windows)]
 impl SystemControl {
-    pub fn toggle(&self) -> oneshot::Receiver<io::Result<bool>> {
+    pub fn toggle(&self) -> oneshot::Receiver<io::Result<SystemState>> {
         let (reply, result) = oneshot::channel();
         let _ = self.0.send(SystemCommand::Toggle(reply));
         result
@@ -213,12 +222,17 @@ fn serve_system_proxy(
         let result = if let Some(guard) = &mut active {
             guard.restore().map(|()| {
                 active = None;
-                false
+                SystemState::Off
             })
         } else {
             watchdog::SystemProxy::enable(port, cancelled).map(|guard| {
+                let state = if guard.confined() {
+                    SystemState::Unprotected
+                } else {
+                    SystemState::On
+                };
                 active = Some(guard);
-                true
+                state
             })
         };
         let _ = reply.send(result);

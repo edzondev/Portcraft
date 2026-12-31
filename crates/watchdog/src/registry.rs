@@ -2,6 +2,7 @@
 use std::{
     io,
     ptr::{null, null_mut},
+    sync::OnceLock,
 };
 
 use windows_sys::{
@@ -21,6 +22,16 @@ use windows_sys::{
 use super::{Backend, Settings, Value};
 
 const KEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings");
+/// Sustituye a `KEY` en los tests de integración, que matan procesos con el proxy activo.
+static TEST_KEY: OnceLock<Vec<u16>> = OnceLock::new();
+
+/// Solo para tests: este proceso usa otra clave de HKEY_CURRENT_USER y no avisa a WinINet, que al
+/// recibir el aviso copia lo que lee a la configuración de verdad.
+#[doc(hidden)]
+pub fn use_test_key(path: &str) {
+    TEST_KEY.get_or_init(|| path.encode_utf16().chain([0]).collect());
+}
+
 const ENABLE: PCWSTR = w!("ProxyEnable");
 const SERVER: PCWSTR = w!("ProxyServer");
 const PAC: PCWSTR = w!("AutoConfigURL");
@@ -37,12 +48,13 @@ struct Key(HKEY);
 
 impl Key {
     fn open() -> io::Result<Self> {
+        let path = TEST_KEY.get().map_or(KEY, |path| path.as_ptr());
         let mut key = null_mut();
-        // SAFETY: KEY es UTF-16 terminado en NUL y key recibe el handle al tener éxito.
+        // SAFETY: path es UTF-16 terminado en NUL y key recibe el handle al tener éxito.
         check(unsafe {
             RegOpenKeyExW(
                 HKEY_CURRENT_USER,
-                KEY,
+                path,
                 0,
                 KEY_QUERY_VALUE | KEY_SET_VALUE,
                 &mut key,
@@ -127,6 +139,9 @@ impl Backend for Registry {
     }
 
     fn notify(&mut self) -> io::Result<()> {
+        if TEST_KEY.get().is_some() {
+            return Ok(());
+        }
         let send = |option| {
             // SAFETY: ambas opciones son globales y no reciben datos.
             if unsafe { InternetSetOptionW(null(), option, null(), 0) } == 0 {

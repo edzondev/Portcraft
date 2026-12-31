@@ -271,10 +271,11 @@ impl Studio {
             }));
         #[cfg(windows)]
         let list = list.when_some(self.system.as_ref(), |list, system| {
-            let (label, color) = match (system.pending, system.active) {
+            let (label, color) = match (system.pending, system.state) {
                 (true, _) => ("…", MUTED),
-                (_, true) => ("On", GREEN),
-                (_, false) => ("Off", MUTED),
+                (_, SystemState::Off) => ("Off", MUTED),
+                (_, SystemState::On) => ("On", GREEN),
+                (_, SystemState::Unprotected) => ("On", AMBER),
             };
             list.child(
                 line()
